@@ -63,7 +63,9 @@ function fakeSpawner({ exitOnEnd = true } = {}) {
     /** The get_usage request id the check wrote. */
     child.requestId = () => idOf('get_usage');
     /** Answers the check's `initialize` with one of the login fixture's replies (SA-160). */
-    child.account = (name) => child.say({ ...BILLING[`initialize-${name}`], response: { ...BILLING[`initialize-${name}`].response, request_id: idOf('initialize') } });
+    child.account = (name, id = idOf('initialize')) => child.say({ ...BILLING[`initialize-${name}`], response: { ...BILLING[`initialize-${name}`].response, request_id: id } });
+    /** The requests written after the first two, as [subtype, id]. */
+    child.later = () => child.written.slice(2).map((l) => JSON.parse(l)).map((m) => [m.request.subtype, m.request_id]);
     /** Writes lines to stdout, split across chunks the way a pipe may. */
     child.say = (...lines) => {
       const text = lines.map((e) => (typeof e === 'string' ? e : JSON.stringify(e))).join('\n') + '\n';
@@ -238,30 +240,104 @@ test('a setup-token subscription, which gets the same get_usage reply as an API 
   spawns[2].child.say({ type: 'control_response', response: { subtype: 'error', request_id: initId, error: 'Unsupported request: initialize' } });
   spawns[2].child.answer(NO_LIMITS);
   assert.deepEqual(await done, { ok: false, error: 'This login has no plan usage limits to show.' });
-});
-
-test('a key helper that has not returned is API billing, and is ended with the check (SA-775)', async () => {
-  const kind = 'API key from apiKeyHelper';
-  const { checker, spawns } = makeChecker({}, fakeSpawner({ exitOnEnd: false }));
-  let done = checker.check();
-  spawns[0].child.account('key-helper-pending');
-  spawns[0].child.answer(NO_LIMITS);
-  assert.deepEqual(await done, { ok: true, billing: { billing: 'api', kind } });
-  // Killed, with all it started, rather than left to exit by itself, which would leave the helper.
-  assert.equal(spawns[0].child.killed, true);
-  // One that has returned leaves nothing to end.
-  done = checker.check();
-  spawns[1].child.account('key-helper');
-  spawns[1].child.answer(NO_LIMITS);
-  assert.deepEqual(await done, { ok: true, billing: { billing: 'api', kind } });
-  assert.deepEqual([spawns[1].child.ended, spawns[1].child.killed], [true, false]);
+  // The first one still waits to hear whether a key helper is set.
   checker.dispose();
-  await tick();
 });
 
-test("the check's process is killed with what it started (SA-775)", async () => {
-  // Starts a process of its own that never ends, says its pid, and stays.
-  const script = "const c = require('child_process').spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' }); console.log(c.pid); setInterval(() => {}, 1000);";
+/** Waits until `f` returns something truthy, and returns it. */
+async function until(f) {
+  for (let i = 0; i < 500; i++) {
+    const v = f();
+    if (v) return v;
+    await new Promise((r) => setTimeout(r, 5));
+  }
+  assert.fail(`never: ${f}`);
+}
+
+/** A check answered as `login`, by a process that stays until it is killed or its stdin is closed. */
+async function answered(login, overrides) {
+  const c = makeChecker({ helperMs: 60_000, helperAskMs: 5, exitMs: 60_000, ...overrides });
+  const done = c.checker.check();
+  const { child, cwd } = c.spawns[0];
+  child.account(login);
+  child.answer(NO_LIMITS);
+  return { ...c, child, cwd, result: await done };
+}
+
+const HELPER_BILLING = { ok: true, billing: { billing: 'api', kind: 'API key from apiKeyHelper' } };
+
+test('a key helper still running at the answer is given time to finish, and the answer does not wait for it (SA-843)', async () => {
+  const { checker, child, cwd, logs, result } = await answered('key-helper-pending');
+  assert.deepEqual(result, HELPER_BILLING);
+  assert.equal(checker.busy, false);
+  // Claude Code is asked again until it names the helper's key, one question at a time.
+  const [subtype, id] = await until(() => child.later()[0]);
+  assert.equal(subtype, 'initialize');
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(child.later().length, 1);
+  child.account('key-helper-pending', id);
+  await until(() => child.later().length === 2);
+  assert.deepEqual([child.ended, child.killed], [false, false], 'still running');
+  child.account('key-helper', child.later()[1][1]);
+  assert.deepEqual([child.ended, child.killed], [true, false], 'left to exit by itself');
+  await until(() => !fs.existsSync(cwd));
+  assert.equal(child.later().length, 2);
+  assert.ok(!/apiKeyHelper (failed|was)/.test(logs.join('\n')), logs.join('\n'));
+});
+
+test('a key helper that does not finish is ended with the check, and is not said to have failed (SA-843)', async () => {
+  const { child, cwd, logs, result } = await answered('key-helper-pending', { helperMs: 40 });
+  assert.deepEqual(result, HELPER_BILLING);
+  await until(() => child.killed);
+  assert.equal(child.ended, false, 'never left to exit by itself, which would leave the helper');
+  // What Claude Code writes when its helper is killed.
+  child.stderr.emit('data', 'apiKeyHelper failed: exited 1\n');
+  await until(() => !fs.existsSync(cwd));
+  assert.ok(logs.some((l) => /apiKeyHelper was still running/.test(l)), logs.join('\n'));
+  assert.ok(!logs.some((l) => /stderr/.test(l)), logs.join('\n'));
+});
+
+test('closing the window while a key helper is waited for ends every check still there, and their folders go (SA-843)', async () => {
+  const { checker, spawns, child, cwd } = await answered('key-helper-pending');
+  const second = checker.check();
+  spawns[1].child.account('key-helper-pending');
+  spawns[1].child.answer(NO_LIMITS);
+  await second;
+  assert.deepEqual([child.killed, spawns[1].child.killed], [false, false], 'a new check does not end the helper of the last one');
+  checker.dispose();
+  assert.deepEqual([child.killed, spawns[1].child.killed], [true, true]);
+  await until(() => !fs.existsSync(cwd) && !fs.existsSync(spawns[1].cwd));
+});
+
+test('a setup-token login is not killed when no key helper is set; with one, the helper gets its time (SA-843)', async () => {
+  const settings = (child, response) => {
+    const [subtype, id] = child.later()[0];
+    assert.equal(subtype, 'get_settings');
+    child.say({ type: 'control_response', response: { request_id: id, ...response } });
+  };
+  // No helper set, and a CLI that refuses the question.
+  for (const response of [{ subtype: 'success', response: { effective: {} } }, { subtype: 'error', error: 'Unsupported request: get_settings' }]) {
+    const { child, cwd } = await answered('setup-token');
+    settings(child, response);
+    assert.deepEqual([child.ended, child.killed], [true, false]);
+    await until(() => !fs.existsSync(cwd));
+  }
+  const { child, cwd, logs } = await answered('setup-token');
+  settings(child, { subtype: 'success', response: { effective: { apiKeyHelper: 'made-up-command', env: { X: 'made-up-secret' } } } });
+  assert.deepEqual([child.ended, child.killed], [false, false]);
+  const [, id] = await until(() => child.later()[1]);
+  child.account('key-helper', id);
+  assert.deepEqual([child.ended, child.killed], [true, false]);
+  await until(() => !fs.existsSync(cwd));
+  assert.ok(!/made-up/.test(logs.join('\n')), 'the settings are not logged');
+});
+
+test("the check's process is killed with what it started (SA-775)", async (t) => {
+  // Starts a process of its own that never ends, says its pid, and stays. On Windows, Node ends its children with itself
+  // unless they are detached, which Claude Code does not: detached there, a plain kill leaves it. Elsewhere detached
+  // would take it out of the process group that the check ends.
+  const script =
+    "const c = require('child_process').spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore', windowsHide: true, detached: process.platform === 'win32' }); console.log(c.pid); setInterval(() => {}, 1000);";
   const proc = spawnUsageCheck(process.execPath, ['-e', script], ROOT);
   const exited = new Promise((r) => proc.on('exit', r));
   const pid = Number(await new Promise((r) => proc.stdout.on('data', (d) => r(String(d)))));
@@ -273,6 +349,7 @@ test("the check's process is killed with what it started (SA-775)", async () => 
       return false;
     }
   };
+  t.after(() => alive() && process.kill(pid));
   assert.ok(alive());
   proc.kill();
   await exited;
