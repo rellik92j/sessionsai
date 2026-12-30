@@ -7685,7 +7685,7 @@ function vaultItemsSection(v: TabVault | undefined): string {
     // A function, so a `$` in the HANDOFF's text is never read as a replacement pattern.
     owned[0] = owned[0].replace(
       /<\/li>$/,
-      () => `<div class="side-handoff${more ? ' clamped' : ''}" data-handoff="${escapeHtml(handoff.key)}"><div class="side-handoff-head"><i class="codicon codicon-pinned"></i><span>Latest HANDOFF</span><span class="side-handoff-by">${escapeHtml(handoff.author)}${at}</span></div><div class="md side-handoff-body">${renderVaultMarkdown(handoff.body, 'user')}</div>${more}</div></li>`,
+      () => `<div class="side-handoff${more ? ' clamped' : ''}" data-handoff="${escapeHtml(handoff.key)}"><div class="side-handoff-head"><i class="codicon codicon-pinned"></i><span>Latest HANDOFF</span><span class="side-handoff-by">${escapeHtml(handoff.author)}${at}</span></div><div class="md side-handoff-body">${renderVaultMarkdown(handoff.body, 'handoff')}</div>${more}</div></li>`,
     );
   }
   const touched = chip.touched.map((i, n) => row(i, chip.owned.length + n));
