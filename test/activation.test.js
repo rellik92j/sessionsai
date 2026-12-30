@@ -1721,6 +1721,38 @@ test('Copilot CLI and VS Code Chat sessions: source chips, filters, search, tran
     assert.deepEqual(overviewState().shownSources, ['claude', 'vscode-chat']);
     overview.onMessage({ type: 'setFilters', range: 0, scope: 'all', sources: ['claude', 'copilot-cli'] });
     assert.deepEqual(overviewState().shownSources, ['claude', 'copilot-cli'], 'a source turned off is not counted');
+
+    // A picked project with nothing from the sources shown stays picked, and shows again with its source (SA-776).
+    const every = ['claude', 'copilot-cli', 'vscode-chat'];
+    overview.onMessage({ type: 'setFilters', range: 0, scope: 'all', sources: every });
+    const twoPicks = [keyOf(/^repo$/), keyOf(/^site$/)];
+    const pickedKeys = () => overviewState().picked.map((p) => p.key);
+    overview.onMessage({ type: 'setFilters', range: 0, scope: 'pick', projects: twoPicks, sources: ['claude'] });
+    assert.deepEqual(pickedKeys(), twoPicks);
+    assert.deepEqual(overviewState().picked.map((p) => p.name), ['repo', 'site'], 'named for its pill, though the sources shown have no such project');
+    assert.deepEqual(overviewState().overview.filter, [twoPicks[0]]);
+    // With nothing at all to show, the page is empty rather than showing projects nobody picked.
+    overview.onMessage({ type: 'setFilters', range: 0, scope: 'pick', projects: twoPicks, sources: ['copilot-cli'] });
+    assert.equal(overviewState().scope, 'pick');
+    assert.deepEqual(pickedKeys(), twoPicks);
+    assert.equal(overviewState().overview.totals.sessions, 0);
+    overview.onMessage({ type: 'setFilters', range: 0, scope: 'pick', projects: twoPicks, sources: every });
+    assert.deepEqual(overviewState().overview.filter, twoPicks);
+
+    // Only one source is left and it is turned off: its chip still shows, or nothing could turn it on again. The
+    // project that went with its source is no longer picked.
+    overview.onMessage({ type: 'setFilters', range: 0, scope: 'pick', projects: twoPicks, sources: ['copilot-cli'] });
+    fs.rmSync(copilotDir, { recursive: true, force: true });
+    fs.rmSync(userDir, { recursive: true, force: true });
+    await state.commands['claudeSessions.refresh']();
+    assert.deepEqual(overviewState().sources.map((x) => [x.id, x.on]), [['claude', false]]);
+    assert.deepEqual(pickedKeys(), [twoPicks[0]]);
+    assert.equal(overviewState().overview.totals.sessions, 0);
+    overview.onMessage({ type: 'setFilters', range: 0, scope: 'pick', projects: twoPicks, sources: every });
+    assert.deepEqual(overviewState().sources, [], 'one source, shown: no choice to offer');
+    assert.equal(overviewState().overview.totals.sessions, 1);
+    overview.onMessage({ type: 'setFilters', range: 0, scope: 'pick', projects: [twoPicks[1]], sources: every });
+    assert.equal(overviewState().scope, 'all', 'every picked project is gone');
     assert.deepEqual(state.errors, []);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
