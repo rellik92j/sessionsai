@@ -13,7 +13,7 @@
 import { existsSync, readdirSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { OUT, events, failureReporter, hideSandbox, killApp, launch, makeSandbox, realProfileCheck, recordToasts, removeSandbox, resetOut, resetWorkbench, seededFiles, sessionIdFor, within } from './harness.mjs';
+import { OUT, events, failureReporter, hideSandbox, killApp, launch, makeSandbox, realProfileCheck, recordToasts, removeSandbox, resetOut, resetWorkbench, seededFiles, sessionIdFor, versionRefusal, within } from './harness.mjs';
 
 const SCENARIO_TIMEOUT_MS = 90_000;
 const RESET_TIMEOUT_MS = 20_000;
@@ -62,6 +62,8 @@ async function loadAreas() {
 }
 
 const args = parseArgs(process.argv.slice(2));
+const refusal = versionRefusal(process.env.E2E_VSCODE_VERSION || 'stable');
+if (refusal) fail(refusal);
 const allAreas = await loadAreas();
 const known = allAreas.map((a) => a.name);
 const unknown = args.area.filter((a) => !known.includes(a));

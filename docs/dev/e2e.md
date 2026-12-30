@@ -31,7 +31,7 @@ last line.
 It bundles `dist/extension.js` first, so it tests the working tree as it is. A VS Code window opens on the desktop
 while it runs; leave it alone until it closes. The first run downloads VS Code (stable), about 1 GB on disk once
 unpacked, into one folder shared by every checkout and worktree; later runs reuse it. `E2E_VSCODE_VERSION=1.148.0`
-pins a version.
+pins a version. One older than `engines.vscode` in `package.json` is refused before anything starts.
 
 On Windows, a run pinned to VS Code 1.123 to 1.130 (the oldest supported version is 1.123) can fail before its first
 scenario with `VS Code 1.123.0 would not start: the installed VS Code is applying an update and holds the
@@ -103,14 +103,24 @@ Windows is where it has been run. The harness has a POSIX terminal stub too, but
   sandbox. Read in the code of 1.123.0 and 1.151.1, and checked in runs of 1.123.0, 1.151.0 and 1.151.1. Portable mode
   reads its settings from `user-data` in the folder it is given, over `--user-data-dir`, so the sandbox's folder must
   keep that name.
-- **Each run checks that** and ends with a `harness/real-profile` result (`realProfileCheck` in `harness.mjs`; the
-  screenshot script does the same). On Windows it reads the list and the handler before and after, and fails when
+- **VS Code's own Copilot folder** is in the sandbox too (SA-726). VS Code's built-in Copilot extension finds the
+  sandbox's Copilot CLI sessions through `COPILOT_HOME` and notes each one in `session-state/<id>/vscode.metadata.json`
+  and `vscode.session.metadata.cache.json`. From 1.132 it writes those under `COPILOT_HOME` as well. Up to 1.131 it
+  writes them to `.copilot` in `XDG_STATE_HOME`, or in the home folder when that is not set, so a run on 1.123.0 left
+  test sessions in the user's own `~/.copilot`. `vscodeEnv` sets both, the second to `xdg-state` in the sandbox.
+- **Each run checks the taskbar's list and the link handler** and ends with a `harness/real-profile` result
+  (`realProfileCheck` in `harness.mjs`; the screenshot script does the same). On Windows it reads the list and the handler before and after, and fails when
   either names a downloaded copy it did not name before. It only reads: it never puts them back. A `note:` line says
   when they already named one before the run, which does not fail it. On every system it fails when the sandbox has no
   `shared-data`. A run going on at the same time from an old checkout, without portable mode, can fail it too.
+- **The same result covers `~/.copilot`**, on every system. It compares the session ids named in `session-state` and in
+  the cache file before and after, and fails when a test session was added: an id shaped like the scenarios'
+  (`e2e…-4000-8000-…`), or one that is in the sandbox. Other new ids are the user's own Copilot sessions and do not
+  count. It only reads, and removes nothing. Test sessions already there give a `note:` line, and the check cannot see
+  those same ones written again. It does not look at other files there. Give a new scenario's session an id of that shape.
 - **Sessions** come from a sandbox `CLAUDE_CONFIG_DIR` holding one synthetic session per scenario. The settings point
-  `claudeSessions.projectsDir`, `copilotDir` and `vscodeUserDir` into the sandbox, so the real `~/.claude`, `~/.copilot`
-  and VS Code chat folders are never read.
+  `claudeSessions.projectsDir`, `copilotDir` and `vscodeUserDir` into the sandbox, so the extension never reads the real
+  `~/.claude`, `~/.copilot` and VS Code chat folders.
 - **`claudeSessions.sources`**, which tools' sessions the sidebar starts on, is set once for the whole run by
   `makeSandbox`: `["claude", "copilot-cli"]` when any chosen scenario has `source: 'copilot-cli'` (the chat area's
   `copilot-` scenarios), otherwise `["claude"]`. So it changes with the areas chosen, and the source chips may be left
