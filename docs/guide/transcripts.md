@@ -78,6 +78,7 @@ The **Session details** panel (the sidebar button at the top right) lists what t
 
 - files changed;
 - commits (click one to see its changes);
+- [what its subagents changed and committed](#what-the-subagents-changed), in a closed **By subagents** group;
 - every pull request it opened, its subagents' included (click one to open it on GitHub);
 - sessions [forked](sidebar-and-search.md#forked-sessions) from this one (click one to open its transcript);
 - its to-do list as it left it;
@@ -116,6 +117,16 @@ To look over everything at once, click **Review all changes** in the **Files cha
 Click a commit to open its changes in VS Code's multi-file changes editor, titled with the commit's short hash and subject. Each file the commit touched has its own diff, the file before the commit against the file in it: a new file has an empty left side, a deleted one an empty right side, and a renamed file is listed under its new name. A merge commit is compared with its first parent. Markdown files show as text diffs here too. To read the commit's message and see how many lines each file changed, hover the commit and click **Show commit message and stat**. It opens read-only, so its tab closes without asking to save.
 
 Click a skill to find the other sessions that used it.
+
+### What the subagents changed
+
+**Files changed** and **Commits** list what the main session did itself. What its subagents did, and any subagents those started, is in a group of its own below them, **By subagents**. It starts closed, with the number of files and commits beside its name, and isn't there when the subagents changed and committed nothing.
+
+Each file and each commit is listed once, however many subagents changed it. A subagent often works in a git worktree, a copy of the project under `.claude/worktrees/`, and a file changed in several of them is still one row, shown by its place in the project. Click it to open the file where a subagent last changed it. If that worktree is gone, the project's own copy opens, and a message says so when the file is in neither. Hover it to **find sessions that changed** the file. Commits work as the main session's do.
+
+While the session runs, the group is brought up to date each time the main session goes on, such as when a subagent finishes.
+
+A GitHub Copilot CLI session has no such group yet. To see what one of its subagents changed, open that subagent's run: its own Session details lists it.
 
 ## The top bar
 

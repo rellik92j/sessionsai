@@ -3698,3 +3698,107 @@ test('transcript zoom: a transcriptZoom edit made while a zoom step waits to be 
     fs.rmSync(repo, { recursive: true, force: true });
   }
 });
+
+test('By subagents: a file opens where a subagent changed it, in the project once the worktree is gone, or is said to be gone (SA-773)', async () => {
+  const root = fs.mkdtempSync(path.join(fs.realpathSync.native(os.tmpdir()), 'claude-sessions-by-subagents-'));
+  const projectsDir = path.join(root, 'claude');
+  const repo = path.join(root, 'repo');
+  const ID = '4f4f4f4f-1111-4222-8333-944455556666';
+  try {
+    const git = (...args) =>
+      require('child_process')
+        .execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', '-c', 'commit.gpgsign=false', ...args], { cwd: repo, stdio: 'pipe' })
+        .toString()
+        .trim();
+    const live = path.join(repo, '.claude', 'worktrees', 'live');
+    const gone = path.join(repo, '.claude', 'worktrees', 'gone');
+    const write = (file) => (fs.mkdirSync(path.dirname(file), { recursive: true }), fs.writeFileSync(file, 'x\n'));
+    write(path.join(repo, 'merged.txt'));
+    write(path.join(repo, 'both.txt'));
+    write(path.join(live, 'both.txt'));
+    write(path.join(live, 'merged.txt'));
+    write(path.join(live, 'only-there.txt'));
+    git('init', '-q');
+    git('add', 'merged.txt', 'both.txt');
+    git('commit', '-q', '-m', 'Made quietly');
+    const hash = git('rev-parse', 'HEAD');
+
+    const at = new Date(Date.now() - 60_000).toISOString();
+    const project = path.join(projectsDir, 'C--repo');
+    const common = { cwd: repo, sessionId: ID, timestamp: at };
+    const main = [
+      { ...common, type: 'user', message: { content: 'Have it done' }, uuid: 'm-1' },
+      { ...common, type: 'assistant', message: { id: 'm1', content: [{ type: 'tool_use', id: 'toolu_1', name: 'Agent', input: { description: 'Do it', prompt: 'Do it.' } }] }, uuid: 'm-2' },
+      { ...common, type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'toolu_1', content: 'Done.' }] }, uuid: 'm-3' },
+    ];
+    writeSession(project, ID, main);
+    const calls = [
+      ...[
+        [live, 'merged.txt'],
+        [gone, 'merged.txt'],
+        [gone, 'both.txt'],
+        [live, 'both.txt'],
+        [live, 'only-there.txt'],
+        [gone, 'only-there.txt'],
+        [gone, 'never-merged.txt'],
+      ].map((p) => path.join(...p)).map((file_path) => ({ name: 'Edit', input: { file_path, old_string: 'a', new_string: 'b' } })),
+      { name: 'Bash', input: { command: 'git commit -q -m "Made quietly"' } },
+    ].map((c, i) => ({ type: 'tool_use', id: `toolu_r${i}`, ...c }));
+    const own = { ...common, isSidechain: true, agentId: 'a1' };
+    fs.mkdirSync(path.join(project, ID, 'subagents'), { recursive: true });
+    fs.writeFileSync(
+      path.join(project, ID, 'subagents', 'agent-a1.jsonl'),
+      [
+        { ...own, type: 'user', message: { role: 'user', content: 'Do it.' } },
+        { ...own, type: 'assistant', message: { id: 'r1', role: 'assistant', content: calls } },
+        ...calls.map((c) => ({ ...own, type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: c.id, content: '' }] } })),
+      ].map((r) => JSON.stringify(r) + '\n').join(''),
+    );
+    const state = {
+      projectsDir,
+      config: { copilotDir: path.join(root, 'none'), vscodeUserDir: path.join(root, 'none') },
+      providers: {},
+      commands: {},
+      panels: [],
+      panelPosts: [],
+      errors: [],
+      terminals: [],
+      infos: [],
+    };
+    await activateWithSidebar(state);
+    const opened = [];
+    state.commands['vscode.open'] = async (uri) => opened.push(uri.fsPath);
+    await state.commands['claudeSessions.openTranscript']({ sessionKey: `claude:${ID}` });
+    const panel = state.panels[0];
+    await waitFor(() => /data-section="bySubagents"/.test(panel.webview.html), 'the group');
+    const section = /<details class="side-section" data-section="bySubagents"[\s\S]*?<\/details>/.exec(panel.webview.html)[0];
+    assert.match(section, /<span class="side-count">5<\/span>/);
+    // The hash of the quiet commit came from the repository.
+    assert.match(section, new RegExp(`data-cmd="showCommit" data-arg="${hash}"`));
+
+    const open = (name) => panel.onMessage({ command: 'openSubagentFile', arg: path.join(repo, name) });
+    await open('merged.txt');
+    await open('both.txt');
+    await open('only-there.txt');
+    // Where it was changed last, then the project, then an earlier worktree.
+    assert.deepEqual(opened, [path.join(repo, 'merged.txt'), path.join(live, 'both.txt'), path.join(live, 'only-there.txt')]);
+    assert.deepEqual(state.infos, []);
+    await open('never-merged.txt');
+    assert.deepEqual(state.infos, [`${path.join(repo, 'never-merged.txt')} no longer exists, nor does it in the subagent's worktree.`]);
+    // A path that is not one of the rows' opens nothing.
+    await open('other.txt');
+    assert.equal(opened.length, 3);
+    assert.equal(state.infos.length, 1);
+
+    // The log grows, and git is not asked for the same commit again: it could not answer now.
+    fs.rmSync(path.join(repo, '.git'), { recursive: true, force: true });
+    fs.appendFileSync(path.join(project, `${ID}.jsonl`), JSON.stringify({ ...common, type: 'user', message: { content: 'And now?' }, uuid: 'm-4' }) + '\n');
+    state.watchers.find((w) => w.pattern.pattern === '*/*.jsonl').change.forEach((f) => f());
+    const side = () => state.panelPosts.filter((m) => m.type === 'update' && typeof m.side === 'string').at(-1)?.side ?? '';
+    await waitFor(() => /And now\?/.test(side()), 'the live update');
+    assert.match(side(), new RegExp(`data-cmd="showCommit" data-arg="${hash}"`));
+    assert.deepEqual(state.errors, []);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

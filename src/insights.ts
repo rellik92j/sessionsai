@@ -2,10 +2,10 @@
 // pull requests, the todo list, skills and slash commands, subagents, web lookups, tool use and each prompt's cost.
 // No VS Code imports here so it can be unit-tested with plain Node.
 
-import { TranscriptEntry, TranscriptPart, TurnStats } from './sessionParser';
-import { COMMIT_LINE, PR_URL, changedFilesOf, commitSubject, fileAccess, fileKey, filePathOf, isCommitCommand, isPrCreateCommand, isShellTool, skillCallLoaded } from './tools';
+import { SubagentRun, TranscriptEntry, TranscriptPart, TurnStats } from './sessionParser';
+import { Commit, PR_URL, changedFilesOf, commitsOf, fileAccess, fileKey, filePathOf, isCommitCommand, isPrCreateCommand, isShellTool, projectFileOf, skillCallLoaded } from './tools';
 
-export { commitSubject } from './tools';
+export { commitSubject, type Commit } from './tools';
 
 type ToolPart = Extract<TranscriptPart, { kind: 'tool_use' }>;
 
@@ -27,10 +27,20 @@ export interface FileTouch {
   beforeLogged?: true;
 }
 
-export interface Commit {
-  hash: string;
-  branch: string;
-  subject: string;
+/** A file the session's subagents changed. */
+export interface SubagentFile {
+  /** The file in the project, for one changed in a worktree of it (`projectFileOf`); otherwise as logged. */
+  path: string;
+  /** Its paths as logged, the last run's first: one for each worktree it was changed in. */
+  logged: string[];
+}
+
+/** What the session's subagents changed and committed, each file and commit once (`subagentWork`). */
+export interface SubagentWork {
+  files: SubagentFile[];
+  commits: Commit[];
+  /** As SessionInsights' own. */
+  unresolvedCommits: string[];
 }
 
 /** `blocked` comes only from Copilot CLI's to-do database (SA-389); Claude Code's tools have no such state. */
@@ -52,6 +62,8 @@ export interface SessionInsights {
   commits: Commit[];
   /** Subjects of commits made quietly (`git commit -q`), whose hashes the log doesn't show. */
   unresolvedCommits: string[];
+  /** What its subagents changed and committed, by their own logs; the lists above are the main thread's alone. */
+  bySubagents?: SubagentWork;
   /** Pull request URLs: those the log records (collectInsights' `logged`), then any other that `gh pr create` printed. */
   pullRequests: string[];
   /** The todo list as the session last left it. */
@@ -322,15 +334,10 @@ export function collectInsights(entries: TranscriptEntry[], logged: Iterable<str
       } else if (isShellTool(name) && p.result && !failed) {
         const command = p.args?.command ?? '';
         if (isCommitCommand(command)) {
-          let found = false;
-          for (const m of p.result.text.matchAll(COMMIT_LINE)) {
-            commits.set(m[2], { branch: m[1], hash: m[2], subject: m[3].trim() });
-            found = true;
-          }
-          // `git commit -q` prints nothing; the caller can look the subject up in the repository.
-          const subject = found ? undefined : commitSubject(command);
-          if (subject) {
-            unresolved.add(subject);
+          const made = commitsOf(command, p.result.text);
+          made.commits.forEach((c) => commits.set(c.hash, c));
+          if (made.quiet) {
+            unresolved.add(made.quiet);
           }
         }
         if (isPrCreateCommand(command)) {
@@ -365,6 +372,58 @@ export function collectInsights(entries: TranscriptEntry[], logged: Iterable<str
     prompts,
     failedTools,
   };
+}
+
+/**
+ * What a session's subagents changed and committed, from their runs in any order. `entries` is the session's
+ * transcript: a run started in a turn a rewind took out of it is left out with that turn, as the main thread's own
+ * files are, and so are the runs that one started. Undefined when there is nothing.
+ */
+export function subagentWork(runs: readonly SubagentRun[], entries: readonly TranscriptEntry[], sessionId: string): SubagentWork | undefined {
+  const calls = new Set<string>();
+  for (const e of entries) {
+    for (const p of e.parts) {
+      if (p.kind === 'tool_use' && p.id) {
+        calls.add(p.id);
+      }
+    }
+  }
+  const byId = new Map(runs.map((r) => [r.agentId, r]));
+  const shown = (run: SubagentRun, below: readonly SubagentRun[] = []): boolean => {
+    const parent = run.parent ? byId.get(run.parent) : undefined;
+    if (parent && !below.includes(parent)) {
+      return shown(parent, [...below, run]);
+    }
+    return !!run.parent || !run.toolUseId || calls.has(run.toolUseId);
+  };
+  const files = new Map<string, SubagentFile>();
+  const commits = new Map<string, Commit>();
+  const quiet = new Set<string>();
+  // By when each last wrote. A log that does not say goes first.
+  const inOrder = [...runs].sort((a, b) => (Date.parse(a.timestamp ?? '') || 0) - (Date.parse(b.timestamp ?? '') || 0));
+  for (const run of inOrder) {
+    // A log whose records name another session is not this one's (addSubagentLog).
+    if (!run.work || (run.sessionId && run.sessionId !== sessionId) || !shown(run)) {
+      continue;
+    }
+    for (const logged of run.work.changed) {
+      const path = projectFileOf(logged);
+      const key = fileKey(path);
+      const file = files.get(key);
+      if (file) {
+        file.logged = [logged, ...file.logged.filter((l) => fileKey(l) !== fileKey(logged))];
+      } else {
+        files.set(key, { path, logged: [logged] });
+      }
+    }
+    run.work.made.forEach((c) => commits.set(c.hash, c));
+    run.work.quiet.forEach((subject) => quiet.add(subject));
+  }
+  if (!files.size && !commits.size && !quiet.size) {
+    return undefined;
+  }
+  const subjects = new Set([...commits.values()].map((c) => c.subject));
+  return { files: [...files.values()], commits: [...commits.values()], unresolvedCommits: [...quiet].filter((s) => !subjects.has(s)) };
 }
 
 /** Said of an Edit or Write the user changed before allowing it, wherever it is shown with what ran. */

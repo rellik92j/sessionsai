@@ -405,7 +405,7 @@ test('a log is read the same with a stop row last or before a reply, spaces in i
     says('a1', 'msg_1', 'two.', 6),
   ];
   assert.deepEqual(run(late), { agentId: 'a1', sessionId: ID, prompt: 'The prompt.', reply: 'One, \n\ntwo.', timestamp: at(6) });
-  assert.deepEqual(readSubagentLog(Buffer.alloc(0)), { stoppedRow: false, requests: [], vault: [], changed: [], commits: 0 });
+  assert.deepEqual(readSubagentLog(Buffer.alloc(0)), { stoppedRow: false, requests: [], vault: [], changed: [], commits: 0, made: [], quiet: [] });
 });
 
 // ---------- files changed and commits made (SA-772) ----------
@@ -484,6 +484,22 @@ test('a subagent\'s commit counts once its result came without an error', () => 
   // Two results in one line, one of them failed.
   const both = { ...result('a1', 't1', 'ok', 2), message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 't1', content: 'no', ...failed }, { type: 'tool_result', tool_use_id: 't2', content: 'ok' }] } };
   assert.equal(commits(says('a1', 'm1', [commit('t1'), commit('t2')], 1), both), 1);
+});
+
+test('a subagent\'s commits are kept with the hash and subject git printed, or the subject alone when it printed none', () => {
+  const read = (...records) => {
+    const { made, quiet } = readSubagentLog(Buffer.from(jsonl([prompt('a1', 'Do it.'), ...records])));
+    return { made, quiet };
+  };
+  const one = { branch: 'fix', hash: '1a2b3c4', subject: 'Mend it' };
+  assert.deepEqual(read(says('a1', 'm1', [bash('t1', 'git commit -m "Mend it"')], 1), result('a1', 't1', '[fix 1a2b3c4] Mend it\n 1 file changed', 2)), { made: [one], quiet: [] });
+  // The result as a list of parts, and a command that made two.
+  const parts = [{ type: 'text', text: '[fix 1a2b3c4] Mend it' }, { type: 'text', text: '[fix (root-commit) 5d6e7f8] Test it' }];
+  assert.deepEqual(read(says('a1', 'm1', [bash('t1', 'git commit -m "Mend it" && git commit -m "Test it"')], 1), result('a1', 't1', parts, 2)).made, [one, { branch: 'fix', hash: '5d6e7f8', subject: 'Test it' }]);
+  // Quiet: the message in the command, or none there.
+  assert.deepEqual(read(says('a1', 'm1', [bash('t1', 'git commit -qm "Mend it"'), bash('t2', 'git commit -q -m "Mend it"'), bash('t3', 'git commit -q -F msg.txt')], 1), result('a1', 't1', '', 2), result('a1', 't2', undefined, 3), result('a1', 't3', '', 4)).quiet.slice(-1), ['Mend it']);
+  // Failed, and with no result.
+  assert.deepEqual(read(says('a1', 'm1', [bash('t1', 'git commit -m "Mend it"'), bash('t2', 'git commit -m "Later"')], 1), result('a1', 't1', '[fix 1a2b3c4] Mend it', 2, failed)), { made: [], quiet: [] });
 });
 
 test('a result is found by its call\'s id: not one quoted in text, with spaces in the JSON, and for a call logged again', () => {

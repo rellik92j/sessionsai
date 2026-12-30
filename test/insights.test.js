@@ -4,7 +4,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { parseSession, parseTranscript } = require('../out/sessionParser');
-const { collectInsights } = require('../out/insights');
+const { collectInsights, subagentWork } = require('../out/insights');
 const { parseTranscriptAndTasks } = require('../out/transcripts');
 const { parseCopilotSession, parseCopilotTranscript } = require('../out/copilotCliParser');
 const { writeCustomTitle } = require('../out/sessionStore');
@@ -316,4 +316,58 @@ test('file:, skill: and has: search filters', () => {
   assert.equal(parseQuery('has:wings').fields.length, 0);
   assert.equal(parseQuery('has:wings').clauses.length, 1);
   assert.ok(!isEmptyQuery(parseQuery('has:commits')));
+});
+
+// ---------- what subagents changed and committed (SA-773) ----------
+
+const run = (agentId, minute, changed, more = {}) => ({
+  agentId,
+  timestamp: `2026-10-01T10:${String(minute).padStart(2, '0')}:00.000Z`,
+  ...more,
+  work: { changed, made: [], quiet: [], ...more.work },
+});
+const inTree = (name, rel) => `C:\\repo\\.claude\\worktrees\\${name}\\${rel}`;
+
+test('subagentWork: a file changed in several worktrees and in the project is one file, its last place first', () => {
+  const work = subagentWork(
+    [
+      run('a2', 20, [inTree('two', 'src\\a.ts'), inTree('two', '.claude\\worktrees\\inner\\src\\b.ts')]),
+      run('a1', 10, [inTree('one', 'src\\a.ts'), 'c:/repo/src/A.ts', 'D:\\notes\\x.md']),
+      run('a3', 30, [inTree('one', 'src\\a.ts')]),
+    ],
+    [],
+    's1',
+  );
+  assert.deepEqual(work.files, [
+    { path: 'C:\\repo\\src\\a.ts', logged: [inTree('one', 'src\\a.ts'), inTree('two', 'src\\a.ts'), 'c:/repo/src/A.ts'] },
+    { path: 'D:\\notes\\x.md', logged: ['D:\\notes\\x.md'] },
+    { path: 'C:\\repo\\src\\b.ts', logged: [inTree('two', '.claude\\worktrees\\inner\\src\\b.ts')] },
+  ]);
+  assert.deepEqual([work.commits, work.unresolvedCommits], [[], []]);
+
+  // Case matters away from a Windows drive, and a file right in worktrees/ is in no worktree.
+  const paths = ['/r/.claude/worktrees/w/a.ts', '/r/A.ts', '/r/.claude/worktrees/notes.md'];
+  assert.deepEqual(subagentWork([run('a1', 1, paths)], [], 's1').files.map((f) => f.path), ['/r/a.ts', '/r/A.ts', '/r/.claude/worktrees/notes.md']);
+});
+
+test('subagentWork: each commit once, a quiet one not beside the same one printed, nothing for no work or another session\'s', () => {
+  const commit = { hash: '1a2b3c4', branch: 'fix', subject: 'Mend it' };
+  const work = subagentWork([run('a1', 1, [], { work: { made: [commit], quiet: ['Test it', 'Test it'] } }), run('a2', 2, [], { work: { made: [{ ...commit }], quiet: ['Mend it'] } })], [], 's1');
+  assert.deepEqual(work, { files: [], commits: [commit], unresolvedCommits: ['Test it'] });
+  assert.equal(subagentWork([], [], 's1'), undefined);
+  assert.equal(subagentWork([run('a1', 1, []), { agentId: 'a2' }, run('a3', 1, ['C:\\x.ts'], { sessionId: 's2' })], [], 's1'), undefined);
+});
+
+test('subagentWork: a run started in a rewound turn is left out with the runs it started', () => {
+  const entries = parseTranscript(jsonl(user('Go'), call('t1', 'Agent', { prompt: 'x' }), result('t1', 'done')));
+  const files = (...runs) => subagentWork(runs, entries, 's1')?.files.map((f) => f.path) ?? [];
+  assert.deepEqual(files(run('a1', 1, ['/kept'], { toolUseId: 't1' }), run('a2', 2, ['/cut'], { toolUseId: 't9' })), ['/kept']);
+  const nested = (parent) => run('a3', 3, ['/nested'], { toolUseId: 'in-its-parents-log', parent });
+  assert.deepEqual(files(run('a1', 1, ['/kept'], { toolUseId: 't1' }), nested('a1')), ['/kept', '/nested']);
+  assert.deepEqual(files(run('a2', 2, ['/cut'], { toolUseId: 't9' }), nested('a2')), []);
+  // Nothing says which call started it, or its parent's log is gone.
+  assert.deepEqual(files(run('a4', 1, ['/unknown'])), ['/unknown']);
+  assert.deepEqual(files(nested('gone')), ['/nested']);
+  // Two that name each other don't loop.
+  assert.deepEqual(files(run('a5', 1, ['/x'], { parent: 'a6' }), run('a6', 2, ['/y'], { parent: 'a5' })), ['/x', '/y']);
 });
