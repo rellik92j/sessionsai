@@ -21,7 +21,7 @@ import {
   TurnOwners,
 } from './sessionParser';
 import { SessionSource, SOURCES, sourceOf } from './sources';
-import { changedFilesOf, fileKey, isShellTool, readFileOf, shellCommandOf, skillCallLoaded, SkillCalls, withoutHeredocs } from './tools';
+import { changedFilesOf, FileCalls, fileKey, isShellTool, readFileOf, shellCommandOf, skillCallLoaded, SkillCalls, withoutHeredocs } from './tools';
 
 type ToolPart = Extract<TranscriptPart, { kind: 'tool_use' }>;
 
@@ -51,8 +51,6 @@ export interface HandoffFacts {
    */
   handoffNotes?: string[];
 }
-
-const MODIFY_TOOLS = new Set(['Edit', 'Write', 'MultiEdit', 'NotebookEdit']);
 
 /** A final message shorter than this ("Now tests.") is probably an interrupted turn, so the whole turn is used. */
 const MIN_FINAL_REPLY = 200;
@@ -232,13 +230,11 @@ export function collectHandoffFacts(text: string): HandoffFacts {
   const facts: HandoffFacts = { modified: [], read: [], todos: [], skills: [], mcpServers: [] };
   const skills = new Set<string>();
   const mcpServers = new Set<string>();
-  // Insertion order follows first use; re-adding moves a file to the end so the most recent ones survive the cap.
-  const modified = new Set<string>();
-  const read = new Set<string>();
-  const touch = (set: Set<string>, file: string) => {
-    set.delete(file);
-    set.add(file);
-  };
+  // As in Session details, not the files of a call that failed or was denied. Each is listed where it was last used, so
+  // the most recent ones survive the cap.
+  const changes = new FileCalls();
+  const reads = new FileCalls();
+  const byLastUse = (files: string[]) => [...new Set(files.reverse())].reverse();
   // The reply is the turn's final message (the text after its last tool call), which is what the user read. An
   // interrupted turn may end on a one-line "Now tests.", so the whole turn is kept too as a fallback.
   // What comes before the first prompt goes in a turn of its own.
@@ -270,12 +266,18 @@ export function collectHandoffFacts(text: string): HandoffFacts {
       continue;
     }
     const content = r.message?.content;
+    const parts: any[] = Array.isArray(content) ? content : [];
+    for (const p of r.type === 'user' ? parts : []) {
+      if (p?.type === 'tool_result') {
+        changes.result(p.tool_use_id, !!p.is_error);
+        reads.result(p.tool_use_id, !!p.is_error);
+      }
+    }
     if (cut && typeof r.uuid === 'string' && cut.has(r.uuid)) {
       // Not quoted as a request or a reply. A file it changed may still be changed on disk, so it stays listed.
-      for (const p of r.type === 'assistant' && Array.isArray(content) ? content : []) {
-        const file = p?.type === 'tool_use' && MODIFY_TOOLS.has(p.name) ? (p.input?.file_path ?? p.input?.notebook_path) : undefined;
-        if (typeof file === 'string' && file) {
-          touch(modified, file);
+      for (const p of r.type === 'assistant' ? parts : []) {
+        if (p?.type === 'tool_use') {
+          changes.call(p.id, changedFilesOf({ name: String(p.name ?? ''), args: p.input }));
         }
       }
       command = undefined;
@@ -303,7 +305,7 @@ export function collectHandoffFacts(text: string): HandoffFacts {
         startTurn(r, repeats ? [] : [c.text]);
         handoff.prompt(c.text);
       }
-      for (const p of Array.isArray(content) ? content : []) {
+      for (const p of parts) {
         // A skill is listed once it loaded: not an unknown one, a call a hook or the user refused, or one still running.
         const loaded = skillCalls.result(p);
         if (loaded !== undefined) {
@@ -360,14 +362,13 @@ export function collectHandoffFacts(text: string): HandoffFacts {
         if (server) {
           mcpServers.add(`mcp__${server}`);
         }
-        const file = p.input?.file_path ?? p.input?.notebook_path;
-        if (typeof file === 'string' && file) {
-          if (MODIFY_TOOLS.has(p.name)) {
-            touch(modified, file);
-            handoff.file(file, p.id);
-          } else if (p.name === 'Read') {
-            touch(read, file);
-          }
+        const call = { name: String(p.name ?? ''), args: p.input };
+        const changed = changedFilesOf(call);
+        changes.call(p.id, changed);
+        changed.forEach((file) => handoff.file(file, p.id));
+        const seen = readFileOf(call);
+        if (seen) {
+          reads.call(p.id, [seen]);
         }
         if (TODO_CALLS.has(p.name)) {
           const id = typeof p.id === 'string' ? p.id : undefined;
@@ -402,8 +403,9 @@ export function collectHandoffFacts(text: string): HandoffFacts {
   }
   facts.skills = [...skills];
   facts.mcpServers = [...mcpServers];
-  facts.modified = [...modified];
-  facts.read = [...read].filter((f) => !modified.has(f));
+  facts.modified = byLastUse(changes.files());
+  const changedKeys = new Set(facts.modified.map(fileKey));
+  facts.read = byLastUse(reads.files()).filter((f) => !changedKeys.has(fileKey(f)));
   facts.handoffNotes = handoff.list;
   return facts;
 }
