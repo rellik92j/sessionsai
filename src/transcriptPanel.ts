@@ -90,6 +90,7 @@ import { AppliedDefaults, DefaultsProber, ManagedSettings } from './defaultsProb
 import { lastUsedEffort, lastUsedMode, lastUsedModel } from './lastUsed';
 import { e2eEnv, e2eRecord } from './e2eEnv';
 import { listMentionFiles } from './fileMentions';
+import { forkLabel, ForkLinks, forkLinks } from './forks';
 import { escapeHtml, formatDateTime, formatTokens, formatUsd } from './format';
 import {
   renderRunMessage,
@@ -226,11 +227,13 @@ interface TranscriptTab {
   /** What the page was last drawn from, so a live update can tell whether the log changed and send only what did. */
   shown?: { file: string; sig: string; blocks: string[]; shape: string };
   /**
-   * The agent vault items as last drawn (SA-437): the header's chips without the vault chip, the whole chips, and the
+   * The agent vault items as last drawn (SA-437): the header's chips without the fork and vault chips, the whole chips, and the
    * keys the page's `openVaultItem` indexes name, owned first, then touched.
    */
   vaultDrawn?: { chipsBase: string; chips: string; keys: string[] };
-  /** A redraw of the vault items is waiting in the queue. */
+  /** The fork chip and the list of forks as last drawn (SA-733), so sessions that leave them alone redraw nothing. */
+  forksDrawn?: string;
+  /** A redraw of the vault items and forks is waiting in the queue. */
   vaultQueued?: boolean;
   /** When the page was last set (webview.html), which FOCUS_ON_LOAD_MS counts from. */
   pageSetAt?: number;
@@ -1342,6 +1345,10 @@ export class TranscriptPanels {
           this.adopt(tab);
         } else {
           this.update(tab);
+          // A session was forked from this one, or its original was renamed or deleted: its own log says nothing.
+          if (tab.forksDrawn !== undefined && forksHtml(this.forksFor(tab)) !== tab.forksDrawn) {
+            this.refreshLinks(tab);
+          }
         }
       }
       // A kept-warm session's next real turn says whether it read the context from the cache.
@@ -1844,39 +1851,64 @@ export class TranscriptPanels {
     }
   }
 
+  /**
+   * Where the tab's session was forked from, and its own forks (SA-733); none for a run, a new session's tab, or before
+   * the sessions are loaded, when an original would seem gone.
+   */
+  private forksFor(tab: TranscriptTab): ForkLinks | undefined {
+    return tab.run || tab.draft || !this.model.isLoaded ? undefined : forkLinks(tab.session, this.model.allSessions);
+  }
+
+  /** A fork's chip, or a row under Forks in Session details: opens that session, if it is still one of the tab's own. */
+  private async openForkLink(tab: TranscriptTab, key: string | undefined): Promise<void> {
+    const links = this.forksFor(tab);
+    const known = key !== undefined && (links?.from?.key === key || links?.forks.some((f) => f.key === key));
+    const session = known ? this.model.find(key) : undefined;
+    if (session) {
+      await this.open(session);
+    }
+  }
+
   /** The vault changed (SA-437): each tab's vault chip and Session details follow, without reading its log again. */
   private refreshVaultItems(): void {
     for (const tab of this.tabs()) {
-      if (tab.vaultQueued || tab.disposed || !tab.shown || !tab.vaultDrawn) {
-        continue;
-      }
-      tab.vaultQueued = true;
-      tab.queue = tab.queue
-        .then(async () => {
-          tab.vaultQueued = false;
-          const drawn = tab.vaultDrawn;
-          if (tab.disposed || !tab.shown || !tab.insights || !drawn) {
-            return;
-          }
-          const items = this.vaultItemsFor(tab);
-          const chips = drawn.chipsBase + renderVaultChip(items);
-          const progress = await this.subagentProgress(tab, tab.insights);
-          const side = renderSideSections(tab.insights, projectPath(tab.session), progress, this.vaultServerFor(tab), items);
-          tab.vaultDrawn = { chipsBase: drawn.chipsBase, chips, keys: vaultKeys(items) };
-          const update: { type: 'update'; chips?: string; side?: string } = { type: 'update' };
-          if (chips !== drawn.chips) {
-            update.chips = chips;
-          }
-          if (side !== tab.sideHtml) {
-            tab.sideHtml = side;
-            update.side = side;
-          }
-          if (update.chips !== undefined || update.side !== undefined) {
-            panelPost(tab, update);
-          }
-        })
-        .catch(() => undefined);
+      this.refreshLinks(tab);
     }
+  }
+
+  /** Draws the tab's fork and vault chips, and Session details, again where they changed, without reading its log. */
+  private refreshLinks(tab: TranscriptTab): void {
+    if (tab.vaultQueued || tab.disposed || !tab.shown || !tab.vaultDrawn) {
+      return;
+    }
+    tab.vaultQueued = true;
+    tab.queue = tab.queue
+      .then(async () => {
+        tab.vaultQueued = false;
+        const drawn = tab.vaultDrawn;
+        if (tab.disposed || !tab.shown || !tab.insights || !drawn) {
+          return;
+        }
+        const items = this.vaultItemsFor(tab);
+        const forks = this.forksFor(tab);
+        const chips = drawn.chipsBase + renderForkChip(forks) + renderVaultChip(items);
+        const progress = await this.subagentProgress(tab, tab.insights);
+        const side = renderSideSections(tab.insights, projectPath(tab.session), progress, this.vaultServerFor(tab), items, forks);
+        tab.vaultDrawn = { chipsBase: drawn.chipsBase, chips, keys: vaultKeys(items) };
+        tab.forksDrawn = forksHtml(forks);
+        const update: { type: 'update'; chips?: string; side?: string } = { type: 'update' };
+        if (chips !== drawn.chips) {
+          update.chips = chips;
+        }
+        if (side !== tab.sideHtml) {
+          tab.sideHtml = side;
+          update.side = side;
+        }
+        if (update.chips !== undefined || update.side !== undefined) {
+          panelPost(tab, update);
+        }
+      })
+      .catch(() => undefined);
   }
 
   /** The page's vault chip or a Session details row: the item at that place in the tab's list, never a key from the page. */
@@ -1904,7 +1936,7 @@ export class TranscriptPanels {
           return;
         }
         const progress = await this.subagentProgress(tab, tab.insights);
-        const side = renderSideSections(tab.insights, projectPath(tab.session), progress, this.vaultServerFor(tab), this.vaultItemsFor(tab));
+        const side = renderSideSections(tab.insights, projectPath(tab.session), progress, this.vaultServerFor(tab), this.vaultItemsFor(tab), this.forksFor(tab));
         if (side !== tab.sideHtml) {
           tab.sideHtml = side;
           panelPost(tab, { type: 'update', side });
@@ -2848,6 +2880,12 @@ export class TranscriptPanels {
           break;
         case 'openVaultItem':
           this.openVaultItem(tab, msg.arg);
+          break;
+        case 'openForkOrigin':
+          await this.openForkLink(tab, this.forksFor(tab)?.from?.key);
+          break;
+        case 'openFork':
+          await this.openForkLink(tab, typeof msg.arg === 'string' ? msg.arg : undefined);
           break;
         case 'openVaultHref': {
           // Only the first item's HANDOFF is drawn, so a link is that item's.
@@ -5367,6 +5405,7 @@ export class TranscriptPanels {
       insights,
       vaultServer: this.vaultServerFor(tab),
       vaultItems: this.vaultItemsFor(tab),
+      forks: this.forksFor(tab),
       subagentProgress,
       hasClaudeCode: this.hasClaudeCode(),
       cspSource: webview.cspSource,
@@ -5407,6 +5446,7 @@ export class TranscriptPanels {
     tab.liveHtml = options.liveNotice;
     tab.sideHtml = parts.side;
     tab.vaultDrawn = { chipsBase: parts.chipsBase, chips: parts.chips, keys: vaultKeys(options.vaultItems) };
+    tab.forksDrawn = forksHtml(options.forks);
     tab.shown = { file, sig, blocks: parts.blocks, shape: parts.shape };
     tab.drawn = subagentProgress?.size ? { entries, showThinking, running: runningKey(entries, subagentProgress), subagent: options.subagent } : undefined;
     tab.images = { file, byId: promptImages(entries) };
@@ -6448,6 +6488,8 @@ interface HtmlOptions {
   vaultServer?: VaultServerRecord;
   /** The agent vault items the session (or the run) worked on, for the header chip and the side panel (SA-437). */
   vaultItems?: TabVault;
+  /** Where the session was forked from, for the header chip, and its own forks, for the side panel (SA-733). */
+  forks?: ForkLinks;
   /** Search words for transcript.js to mark. */
   highlight?: string[];
   /** Shown in the shared preview tab: offer "Keep open". */
@@ -7420,7 +7462,7 @@ export function vaultServerRow(v: VaultServerRecord): string {
  * The session's side panel: what it changed and committed, what it used, and its prompts to jump between.
  * Every list comes from the transcript, so it shows what the log records, not what is on disk now.
  */
-export function renderSideSections(ins: SessionInsights, cwd: string, progress?: Map<string, RowProgress>, vault?: VaultServerRecord, vaultItems?: TabVault): string {
+export function renderSideSections(ins: SessionInsights, cwd: string, progress?: Map<string, RowProgress>, vault?: VaultServerRecord, vaultItems?: TabVault, forks?: ForkLinks): string {
   const fileRow = (f: FileTouch, changed: boolean) => {
     const rel = shortPath(f.path, cwd);
     const name = rel.split('/').pop() ?? rel;
@@ -7576,6 +7618,7 @@ export function renderSideSections(ins: SessionInsights, cwd: string, progress?:
       }),
     ),
     vaultItemsSection(vaultItems),
+    forksSection(forks),
     todosSection(),
     sideSection(
       'skills',
@@ -7635,6 +7678,34 @@ function renderSide(sections: string, width: number): string {
   <div class="side-body" id="side-body">${sections}</div>
 </aside>`;
 }
+
+/** The header's chip on a fork (SA-733): the session it came from, which it opens, or that its log is gone. */
+export function renderForkChip(f: ForkLinks | undefined): string {
+  if (!f?.from) {
+    return '';
+  }
+  const { text, tip, opens } = forkLabel(f.from);
+  const inside = `<i class="codicon codicon-repo-forked"></i><span>${escapeHtml(text)}</span>`;
+  return opens
+    ? `<button class="chip fork" data-cmd="openForkOrigin" title="${escapeHtml(tip)}">${inside}</button>`
+    : `<span class="chip fork" title="${escapeHtml(tip)}">${inside}</span>`;
+}
+
+/** Session details' Forks section (SA-733): the sessions forked from this one, each row opening that fork. */
+function forksSection(f: ForkLinks | undefined): string {
+  return sideSection(
+    'forks',
+    'repo-forked',
+    'Forks',
+    (f?.forks ?? []).map(
+      (r) =>
+        `<li><button class="side-row" data-cmd="openFork" data-arg="${escapeHtml(r.key)}" title="Open the fork: ${escapeHtml(r.title)}"><span class="side-main">${escapeHtml(r.title)}</span><span class="side-sub">Last active ${escapeHtml(formatDateTime(r.lastTime))}</span></button></li>`,
+    ),
+  );
+}
+
+/** All a tab shows of its session's forks, to tell whether a change to the sessions changes it. */
+const forksHtml = (f: ForkLinks | undefined): string => renderForkChip(f) + forksSection(f);
 
 /** The keys a tab's `openVaultItem` indexes name (SA-437): the owned items, then the touched ones. */
 export function vaultKeys(v: TabVault | undefined): string[] {
@@ -7782,7 +7853,7 @@ export interface PageParts {
   title: string;
   blocks: string[];
   chips: string;
-  /** `chips` without the agent vault chip (SA-437), which a change to the vault redraws on its own. */
+  /** `chips` without the fork chip (SA-733) and the agent vault chip (SA-437), which are redrawn on their own. */
   chipsBase: string;
   /** The usage tiles and cost breakdown under the title; empty for a run or a source without usage. */
   heroStats: string;
@@ -7810,13 +7881,13 @@ export function pageParts(session: SessionInfo, entries: TranscriptEntry[], o: H
   return {
     title: sub ? `${sub.name}: ${sub.description ?? 'subagent run'}` : session.title,
     blocks: renderBlocks(session, entries, o),
-    chips: chipsBase + renderVaultChip(o.vaultItems),
+    chips: chipsBase + renderForkChip(o.forks) + renderVaultChip(o.vaultItems),
     chipsBase,
     heroStats: usage ? renderStats(usage, keepWarm) : '',
     strip,
     toolCount,
     toolLabel: toolLabelText(toolCount),
-    side: renderSideSections(o.insights ?? collectInsights(entries), projectPath(session), o.subagentProgress, sub ? undefined : o.vaultServer, o.vaultItems),
+    side: renderSideSections(o.insights ?? collectInsights(entries), projectPath(session), o.subagentProgress, sub ? undefined : o.vaultServer, o.vaultItems, o.forks),
     composer: composer && { context: composer.context, cacheExpires: composer.cacheExpires, contextTokens: composer.contextTokens },
     shape: JSON.stringify([!!usage, toolCount > 0, !!strip]),
   };

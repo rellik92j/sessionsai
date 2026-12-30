@@ -230,6 +230,12 @@ body.header-pinned .topbar { box-shadow: none; background: var(--vscode-editor-b
 .chip.agent { color: var(--vscode-charts-orange, var(--claude)); border-color: color-mix(in srgb, var(--vscode-charts-orange, var(--claude)) 35%, transparent); }
 .chip.pr { color: var(--purple); border-color: color-mix(in srgb, var(--purple) 40%, transparent); cursor: pointer; }
 .chip.pr:hover { background: color-mix(in srgb, var(--purple) 14%, transparent); }
+/* Where a fork came from (SA-733); a click opens the original. A long title is cut, and whole in the tooltip. */
+.chip.fork { max-width: min(100%, 420px); }
+.chip.fork .codicon { flex: none; }
+.chip.fork > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+button.chip.fork { cursor: pointer; color: var(--vscode-foreground); }
+button.chip.fork:hover { background: var(--subtle-2); }
 /* The agent vault item the session worked on (SA-437): its key and status, coloured by the status; opens the item. */
 .chip.vault, .chip.vault-runs { --vault: var(--vscode-charts-blue, #3794ff); color: var(--vault); border-color: color-mix(in srgb, var(--vault) 40%, transparent); cursor: pointer; }
 .chip.vault:hover, .chip.vault-runs:hover { background: color-mix(in srgb, var(--vault) 14%, transparent); }
