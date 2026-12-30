@@ -404,7 +404,7 @@ test("catalog: with a COPILOT_HOME that has no drive the user's own skills are o
   for (const dir of ['repo/.git', 'repo/team/theirs', 'repo/team/linked', 'home/skills/mine']) fs.mkdirSync(at(dir), { recursive: true });
   fs.symlinkSync(at('repo', 'team', 'linked'), at('home', 'skills', 'linked'), 'junction');
   process.env.COPILOT_HOME = at('home').slice(2);
-  const { opening } = await sessionSetup(async () => ({ settings: {} }), at('repo'), () => undefined);
+  const { opening } = await sessionSetup({}, at('repo'), () => undefined);
   const { c } = catalog([]);
   c.setTrusted(at('repo'), false, opening.skills.directories);
   // As Copilot CLI's event gives them: with the drive.

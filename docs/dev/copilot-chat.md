@@ -38,14 +38,15 @@ the `~/.copilot/logs/process-*.log` files the runs wrote, all deleted afterwards
   and an info notice says why (`dropEffortOnAuto`, e2e `copilot-effort-on-auto`). Picking Auto itself already sends
   none. A new session created with no model whose reply names no model is not caught: its level goes with it.
 - **Turn end** is `session.idle` (`aborted: true` after Stop).
-- **Permissions.** The session is opened with `permissions: { request: true }`, and the runtime asks about every tool
-  call with a `permission.requested` event, **reads included**, even of a file in the session's folder (prompt mode
-  allows those by rule). The chat answers with `session.permissions.handlePendingPermissionRequest` by the mode it is in
-  at that moment (`permissionAnswer`). In Ask me, the default, it approves reads inside the folder and shows a card for
-  everything else (see "Approval cards"). In the other three: reads inside the folder always; writes inside the folder
-  in Allow edits and Allow all tools; shell commands whose `possiblePaths` are all inside the folder, MCP, custom tools
-  and memory in Allow all tools. URLs, hooks, extensions, unknown kinds and anything with `managedApprovalRequired` are
-  declined in all three. A mode change therefore applies to the next request, even mid-turn.
+- **Permissions.** The session is opened with `permissions: { request: true }`, and the runtime asks about every tool call
+  with a `permission.requested` event, **reads included**, even of a file in the session's folder (prompt mode allows those
+  by rule). The chat answers with `session.permissions.handlePendingPermissionRequest` by the mode it is in at that moment
+  (`permissionAnswer`). In Ask me, the default, it approves reads inside the folder and shows a card for everything else
+  (see "Approval cards"). In the other three: reads inside the folder always; writes inside the folder in Allow edits and
+  Allow all tools; shell commands whose `possiblePaths` are all inside the folder, MCP, custom tools and memory in Allow all
+  tools. URLs, hooks, extensions, unknown kinds and anything with `managedApprovalRequired` are declined in all three, and
+  so is a request to leave the sandbox, whatever its kind (see "The sandbox"). A mode change therefore applies to the next
+  request, even mid-turn.
 - **Declining.** Answering `{ kind: "reject" }` with no `feedback` **aborts the whole turn** (the tool's error code
   `rejected`, then an `abort` record and `session.idle` with `aborted: true`). Answering `{ kind: "user-not-available"
   }` is logged as `denied-no-approval-rule-and-could-not-request-from-user` with error code `denied`, and the model
@@ -81,6 +82,153 @@ The e2e stand-in (`test/e2e/stand-in-copilot.mjs`) speaks this protocol when sta
 It says a session's folder is trusted, unless `COPILOT_HOME/e2e-folder-untrusted.txt` exists (docs/dev/e2e.md, "The stand-in
 copilot").
 
+### The session's permission mode (SA-795)
+
+A Copilot CLI session has a permission mode of its own: `manual` (Manual Approval), `assisted` or `allow-all`. In
+`allow-all` the runtime asks the chat about no tool call, and in `assisted` a request comes with a model's advice on it. The
+permission button answers plain requests, so `followModeButton` has the session in `manual` before **every** message, new
+sessions included:
+
+1. `session.permissions.getMode { sessionId }`. On `manual`, done.
+2. On anything else, or no answer: `session.permissions.clearResumeEscalation { sessionId }`, then `getMode` again.
+3. Still not `manual`: the message is not sent. It goes back to the box and the tab says why. The next one tries again.
+
+It comes after `session.create` or `session.resume` and before the sandbox and the folder's trust, whose question can stay
+open for minutes and whose options start the repository's servers and hooks. Each request has `MODE_WAIT_MS` (5 s). Stop
+during it sends the message back with no error. The tab notes a mode other than `manual` once per chat. The note names no
+mode when the first `getMode` gave none and the session was `manual` once cleared.
+
+**What a resume brings back** (1.0.123):
+
+| Done before | Mode on resume |
+|---|---|
+| `/allow-all` or `/permissions` in the terminal, `copilot --allow-all`, `session.permissions.setMode` | that mode |
+| `--allow-all-tools`, `COPILOT_ALLOW_ALL`, `defaultPermissionMode` | `manual` |
+
+The log's record is `session.permissions_changed`, with `allowAllPermissionMode` at `on` (`allow-all`), `auto` (`assisted`)
+or `off`, unlike the `mode` that the type file names.
+
+**The clearing call:**
+- It writes no record, so a resume in the terminal has the session's own mode again. `permissions.mode` on
+  `session.resume` sets the mode too, but writes a record, and the terminal would lose its own.
+- It holds for the session as it is open. A detach and a resume in the same process bring the mode back.
+- The mode stays `manual` after trusting the folder, `session.options.update` and `session.model.switchTo`.
+- `getMode` took 0.7 ms and the call 2.2 ms. 1.0.116, 1.0.117 and 1.0.122 have both.
+
+**What it leaves,** and the runtime doesn't ask about: approvals saved for the repository (`permissions-config.json`), and
+what the terminal's path prompts allowed for the session, which comes back with a resume
+(`session.permission_grants_recorded`). It leaves the agent mode and the sandbox alone too (see "The sandbox").
+
+A saved approval for writes covers the session's folder and the Temp folder, which Copilot CLI counts as inside. Seen in
+1.0.123, with "don't ask again for file operations when in this repo" answered in the terminal, there on a file outside
+both, and the same in **Read only** and **Allow all tools**:
+
+| Write to | The same session, resumed | A new session |
+|---|---|---|
+| a file in the folder, or in Temp | runs, not asked about | runs, not asked about |
+| the file outside that the answer was given on, or another | declined | declined |
+| a file outside whose path the terminal was told to remember for the session | runs, not asked about | declined |
+
+The terminal asks about the path of a file outside before it asks about the edit, and does so again for the next one.
+
+**A process per message** needs none of this: prompt mode makes the same call itself.
+
+**Not checked:** a session with a schedule (`/every`) or extensions, between its resume and the call.
+
+`node scripts/check-copilot-permissions.mjs` goes through the button's modes against a real `copilot`, with a stand-in model,
+for a session in each of the three modes, or for one made by hand in a scratch home (`--session`). It costs nothing. Run it
+when a new Copilot CLI is out: one that renames `manual` would keep every message from being sent.
+
+### The sandbox (SA-743)
+
+Copilot CLI has a sandbox for commands, off by default: `sandbox` in `COPILOT_HOME/settings.json`, set with `/sandbox` in the
+terminal. A runtime session has the sandbox its client passes, and it isn't in the session's log. So the chat reads the user's
+setting before **every** message and passes it on. The rules are in `src/copilotSandbox.ts`; `openRuntimeSession`,
+`wantedSandbox` and `followSandbox` use them.
+
+1. `user.settings.get {}`, which reads the file again on each call. When the setting can't be told, the message isn't sent
+   and no session is opened.
+2. When it is on, `session.create` and `session.resume` pass `permissions.sandbox` and `sandboxSource: "user_enabled"`. When it
+   is off they pass nothing.
+3. After the mode check, a setting that differs from what the open session has goes on with `session.options.update
+   { permissions: { sandbox, sandboxSource } }`. `user_disabled` is passed only for a setting read as off. An update that fails
+   sends the message back, and the next message passes the setting on again.
+4. `session.sandbox.getState { sessionId }`: when the sandbox should be on and `config.enabled` isn't `true`, the message goes
+   back. On with the user's setting off is an organization's policy, and the tab says so.
+5. `sandbox.getHostSupport {}` when the tab is about to say that it's on. With `supported: false` the sandbox stays on, commands
+   fail, and the tab says why.
+
+This comes before the folder's trust, which can start the repository's servers and hooks. Each request has `SANDBOX_WAIT_MS`
+(5 s). Stop during it sends the message back with no error. A running reply keeps the sandbox it began with.
+
+**What to pass** is the reply's `default` with the user's `value` over it, level by level, lists replaced. Tried with a folder
+granted, a folder in the repository denied and a host blocked (1.0.123):
+
+| Passed | Granted folder | Denied folder | Asking to leave, git and gh sign-in |
+|---|---|---|---|
+| `default` with `value` over it | written | blocked | on, as in the terminal |
+| `value` alone | written | blocked | off |
+| the `sandbox.settings.applyDefaults` reply | blocked | written | on |
+
+That reply has the rules under `filesystem` and `network`. `permissions.sandbox` wants them under `userPolicy`, and drops others
+with no error. `sandbox: null` succeeds and changes nothing.
+
+**A settings file Copilot CLI can't use** gives the defaults with `isDefault: true` and no warning, so the sandbox is off:
+broken JSON, a wrong type in any key (`"enabled": "true"`, `"sandbox": true`, `"model": 5`). On that reply the chat reads the
+file itself (`seemsOn`). If it seems to turn the sandbox on, or doesn't parse and has the word `sandbox` in it, the message goes
+back and the tab names the file. Comments, a byte order mark and `Sandbox` in any case are fine for Copilot CLI and for this
+check. A stored `"sandbox": {}` has `isDefault: false`.
+
+**When a change waits.** The sandbox lets commands write in the session's folder, in the folders the user granted and, as a rule
+(below), in the repository that holds the session's folder. When the settings file is in one of those (`canChangeSettings`), a
+sandbox that is on stays as it is until the chat is started again, and the tab says so. Turning it on counts at once
+everywhere. In a chat on the home folder a sandboxed command could change the file, and so could the `edit` tool.
+
+From a subfolder of a repository, a `node` command wrote at the repository's root and in its other folders, in a trusted folder
+and in one that isn't. It didn't where the repository held Copilot CLI's own folder: the home folder as the repository, or
+`COPILOT_HOME` inside it. There the settings file couldn't be written from the subfolder either, and `canChangeSettings` counts
+it all the same. With no repository the folder above was closed too. `create` and `Set-Content` at the root asked to leave the
+sandbox everywhere (1.0.123 on Windows).
+
+**Requests to leave** have `requestSandboxBypass: true`, and Copilot CLI's reason in `requestSandboxBypassReason`:
+
+| Call | Asks |
+|---|---|
+| `create` or `view` outside, or in a denied folder in the repository | to leave, at once |
+| `Set-Content` there | a plain request, then a second one to leave, with `requestSandboxPermissive` too |
+| a detached command, whatever it does | to leave, at once |
+| `node -e` that writes outside | plainly; the write is blocked, with no second request |
+
+- `asksToLeave` counts either flag. With `requestSandboxPermissive`, a retry that is still blocked runs outside the sandbox
+  with no other question, so its card says the same.
+- Ask me shows a card with no Allow for this session, though the request can have `canOfferSessionApproval: true`. One approval
+  covers one call.
+- The other modes answer `user-not-available`, and so does picking one of them while the card waits. Nothing is written or read
+  then. A shell command kept in this way ends as a success, so the tab's note is made with the answer (`noteKeptIn`).
+- An approval saved in the terminal for the repository, or for a command, doesn't cover one: the request came all the same
+  (1.0.123, for `create` outside and in a denied folder, and for a detached command).
+
+**What leaves the sandbox as it is:** trusting the folder and its `session.options.update`, `clearResumeEscalation`, and
+`/sandbox disable session` sent as a message. A subagent's commands run in it too. In a trusted folder, the repository's
+`.github/copilot/settings.json` changed nothing about it.
+
+**The agent vault's server** (SA-431) doesn't start in the sandbox, so the session has no vault tools: the server can't read its
+own files in the extension's folder. With that folder under `readonlyPaths` it starts and reads the vault, and a write fails at
+the vault's lock. With the vault under `readwritePaths` as well, or with `sandboxMcpServers: false`, it writes and commits. The
+chat grants none of these by itself (1.0.123 on Windows, the server started by VS Code's own executable).
+
+**A process per message** needs none of this. Prompt mode reads the setting itself, declines a request to leave, and has the
+sandbox off, with no word, for a file it can't use. A change there counts from the next message everywhere.
+
+**Checked 2026-12-30 with 1.0.123 on Windows**, throwaway homes and folders, a stand-in model on localhost. 1.0.116, 1.0.117
+and 1.0.122 have the same setting, `getState`, updates and requests. **Not checked:** macOS and Linux, a computer that can't run
+the sandbox, and a real organization's policy. **Not seen by the chat:** a sandbox turned on for one terminal session
+(`--sandbox`, `/sandbox enable session`), which Copilot CLI doesn't save.
+
+`node scripts/check-copilot-sandbox.mjs` runs the chat's own code against a real `copilot`, with a stand-in model: new and
+resumed sessions, each mode, granted and denied folders, changes between messages, and a chat on the home folder. It costs
+nothing. Run it when a new Copilot CLI is out: one that moves the setting would keep every message from being sent.
+
 ### Folder trust (SA-702, SA-691)
 
 What a repository brings to a chat (its skills, custom agents, hooks and MCP servers, and the `lsp` tool) follows the
@@ -89,7 +237,8 @@ doesn't trust the folder. The options and the questions are in `src/copilotTrust
 `followFolderTrust` use them.
 
 1. `user.settings.get {}` for `skillDirectories`, `disabledSkills` and `ignoredSkillsLocations`: the runtime applies none
-   of the three to a session by itself. No answer means none of them.
+   of the three to a session by itself. The same reply has the sandbox, and with no answer no session is opened (see
+   "The sandbox").
 2. `session.create` and `session.resume` always pass the options of `sessionSetup`: `enableConfigDiscovery: false`,
    `hooks: { enableRepositoryHooks: false }`, `tools: { excludedTools: ['lsp'] }`, and the user's own folders as
    `skills.directories` and `agents.directories`. Those are `skills` and `agents` under `COPILOT_HOME`, else under
@@ -219,8 +368,8 @@ Windows: edits of an existing file (`test/fixtures/copilot-runtime/edit-rejected
   too, and the two host names do not match each other: either may decline a file that is inside, never approve one that
   is not. A drive letter mapped to WSL looks like any other drive, so there case is still ignored.
 - **Closing a card.** A mode picked while it waits answers it by that mode. Stop sends `session.abort`, then a bare
-  `reject`. End chat rejects it with `ENDED_DENY_MESSAGE`, so the running turn can finish; a request after that is
-  declined with `user-not-available`. A `permission.completed` for a waiting card closes it as answered elsewhere.
+  `reject`, also for a request that comes after it, in every mode. End chat rejects it with `ENDED_DENY_MESSAGE`, so the
+  running turn can finish; a request after that is declined with `user-not-available`. A `permission.completed` for a waiting card closes it as answered elsewhere.
 - **In the log** a call rejected with feedback is a `tool.execution_complete` with `error.code: "denied"`, the same code a
   call no rule allows has, so only its text ("The user rejected this tool call. …") tells them apart (seen). A bare
   `reject` has the code `rejected` (seen). The transcript reads both as declined by the user, with the note

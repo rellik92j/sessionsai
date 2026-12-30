@@ -4,6 +4,7 @@
 
 import type { CopilotCard } from './claudeChat';
 import { writeTargets } from './copilotRuntime';
+import { asksToLeave } from './copilotSandbox';
 import { diffPaths } from './diffPaths';
 import { escapeHtml } from './format';
 
@@ -100,9 +101,6 @@ export function copilotCardDetail(card: CopilotCard, ask: Record<string, unknown
   const { toolCallId: _call, intention: _intention, canOfferSessionApproval: _offer, ...rest } = ask;
   const warning = str(ask.warning)?.trim();
   const why = str(ask.requestSandboxBypassReason)?.trim();
-  const bypass =
-    ask.requestSandboxBypass !== true
-      ? ''
-      : warn(`${ask.requestSandboxPermissive === true ? 'Asks to run with its sandbox no longer blocking files and processes' : 'Asks to run outside its sandbox'}${why ? `: ${why}` : '.'}`);
-  return (detailOf(card, ask) ?? json(rest)) + (warning ? warn(warning) : '') + bypass;
+  const leaves = asksToLeave(ask) ? warn(`Asks to leave the sandbox. If you allow it, this can run with your full access to the computer.${why ? ` Copilot CLI's reason: ${why}` : ''}`) : '';
+  return (detailOf(card, ask) ?? json(rest)) + (warning ? warn(warning) : '') + leaves;
 }

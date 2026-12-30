@@ -5,13 +5,13 @@ const assert = require('node:assert/strict');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { inRepository, REAL_PATH_WAIT_MS, sessionSetup, trustedByEnvironment, trustQuestion, TrustAnswers, TRUSTED_OPTIONS } = require('../out/copilotTrust');
+const { inRepository, REAL_PATH_WAIT_MS, sessionSetup, trustedByEnvironment, trustQuestion, TrustAnswers, TRUSTED_OPTIONS, userSettings } = require('../out/copilotTrust');
 
 const HOME = path.resolve('/home/me');
 const FOLDER = path.resolve('/w/proj');
 /** A disk that has every path, with no links and no repository. */
 const PLAIN = { realpath: async (p) => p, lstat: () => Promise.reject(Object.assign(new Error('none'), { code: 'ENOENT' })) };
-const setup = (env, settings = {}, folder = FOLDER, disk = PLAIN) => sessionSetup(async () => ({ settings }), folder, () => undefined, env, HOME, disk);
+const setup = (env, settings = {}, folder = FOLDER, disk = PLAIN) => sessionSetup(settings, folder, () => undefined, env, HOME, disk);
 
 test("the user's own folders: under COPILOT_HOME, else ~/.copilot and ~/.agents/skills; none for a COPILOT_HOME that is no full path", async () => {
   const at = path.resolve('/elsewhere/copilot');
@@ -99,7 +99,7 @@ test('an added skill folder anywhere in the repository waits for trust, by real 
     // The root of whichever drive the session's folder is on.
     ...(process.platform === 'win32' ? [['no drive', at('plain/a'), at('plain/team').slice(2), true]] : []),
   ]) {
-    const { opening, trusted } = await sessionSetup(async () => ({ settings: { skillDirectories: { value: [added] } } }), folder, () => undefined, {}, HOME);
+    const { opening, trusted } = await sessionSetup({ skillDirectories: { value: [added] } }, folder, () => undefined, {}, HOME);
     const full = path.resolve(folder, added);
     assert.equal(opening.skills.directories.includes(full), !waits, name);
     assert.ok((trusted.skills ?? opening.skills).directories.includes(full), `${name}: there once trusted`);
@@ -108,7 +108,7 @@ test('an added skill folder anywhere in the repository waits for trust, by real 
 
 test('a skill folder added by its full path outside the repository loads without trust, also when a relative entry leads to it', async (t) => {
   const { at } = world(t);
-  const { opening } = await sessionSetup(async () => ({ settings: { skillDirectories: { value: ['../outside', at('outside')] } } }), at('repo'), () => undefined, {}, HOME);
+  const { opening } = await sessionSetup({ skillDirectories: { value: ['../outside', at('outside')] } }, at('repo'), () => undefined, {}, HOME);
   assert.equal(opening.skills.directories.filter((d) => d === at('outside')).length, 1);
 });
 
@@ -139,13 +139,12 @@ test('an added folder waits for trust when the disk does not say where it is, or
 test('settings that cannot be read, or have another shape, leave only the two folders', async () => {
   const { opening } = await setup({});
   const lines = [];
-  const failed = await sessionSetup(() => Promise.reject(new Error('Unhandled method')), FOLDER, (l) => lines.push(l), {}, HOME);
-  assert.deepEqual(failed.opening, opening);
+  assert.equal(await userSettings(() => Promise.reject(new Error('Unhandled method')), (l) => lines.push(l)), undefined);
   assert.match(lines[0], /Unhandled method/);
-  for (const settings of [null, 'x', { skillDirectories: 'x' }, { skillDirectories: { value: 'x' }, disabledSkills: null }]) {
+  assert.equal(await userSettings(async () => undefined, () => undefined), undefined);
+  for (const settings of [undefined, null, 'x', { skillDirectories: 'x' }, { skillDirectories: { value: 'x' }, disabledSkills: null }]) {
     assert.deepEqual((await setup({}, settings)).opening, opening, JSON.stringify(settings));
   }
-  assert.deepEqual((await sessionSetup(async () => undefined, FOLDER, () => undefined, {}, HOME)).opening, opening);
 });
 
 test('COPILOT_ALLOW_ALL trusts the folder at exactly "true"', () => {
