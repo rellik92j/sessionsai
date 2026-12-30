@@ -10480,7 +10480,7 @@ const SCENARIOS = [
     async run(ctx) {
       const since = eventMark(ctx);
       const sessionFiles = claudeLogs(ctx);
-      const before = readFileSync(logPath(ctx));
+      const before = readFileSync(logPath(ctx.s, ctx.id));
       const side = await sidebar(ctx);
       await pickInCardMenu(ctx, side, 'Fork Session');
       const frame = await newSessionTab(ctx);
@@ -10521,7 +10521,7 @@ const SCENARIOS = [
       await waitFor('the second turn to end', async () => (await userBubbles(made, second)) === 1 && /^Ready/.test(await chatState(made)), 30_000);
       const added = claudeLogs(ctx).filter((f) => !sessionFiles.includes(f));
       assert(added.length === 1 && added[0].endsWith(`${forkId}.jsonl`), `expected one fork, found ${JSON.stringify(added)}`);
-      assert(readFileSync(logPath(ctx)).equals(before), "the original's log changed");
+      assert(readFileSync(logPath(ctx.s, ctx.id)).equals(before), "the original's log changed");
     },
   },
   {
