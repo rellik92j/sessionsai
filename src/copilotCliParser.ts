@@ -30,6 +30,7 @@ import {
   isCommitCommand,
   isPrCreateCommand,
   isShellTool,
+  longCommand,
   patchFiles,
   skillCallLoaded,
 } from './tools';
@@ -303,6 +304,7 @@ function toolUse(id: unknown, name: unknown, args: unknown, cwd: string | undefi
     input: truncate(JSON.stringify(input, null, 2)),
     args: shortArgs(input),
     ...(patched.length ? { files: withFileEdits(patched, undefined, cwd) } : {}),
+    ...longCommand(String(name ?? ''), input),
     diff:
       typeof input?.old_str === 'string' && typeof input?.new_str === 'string'
         ? { before: truncate(input.old_str), after: truncate(input.new_str) }

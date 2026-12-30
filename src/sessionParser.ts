@@ -160,6 +160,13 @@ export type TranscriptPart =
        */
       files?: string[];
       /**
+       * The files a VS Code Chat call's message links to ("Read [](file:///c%3A/repo/a.ts)"), which is often all its log
+       * says of them. Read them through changedFilesOf and readFileOf (tools.ts).
+       */
+      linkedFiles?: string[];
+      /** A long shell command without its heredocs' text, since `input` is cut (Copilot CLI and VS Code Chat). */
+      command?: string;
+      /**
        * A `skill` call whose log names the skill differently from `args.skill`: the name the `skill:` search filter
        * counts it under (a Copilot CLI plugin skill as `<plugin>:<skill>`, from its `skill.invoked` record). The
        * details panel lists the skill under this name; `args`, `hint` and `input` stay as logged.
