@@ -13,12 +13,24 @@ Each session gets a card with:
 - the git branch;
 - the agent it ran as, for a session started with `claude --agent` (also shown in its transcript and on the Overview);
 - how many prompts it has (hover to see how many messages came from other Claude sessions);
+- where it came from, for [a fork](#forked-sessions) of another session;
 - badges for subagents and pull requests (click the pull request badge to open it);
 - what it cost, plus a couple of [usage badges](usage-and-cost.md#usage-on-the-sidebar-cards) when they're worth knowing about.
 
 A pulsing green dot marks sessions that were active in the last few minutes.
 
 A Claude Code session that is open in another Claude Code process right now, such as a terminal, gets a **Live in a terminal · idle** or **· working** tag. The wording follows where it runs. Its transcript then shows [a notice above the message box](transcripts.md#sessions-that-are-still-running) with what is still running in it.
+
+### Forked sessions
+
+A fork is a copy of a session that carries on by itself, made with `claude --fork-session` for example. It starts with everything said in the original up to then, so the two can look like the same session twice. A Claude Code session that was forked has a **Forked from *title*** label on its card and in its transcript's header, naming the session it came from. A long title is cut short; hover to read all of it. Click the label to open the original's transcript.
+
+- **Forked, original gone** means the session is a fork, but the original's log was deleted or isn't in the sessions folder, so there is nothing to open.
+- A fork of a fork names the fork it was made from, not the first session.
+- The original's [Session details](transcripts.md#session-details) lists its forks.
+- The label comes from what Claude Code wrote in the fork's log. Older versions of Claude Code (2.1.296, for example) didn't record it, so their forks have no label.
+
+What a fork's cost includes, and how the Overview counts it, is under [the Overview](usage-and-cost.md#the-overview).
 
 ### Agent-team sessions
 

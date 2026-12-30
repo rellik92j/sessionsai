@@ -393,6 +393,12 @@ time {
 .tag.agent { color: var(--vscode-charts-orange, var(--claude)); background: color-mix(in srgb, var(--vscode-charts-orange, var(--claude)) 14%, transparent); }
 .tag.pr { color: var(--vscode-charts-purple, #b180d7); background: color-mix(in srgb, var(--vscode-charts-purple, #b180d7) 15%, transparent); cursor: pointer; }
 .tag.pr:hover { background: color-mix(in srgb, var(--vscode-charts-purple, #b180d7) 28%, transparent); }
+/* Where a fork came from (SA-733). A long title is cut, so the tag leaves room beside it in a narrow sidebar. */
+.tag.fork { max-width: min(100%, 200px); }
+.tag.fork .codicon { flex: none; }
+.tag.fork > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+button.tag.fork { cursor: pointer; }
+button.tag.fork:hover { color: var(--vscode-foreground); }
 /* The agent vault item the session worked on (SA-437), coloured by its status; "N items" for its runs' items. */
 .tag.vault, .tag.vault-runs { --vault: var(--vscode-charts-blue, #3794ff); color: var(--vault); background: color-mix(in srgb, var(--vault) 14%, transparent); cursor: pointer; }
 .tag.vault:hover, .tag.vault-runs:hover { background: color-mix(in srgb, var(--vault) 26%, transparent); }
