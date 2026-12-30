@@ -72,6 +72,24 @@ export function killTurnTree(child: TurnProcess, deps: Partial<TreeKillDeps> = {
   }, d.graceMs);
 }
 
+/**
+ * `child`, started with turnSpawnOptions, as what a chat or a check holds on to: its kill() ends everything it started
+ * too (killTurnTree).
+ */
+export function killedWithTree(child: ChildProcess) {
+  return {
+    stdin: child.stdin,
+    stdout: child.stdout,
+    stderr: child.stderr,
+    get pid() {
+      return child.pid;
+    },
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    on: (event: string, f: (...a: any[]) => void) => child.on(event, f),
+    kill: () => killTurnTree(child),
+  };
+}
+
 /** Signals the turn's group; false when there is nothing left to wait for. */
 function signalGroup(child: TurnProcess, pgid: number, signal: NodeJS.Signals, d: TreeKillDeps): boolean {
   try {

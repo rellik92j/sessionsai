@@ -64,7 +64,8 @@
 // Started with no --resume and --no-session-persistence ("Check now"), it only answers initialize (with the login's
 // account) and get_usage; see below. Started so without --setting-sources (the `/` menu's probe, SA-187), it only
 // answers initialize with the commands below. Started so with `--setting-sources user` (the chat bar's defaults probe,
-// SA-266), it only answers get_settings, with the model and the model's own default effort.
+// SA-266) in a folder other than Check now's own `sessionsai-usage-*`, it only answers get_settings, with the model and
+// the model's own default effort.
 // In a chat, get_settings says that it took the `--settings` file, or, for one with `language: "e2e-refused"`, that it
 // refused it for that key (SA-622). Noted as `settings-asked`, with `refused`.
 // A remote_control control request turns Remote Control on or off (docs/dev/claude-stream-json.md section 10), with a
@@ -315,7 +316,7 @@ function findLog(id = sessionId) {
 // ask get_usage (docs/dev/claude-stream-json.md section 11). This mode answers that with fixed figures, 23% of the
 // 5-hour window and 64% of the weekly one, and exits when stdin closes. Its events carry no session id.
 // The `/` menu's probe (SA-187) starts it the same way, but in the session's own folder and without
-// `--setting-sources project`: it only answers `initialize`, with the same commands and details a chat's process lists,
+// `--setting-sources`: it only answers `initialize`, with the same commands and details a chat's process lists,
 // and writes nothing. Its events are `commands-probe-start` (args, cwd), `commands-probe-initialize` and
 // `commands-probe-exit`, with no session id. While <CLAUDE_CONFIG_DIR>/e2e-commands-probe-fail exists, it writes a line
 // to stderr and exits with code 1 before answering, as a Claude Code that cannot start does.
@@ -415,9 +416,9 @@ if (!args.includes('--resume') && args.includes('--no-session-persistence') && a
   await new Promise(() => {});
 }
 
-// The chat bar's defaults probe (SA-266) starts it as Check now does, but with `--setting-sources user` and every hook
-// off: it only answers get_settings, with an `applied` block in Claude Code's shape, the model `--model` resolves to
-// (else MODEL) and MODEL_DEFAULT_EFFORT, the model's own default, whatever the user's top-level effortLevel says, as
+// The chat bar's defaults probe (SA-266) starts it with `--setting-sources user` and every hook off, as Check
+// now does, so the folder tells them apart: `sessionsai-usage-*` is Check now's. The probe only answers get_settings,
+// with an `applied` block in Claude Code's shape, the model `--model` resolves to (else MODEL) and MODEL_DEFAULT_EFFORT, the model's own default, whatever the user's top-level effortLevel says, as
 // Claude Code does for a current model (SA-235). It writes nothing. Its events are `defaults-probe-start` (args, cwd),
 // `defaults-probe-asked` and `defaults-probe-exit`, with no session id. While <CLAUDE_CONFIG_DIR>/e2e-defaults-probe-fail
 // exists, it writes a line to stderr and exits with code 1 before answering, as a Claude Code that cannot start does.
@@ -426,7 +427,7 @@ if (!args.includes('--resume') && args.includes('--no-session-persistence') && a
 // Windows registry, the macOS plist, server-managed settings) and so wins first, as Claude Code's first-wins ranking
 // has it; else the sandbox's managed folder (SESSIONSAI_E2E_MANAGED_SETTINGS): its managed-settings.json, then each
 // managed-settings.d/*.json not starting with a dot, in name order, a later file's value replacing an earlier one's.
-if (!args.includes('--resume') && args.includes('--no-session-persistence') && args.includes('-p') && args[args.indexOf('--setting-sources') + 1] === 'user') {
+if (!args.includes('--resume') && args.includes('--no-session-persistence') && args.includes('-p') && args[args.indexOf('--setting-sources') + 1] === 'user' && !path.basename(process.cwd()).startsWith('sessionsai-usage-')) {
   const record = (event, extra = {}) => {
     if (eventsFile) appendFileSync(eventsFile, JSON.stringify({ t: Date.now(), pid: process.pid, event, ...extra }) + '\n');
   };
