@@ -506,6 +506,7 @@ const editorText = (pg) => pg.evaluate(() => [...document.querySelectorAll('.mon
 // ---------- search ----------
 
 const NEEDLE = 'zephyrquartz';
+const MARKED_WORD = 'quillmarten';
 const SEARCH_PROMPT = 'E2E transcript opened from a search';
 
 function searchLog(log) {
@@ -517,6 +518,15 @@ function searchLog(log) {
   log.text(25, `It is configured in ${NEEDLE}.json, next to the loader.\n\n${filler(40)}`);
   log.user(40, 'Thanks, that covers it.');
   log.text(45, 'Glad to help.');
+}
+
+const MARKED_PROMPT = 'E2E transcript growing under a search';
+
+function markedLog(log) {
+  log.user(0, MARKED_PROMPT);
+  log.text(5, `The ${MARKED_WORD} loader runs first.\n\n${filler(40)}`);
+  log.user(20, 'And then?');
+  log.text(25, `Then ${MARKED_WORD} reads its file, and ${MARKED_WORD} closes it.`);
 }
 
 // ---------- special messages ----------
@@ -1923,6 +1933,71 @@ export default {
           // Escape clears the marks.
           await press('Escape');
           await waitFor('Escape to clear the highlights', async () => (await count(ctx, 'mark.hit')) === 0 && (await count(ctx, '.findbar')) === 0);
+        } finally {
+          await (await sidebar(ctx)).fill('#q', '').catch(() => undefined);
+        }
+      },
+    },
+    {
+      // The session goes on while its transcript is open from a search: the messages drawn then are marked too (SA-758).
+      name: 'transcript-search-marks-while-growing',
+      prompt: MARKED_PROMPT,
+      log: (info) => logOf(info, markedLog),
+      async run(ctx) {
+        try {
+          await (await sidebar(ctx)).fill('#q', MARKED_WORD);
+          await waitFor('the search to narrow the sessions to this one', async () => {
+            const ids = await (await sidebar(ctx)).$$eval('.card', (cs) => cs.map((c) => c.dataset.id));
+            return ids.length === 1 && ids[0].endsWith(`:${ctx.id}`);
+          });
+          await (await sidebar(ctx)).click(`.card[data-id$=":${ctx.id}"]`);
+          await frameWith(ctx.page, `body[data-session*="${ctx.id}"][data-highlight]`, 'the transcript opened from the search');
+          await waitFor('the matches to be marked', async () => (await count(ctx, 'mark.hit')) === 3);
+          const which = async () => (await text(ctx, '.findbar .find-count'))[0];
+          /** The place of the current match among the marks, or -1 with none or several. */
+          const currentAt = async () =>
+            (await page(ctx)).$$eval('mark.hit', (ms) => (ms.filter((m) => m.classList.contains('current')).length === 1 ? ms.findIndex((m) => m.classList.contains('current')) : -1));
+          const press = async (sel) => (await page(ctx)).click(`.findbar [data-find="${sel}"]`);
+          // Onto the last match, in the reply that is about to grow.
+          await press('prev');
+          await waitFor('the last match to be the current one', async () => (await which()) === '3 of 3');
+          await (await page(ctx)).evaluate(() => {
+            window.__e2eKept = true;
+            window.__e2eReply = document.querySelector('mark.hit.current').closest('.block');
+          });
+
+          // More of that reply, which draws its whole message again, and two new messages.
+          const log = logs.get(ctx.id);
+          const from = log.lines.length;
+          log.text(30, `One more note on ${MARKED_WORD}.`);
+          log.user(100, `Does ${MARKED_WORD} retry?`);
+          log.text(105, 'It does, twice.');
+          log.flush(ctx.s, from);
+          await waitFor('the new messages to appear', async () => (await text(ctx, '.conversation')).join(' ').includes('It does, twice.'), 20_000);
+          const frame = await page(ctx);
+          assert(await frame.evaluate(() => window.__e2eKept === true && !window.__e2eReply.isConnected), 'the reply was not drawn again in place');
+          await waitFor('the matches in what was drawn to be marked', async () => (await count(ctx, 'mark.hit')) === 5, 5_000).catch(async (err) => {
+            throw new Error(`${err.message} (${await count(ctx, 'mark.hit')} marked, the bar says ${await which()})`);
+          });
+          const marked = await text(ctx, 'mark.hit');
+          assert(marked.every((m) => m === MARKED_WORD), `every mark is the searched word: ${JSON.stringify(marked)}`);
+          assert((await which()) === '3 of 5', `the bar counts every match, still on the third: ${await which()}`);
+          assert((await currentAt()) === 2, `the match the reader was on is still the current one: ${await currentAt()}`);
+
+          // The new marks can be stepped to, in their order on the page.
+          await press('next');
+          await waitFor('Next to move to the fourth match', async () => (await which()) === '4 of 5');
+          assert((await currentAt()) === 3, 'the fourth mark on the page is the current one');
+          assert(await inView(ctx, 'mark.hit', 3), 'the fourth match is scrolled into view');
+
+          // Cleared, it stays cleared: what is drawn after that has no marks.
+          await press('close');
+          await waitFor('the marks to clear', async () => (await count(ctx, 'mark.hit')) === 0 && (await count(ctx, '.findbar')) === 0);
+          const more = log.lines.length;
+          log.text(110, `That is all about ${MARKED_WORD}.`);
+          log.flush(ctx.s, more);
+          await waitFor('the last text to appear', async () => (await text(ctx, '.conversation')).join(' ').includes('That is all about'), 20_000);
+          assert((await count(ctx, 'mark.hit')) === 0, 'a message drawn after the marks were cleared has marks');
         } finally {
           await (await sidebar(ctx)).fill('#q', '').catch(() => undefined);
         }

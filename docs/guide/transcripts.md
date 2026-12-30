@@ -70,7 +70,7 @@ If a Claude Code conversation was rewound (with `/rewind` in a terminal, or by r
 
 ## Search in a transcript
 
-If you opened the transcript from a [search](sidebar-and-search.md#search), your search words are highlighted and it starts at the first match. Step through matches with F3 / Shift+F3, and press Esc to clear them.
+If you opened the transcript from a [search](sidebar-and-search.md#search), your search words are highlighted and it starts at the first match. Step through matches with F3 / Shift+F3, and press Esc to clear them. Messages that arrive while the transcript is open are highlighted and counted too.
 
 ## Session details
 
