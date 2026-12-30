@@ -688,14 +688,17 @@ export function runningTasks(log: string | Iterable<any>, options: { sidechain?:
 /** A tool call that is a subagent's last act; one after it does not mean it is working again. */
 const isLastAct = (name: unknown) => name === 'SubagentHandback';
 
-/**
- * Where a subagent that stopped to wait on its own background work stands, from its own log
- * (`subagents/agent-<id>.jsonl`): `working` when it has resumed since `since` and is mid-turn, `waiting` while
- * background work it started has no word of ending, or when no launch it started was seen to end at all, and `done`
- * when all of that has ended and it is not working: it will not resume, or is about to stop, and the main log hears
- * of it next.
- */
-export function waitingState(ownLog: string, since: number | undefined): 'working' | 'waiting' | 'done' {
+/** What a subagent's own log says for `waitingState`, whenever it began to wait. */
+export interface WaitingFacts {
+  /** When its last reply was written; none when the log has no reply, or its record no time. */
+  lastAt?: number;
+  /** Its last reply called a tool other than its last act: true, false, or undefined with no reply at all. */
+  calledTool?: boolean;
+  /** Background work it started was seen to end, and none is left running. */
+  over: boolean;
+}
+
+export function waitingFacts(ownLog: string): WaitingFacts {
   const tracker = trackTasks({ sidechain: true });
   let last: any;
   for (const r of records(ownLog)) {
@@ -704,14 +707,29 @@ export function waitingState(ownLog: string, since: number | undefined): 'workin
       last = r;
     }
   }
-  const lastAt = time(last?.timestamp);
-  const resumed = !!last && (since === undefined || (lastAt !== undefined && lastAt > since));
-  if (resumed && last.message.content.some((p: any) => p?.type === 'tool_use' && !isLastAct(p.name))) {
+  return {
+    lastAt: time(last?.timestamp),
+    calledTool: last?.message.content.some((p: any) => p?.type === 'tool_use' && !isLastAct(p.name)),
+    // Over only on evidence: a launch the log saw end. Background work of a kind not recognised here leaves no
+    // launch to see end, so the subagent stays waiting; dropping one that still waits would hide the fork warning.
+    over: !tracker.tasks().length && tracker.ended() > 0,
+  };
+}
+
+/**
+ * Where a subagent that stopped to wait on its own background work stands, from its own log
+ * (`subagents/agent-<id>.jsonl`) or what was read of it: `working` when it has resumed since `since` and is mid-turn, `waiting` while
+ * background work it started has no word of ending, or when no launch it started was seen to end at all, and `done`
+ * when all of that has ended and it is not working: it will not resume, or is about to stop, and the main log hears
+ * of it next.
+ */
+export function waitingState(ownLog: string | WaitingFacts, since: number | undefined): 'working' | 'waiting' | 'done' {
+  const { lastAt, calledTool, over } = typeof ownLog === 'string' ? waitingFacts(ownLog) : ownLog;
+  const resumed = since === undefined || (lastAt !== undefined && lastAt > since);
+  if (resumed && calledTool) {
     return 'working';
   }
-  // Done only on evidence: a launch the log saw end. Background work of a kind not recognised here leaves no
-  // launch to see end, so the subagent stays waiting; dropping one that still waits would hide the fork warning.
-  return tracker.tasks().length || !tracker.ended() ? 'waiting' : 'done';
+  return over ? 'done' : 'waiting';
 }
 
 /**
@@ -719,7 +737,7 @@ export function waitingState(ownLog: string, since: number | undefined): 'workin
  * be read, which leaves the task as it is): dropped once its background work has all ended, and no longer marked
  * waiting once it is working again.
  */
-export function settleWaiting(tasks: RunningTask[], ownLog: (agentId: string) => string | undefined): RunningTask[] {
+export function settleWaiting(tasks: RunningTask[], ownLog: (agentId: string) => WaitingFacts | undefined): RunningTask[] {
   const out: RunningTask[] = [];
   for (const t of tasks) {
     const log = t.kind === 'agent' && t.waiting ? ownLog(t.id) : undefined;
@@ -738,17 +756,20 @@ export function settleWaiting(tasks: RunningTask[], ownLog: (agentId: string) =>
   return out;
 }
 
-/** `settleWaiting`, reading the waiting subagents' own logs from `<sessionId>/subagents/` beside the session's log. */
-export async function settleWaitingFromDisk(tasks: RunningTask[], sessionFile: string, sessionId: string): Promise<RunningTask[]> {
+const readWaitingFacts = (logFile: string): Promise<WaitingFacts | undefined> => fs.readFile(logFile, 'utf8').then(waitingFacts, () => undefined);
+
+/**
+ * `settleWaiting`, with the waiting subagents' own logs from `<sessionId>/subagents/` beside the session's log. `read`
+ * gives one log's facts, undefined when it cannot be read (`SubagentLogs.waiting` keeps them until the log changes).
+ */
+export async function settleWaitingFromDisk(tasks: RunningTask[], sessionFile: string, sessionId: string, read = readWaitingFacts): Promise<RunningTask[]> {
   const waiting = tasks.filter((t) => t.kind === 'agent' && t.waiting && /^[\w-]+$/.test(t.id));
   if (!waiting.length) {
     return tasks;
   }
   const dir = path.join(path.dirname(sessionFile), sessionId, 'subagents');
-  const logs = new Map<string, string | undefined>(
-    await Promise.all(waiting.map(async (t) => [t.id, await fs.readFile(path.join(dir, `agent-${t.id}.jsonl`), 'utf8').catch(() => undefined)] as const)),
-  );
-  return settleWaiting(tasks, (id) => logs.get(id));
+  const facts = new Map(await Promise.all(waiting.map(async (t) => [t.id, await read(path.join(dir, `agent-${t.id}.jsonl`))] as const)));
+  return settleWaiting(tasks, (id) => facts.get(id));
 }
 
 /** What a session's log says still runs in the background, waiting subagents checked against their own logs. */
