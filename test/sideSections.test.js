@@ -380,3 +380,11 @@ test('By subagents: nothing when there is nothing, and one group when there are 
     assert.doesNotMatch(section, />Commits<|worktree|Show \d+ more/);
   }
 });
+
+test('MCP servers: a name a log gives is drawn as plain text, whatever is in it', () => {
+  const name = `<img src=x onerror="go()"> & 'co'`;
+  const html = renderSideSections(insights({ mcpServers: [{ name, count: 2 }] }), '');
+  const section = /<details class="side-section" data-section="mcp"[\s\S]*?<\/details>/.exec(html)?.[0] ?? '';
+  assert.match(section, /<span class="side-main">&lt;img src=x onerror=&quot;go\(\)&quot;&gt; &amp; &#39;co&#39;<\/span><span class="side-badge">×2<\/span>/);
+  assert.doesNotMatch(section, /<img/);
+});

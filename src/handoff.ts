@@ -21,7 +21,7 @@ import {
   TurnOwners,
 } from './sessionParser';
 import { SessionSource, SOURCES, sourceOf } from './sources';
-import { changedFilesOf, FileCalls, fileKey, isShellTool, readFileOf, shellCommandOf, skillCallLoaded, SkillCalls, withoutHeredocs } from './tools';
+import { changedFilesOf, FileCalls, fileKey, isShellTool, mcpServerOf, readFileOf, shellCommandOf, skillCallLoaded, SkillCalls, withoutHeredocs } from './tools';
 
 type ToolPart = Extract<TranscriptPart, { kind: 'tool_use' }>;
 
@@ -45,6 +45,11 @@ export interface HandoffFacts {
   skills: string[];
   /** MCP servers (connectors, plugin servers) whose tools the session called, as their tool prefix "mcp__<server>". */
   mcpServers: string[];
+  /**
+   * The same for a Copilot CLI session, by the servers' own names: its tool prefix is `<server>-`, not Claude Code's,
+   * so a prefix would be wrong in one of the two tools a handoff can go to.
+   */
+  mcpServerNames?: string[];
   /**
    * Where the session saved a handoff the user asked for ("save a handoff.md", a handoff skill): files and published
    * URLs, oldest first, so the last is the latest.
@@ -421,6 +426,7 @@ export function collectTranscriptFacts(entries: TranscriptEntry[], cwd?: string,
   facts.todos = unfinished(dbTodos ?? todoTracker(entries).todos);
   const skills = new Set<string>();
   const mcpServers = new Set<string>();
+  const mcpServerNames = new Set<string>();
   const modified = new Set<string>();
   const read = new Set<string>();
   const inFolder = (file: string) => (cwd && !path.isAbsolute(file) && !/^[A-Za-z]:[\\/]/.test(file) ? path.join(cwd, file) : file);
@@ -456,9 +462,11 @@ export function collectTranscriptFacts(entries: TranscriptEntry[], cwd?: string,
         final.push(p.text.trim());
       } else if (p.kind === 'tool_use') {
         final = [];
-        const server = /^mcp__(.+?)__/.exec(p.name)?.[1];
-        if (server) {
-          mcpServers.add(`mcp__${server}`);
+        const mcp = mcpServerOf(p);
+        if (mcp?.kind === 'name') {
+          mcpServerNames.add(mcp.server);
+        } else if (mcp) {
+          mcpServers.add(`mcp__${mcp.server}`);
         }
         if (skillCallLoaded(p)) {
           const skill = p.skillName ?? p.args!.skill;
@@ -493,6 +501,9 @@ export function collectTranscriptFacts(entries: TranscriptEntry[], cwd?: string,
   }
   facts.skills = [...skills];
   facts.mcpServers = [...mcpServers];
+  if (mcpServerNames.size) {
+    facts.mcpServerNames = [...mcpServerNames];
+  }
   facts.modified = [...modified];
   const changedKeys = new Set([...modified].map(fileKey));
   facts.read = [...read].filter((f) => !changedKeys.has(fileKey(f)));
@@ -511,6 +522,9 @@ function shellCommand(input: string): string | undefined {
 
 /** Windows allows ~32k characters on a command line and the handoff is passed as an argument; stay well under. */
 export const MAX_HANDOFF = 16000;
+
+/** How much of one MCP server's name the handoff shows. */
+const MAX_SERVER_NAME = 100;
 
 interface Limits {
   text: number;
@@ -546,8 +560,9 @@ function isScratch(file: string): boolean {
 }
 
 /**
- * A path or file name as the prompt writes it: always on one line. A name can hold a line break or another control
- * character (on Linux and macOS), which would read as text of the prompt's own; each is written as its escape.
+ * A path, file name or MCP server's name as the prompt writes it: always on one line. A name can hold a line break or
+ * another control character (a file's on Linux and macOS), which would read as text of the prompt's own; each is
+ * written as its escape.
  */
 function onLine(file: string): string {
   return file.replace(/[\p{Cc}\u2028\u2029]/gu, (c) =>
@@ -655,6 +670,7 @@ function render(
   const used = [
     f.skills?.length ? `- Skills: ${f.skills.slice(0, lim.files).join(', ')}` : '',
     f.mcpServers?.length ? `- Connectors and MCP servers (tool prefixes): ${f.mcpServers.slice(0, lim.files).join(', ')}` : '',
+    f.mcpServerNames?.length ? `- MCP servers: ${f.mcpServerNames.slice(0, lim.files).map((n) => onLine(clip(n, MAX_SERVER_NAME, '…'))).join(', ')}` : '',
   ].filter(Boolean);
   if (used.length) {
     out.push(`## Skills and connectors used\n${used.join('\n')}`);
