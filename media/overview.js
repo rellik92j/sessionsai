@@ -7,7 +7,7 @@
   const rangeValue = (v) => (/^\d+$/.test(v) ? Number(v) : v);
   /** Which projects are shown: those in the open workspace folders (the default), all, or a pick. */
   let scope = ['workspace', 'all', 'pick'].includes(saved.scope) ? saved.scope : 'workspace';
-  /** Keys of the picked projects, for the 'pick' scope. */
+  /** Keys of the projects the user picked, for the 'pick' scope. Only the user's own clicks change it. */
   let projects = Array.isArray(saved.projects) ? saved.projects : [];
   /** Order of the session list: 'recent' or 'cost'. */
   let sessionSort = saved.sessionSort === 'cost' ? 'cost' : 'recent';
@@ -376,17 +376,15 @@
   /** The scope in effect: the extension shows all projects when no folder is open. */
   const shownScope = () => state?.scope ?? scope;
 
-  /** Keys of the projects currently shown, or null for all. */
-  const shownKeys = () => state?.overview.filter ?? null;
+  /** Keys of the projects currently chosen: the picked ones, with or without sessions from the sources shown, or the workspace's. */
+  const chosenKeys = () => (shownScope() === 'pick' ? state.picked.map((p) => p.key) : (state?.overview.filter ?? []));
 
   /** Shows just these projects; none goes back to all of them. */
   const pick = (keys) => (keys.length ? setScope('pick', keys) : setScope('all', []));
 
   function renderFilter() {
-    const all = state?.overview.allProjects ?? [];
-    const byKey = new Map(all.map((p) => [p.key, p]));
     const current = shownScope();
-    const chosen = current === 'pick' ? (shownKeys() ?? []).map((k) => byKey.get(k)).filter(Boolean) : [];
+    const chosen = current === 'pick' ? state.picked : [];
     $projectLabel.textContent =
       current === 'workspace'
         ? 'Current workspace'
@@ -418,7 +416,7 @@
       scopeItem('all', 'folder-library', 'All projects', '');
 
     const all = state?.overview.allProjects ?? [];
-    const checked = new Set(current === 'all' ? [] : shownKeys() ?? []);
+    const checked = new Set(chosenKeys());
     const q = menuQuery.trim().toLowerCase();
     const shown = q ? all.filter((p) => p.name.toLowerCase().includes(q) || p.path.toLowerCase().includes(q)) : all;
     $projectItems.innerHTML = shown.length
@@ -581,13 +579,13 @@
     openMenu(false);
     const remove = e.target.closest('[data-remove]');
     if (remove) {
-      pick((shownKeys() ?? []).filter((k) => k !== remove.dataset.remove));
+      pick(chosenKeys().filter((k) => k !== remove.dataset.remove));
       return;
     }
     const only = e.target.closest('[data-only]');
     if (only) {
       // Clicking the only project shown goes back to all of them.
-      const keys = shownKeys();
+      const keys = chosenKeys();
       pick(shownScope() === 'pick' && keys.length === 1 && keys[0] === only.dataset.only ? [] : [only.dataset.only]);
       return;
     }
@@ -610,7 +608,7 @@
     const key = e.target.dataset?.key;
     if (key === undefined) return;
     // Ticking from the workspace view starts from the workspace's projects.
-    const base = shownScope() === 'all' ? [] : shownKeys() ?? [];
+    const base = chosenKeys();
     pick(e.target.checked ? [...base, key] : base.filter((k) => k !== key));
   });
   $projectQ.addEventListener('input', () => {
@@ -629,11 +627,6 @@
     if (msg?.type === 'state') {
       state = msg;
       range = msg.overview.range;
-      // Picked projects that no longer exist drop out.
-      if (msg.scope === 'pick') {
-        projects = msg.overview.filter ?? [];
-        save();
-      }
       hideTip();
       render();
     }

@@ -626,6 +626,58 @@ const scenarios = [
     },
   },
   {
+    // SA-776: changing the source keeps the picked projects, and a source filter can always be undone on the page.
+    name: 'overview-source-filter',
+    prompt: 'E2E overview source filter',
+    async run(ctx) {
+      const file = path.join(ctx.s.userData, 'User', 'settings.json');
+      const settings = readFileSync(file, 'utf8');
+      try {
+        const frame = await openOverview(ctx);
+        await showProjects(ctx, frame, [NORTH, EAST]);
+        const pills = async () => (await texts(frame, '#selected .pill')).join('|');
+        const lit = (id) => frame.getAttribute(`[data-source="${id}"]`, 'aria-pressed');
+        const north = expectOverview(30, [NORTH]);
+        const both = { sessions: north.sessions + 1, cost: north.cost + COPILOT_USD };
+        await waitForTotals(frame, both, 'both projects from every source');
+        // Claude Code only: the Copilot CLI project has nothing to show, but it is still picked.
+        await frame.click('[data-source="claude"]');
+        await waitForTotals(frame, north, 'Claude Code only');
+        assert((await lit('claude')) === 'true' && (await lit('*')) === 'false', 'the Claude chip is not the one lit');
+        assert((await pills()) === `${NORTH}|${EAST}`, `with Claude Code only the pills are ${await pills()}`);
+        assert(clean(await frame.textContent('#project-label')) === '2 projects', `the Projects button says ${await frame.textContent('#project-label')}`);
+        // Another range sends the page's own list of picks again, which must still be the whole one.
+        await chooseRange(frame, 90);
+        await waitForTotals(frame, expectOverview(90, [NORTH]), 'Claude Code only, 90 days');
+        await chooseRange(frame, 30);
+        await frame.click('[data-source="*"]');
+        await waitForTotals(frame, both, 'both projects after All');
+        assert((await pills()) === `${NORTH}|${EAST}`, `after All the pills are ${await pills()}`);
+        // Copilot CLI only, and then no Copilot CLI or VS Code Chat session is left: the page is empty, and the chips
+        // are still there to undo it.
+        await frame.click('[data-source="copilot-cli"]');
+        await waitForTotals(frame, { sessions: 1, cost: COPILOT_USD }, 'Copilot CLI only');
+        const none = path.join(ctx.s.dir, 'no-such-folder');
+        writeFileSync(file, JSON.stringify({ ...JSON.parse(settings), 'claudeSessions.copilotDir': none, 'claudeSessions.vscodeUserDir': none }, null, 2));
+        await waitFor('the empty page', async () => /No sessions in this range/.test(await frame.textContent('#body')), 15_000);
+        await waitFor('only the Claude chip beside All', async () => (await texts(frame, '#sources .chip')).join('|') === 'All|Claude', 15_000);
+        assert((await lit('claude')) === 'false' && (await lit('*')) === 'false', 'a chip is lit though nothing is shown');
+        await frame.click('[data-source="*"]');
+        await waitForTotals(frame, north, 'every source again');
+        await waitFor('no chips for one source', async () => (await frame.$$('#sources .chip')).length === 0);
+        // The logs are back, and so is the project picked from them.
+        writeFileSync(file, settings);
+        await waitForTotals(frame, both, 'both projects with the Copilot CLI logs back');
+      } finally {
+        if (readFileSync(file, 'utf8') !== settings) {
+          writeFileSync(file, settings);
+          await sleep(2_000);
+        }
+        await closeTabs(ctx.page, OVERVIEW_TAB);
+      }
+    },
+  },
+  {
     name: 'overview-totals-and-tables',
     prompt: 'E2E overview totals',
     async run(ctx) {

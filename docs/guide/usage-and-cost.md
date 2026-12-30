@@ -143,7 +143,7 @@ Click the dashboard button at the top of the sidebar, or run **SessionsAI: Open 
 - **Projects and Models:** each one's sessions, prompts, cost and share.
 - **Sessions:** the most recently active, or switch to the most expensive. Click one to read its transcript.
 
-The overview starts with the projects in your current workspace. Use the **Projects** menu to switch to **All projects** or tick the ones you want, or click a project's name in the table to show just that one. The page remembers your range, projects and color choice.
+The overview starts with the projects in your current workspace. Use the **Projects** menu to switch to **All projects** or tick the ones you want, or click a project's name in the table to show just that one. The page remembers your range, projects and color choice. A project you picked stays picked when the [source chips](copilot-and-vscode-chat.md#source-chips) hide all its sessions, and shows them again when you turn their tool back on.
 
 Cost is counted on the day each request was made, so a session that ran over several days is split across them.
 

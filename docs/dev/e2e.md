@@ -1100,9 +1100,10 @@ figures wherever they appear. Its sessions are synthetic and seeded in two proje
 and one on a model with no price. The module computes every expected figure from the token counts and `src/prices.json`,
 and the overview scenarios narrow the page to the two projects, so the sessions of other areas do not change a total.
 A third project, `overview-east`, holds one Copilot CLI session whose log records one request with its AI credits; only
-`overview-copilot-cost` picks it. The cost label follows the sources counted in the projects shown: "Estimated cost" or
-"Cost (Copilot estimated)" with Copilot CLI sessions, and "VS Code Chat not counted" added with VS Code Chat sessions
-(another area's, under All projects). `kpis` reads all of them as the Cost row, as it read the older "Claude only".
+`overview-copilot-cost` and `overview-source-filter` pick it. The cost label follows the sources counted in the
+projects shown: "Estimated cost" or "Cost (Copilot estimated)" with Copilot CLI sessions, and "VS Code Chat not
+counted" added with VS Code Chat sessions (another area's, under All projects). `kpis` reads all of them as the Cost
+row, as it read the older "Claude only".
 Which label goes with which sources is unit-tested in `test/costLabel.test.js`.
 
 `openOverview` clicks the dashboard button, waits until the SessionsAI Overview tab is the active tab, and returns the
@@ -1119,6 +1120,7 @@ second group to the right of an empty one that VS Code had locked for an earlier
 | `overview-opens` | The dashboard button at the top of the sidebar opens the tab on the current workspace, with the six ranges; Open Overview from the command palette shows that tab instead of opening a second; the Projects menu offers the workspace and all projects. |
 | `overview-tooltips` | The Refresh button's tooltip behaves as in `sidebar-tooltip-hover-stays`, and the overview's accessibility tree is the same as in `sidebar-tooltip-a11y-unchanged`. |
 | `overview-projects` | All projects, then picking projects in the menu (search box, no-match message), pills that remove a project, clicking a project's name in the table to show just it and again to go back. |
+| `overview-source-filter` | With `overview-north` and the Copilot CLI project picked: Claude only shows the first and keeps both pills, also after another range, and All brings the second back. Then Copilot CLI only, with its folder and VS Code Chat's set to one that doesn't exist: the page is empty, the chips are still there, and All undoes it. |
 | `overview-totals-and-tables` | The five totals and their notes, the Projects table (sessions, prompts, cost, most expensive first) and the Models table (cost and share, no unpriced model). |
 | `overview-copilot-cost` | With `overview-north` and the Copilot CLI project shown: the totals count the Copilot session at its estimate (credits / 100), the cost is labelled "Cost (Copilot estimated)" and its tooltip names both pricings, the chart says "at Claude API prices and Copilot estimates", the Models table lists `claude-sonnet-4.5` apart from Claude Code's `sonnet-4-5`, and the most expensive list has the session at its estimate. |
 | `overview-cost-chart` | One bar a day, each worded with its day, cost, sessions and cost by model; the legend by model and by project, plain bars under Total; hovering a bar shows that day's breakdown. |
