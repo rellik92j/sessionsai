@@ -3,7 +3,7 @@
 //
 //   node scripts/trial-claude-fork.mjs --dir <scratch-dir> [--real] <case>...
 //
-// Cases: flags, points, compact, midturn, rewind, tasks, schedule, plan, failures, model, kill, endings, origin (run in the
+// Cases: flags, points, compact, midturn, rewind, tasks, schedule, plan, failures, model, window, kill, endings, origin (run in the
 // order given). `kill` drives Chat here's own code (out/, so `npm run compile` first): it kills a fork's process at one moment
 // after another, sends again, and checks that there is one fork with the message in it once. `endings`
 // (out/ too) ends turns in unusual ways and says whether src/forkStart.ts takes them for running.
@@ -438,6 +438,30 @@ const cases = {
       await c.end();
       say(`${label} with no --model`, c.init.model, '| the original', a.init.model);
     }
+  },
+
+  // The model and context window a fork gets with no --model, beside a resume of the same original, and one given the
+  // id the original's log has. The forks go first: they leave the original's log alone, and a resume adds a turn to it.
+  async window() {
+    const ran = (c) => Object.entries(c.events.findLast((e) => e.type === 'result')?.modelUsage ?? {}).map(([model, u]) => `${model} ${u.contextWindow / 1000}K`).join(' + ') || 'no result';
+    const rows = [];
+    for (const settings of [undefined, 'haiku', 'claude-sonnet-4-5[1m]', 'claude-sonnet-4-5']) {
+      writeFileSync(join(cwd, '.claude/settings.json'), JSON.stringify(settings ? { model: settings } : {}));
+      for (const model of ['opus', 'claude-sonnet-4-5', 'claude-sonnet-4-5[1m]']) {
+        const a = new Chat({ model });
+        await a.turn('P1');
+        await a.end();
+        const got = {};
+        for (const [label, named, extra] of [['fork', null, [FORK]], ['named', a.init.model.replace('[1m]', ''), [FORK]], ['resume', null, []]]) {
+          const c = new Chat({ resume: a.id, model: named, extra });
+          await c.turn('NEW');
+          await c.end();
+          got[label] = ran(c);
+        }
+        rows.push({ settings: settings ?? 'none', original: `${model}: ${ran(a)}`, ...got, same: got.fork === got.resume });
+      }
+    }
+    for (const r of rows) console.log(`   settings ${r.settings} | original ${r.original} | fork ${r.fork} | resume ${r.resume} | ${r.same ? 'same' : 'DIFFERENT'} | a fork with the log's id as --model ${r.named}`);
   },
 
   async kill() {

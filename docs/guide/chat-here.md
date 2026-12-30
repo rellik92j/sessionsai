@@ -369,7 +369,7 @@ A new tab opens with the conversation so far, marked **Not started**, and a **Fo
 - **Until your first message the tab follows the original.** If you go on chatting there, the new turns show in the fork's tab a moment later, and the fork starts with them.
 - **While Claude is replying in the original**, the turn it is on is left out of the fork, and the tab says so. If that is the session's first turn, there is nothing to fork yet, and no tab opens.
 - **The original can stay open**, here or in a terminal. A fork is a session of its own, so the two don't get in each other's way, but both work on the same files.
-- **Mode, model and effort** start as they were in the original, or as you picked them in its tab. You can change them before the first message.
+- **Mode, model and effort** start as they would if you went on in the original (see [Where the pickers start](#where-the-pickers-start)), or as you picked them in its tab. You can change them before the first message.
 - **Background work stays with the original.** A repeating `/loop` or a `/goal` that is still set can carry on in the fork as well. The tab tells you when the original has one.
 - **If the fork can't start**, your message goes back to the box and the tab says why.
 

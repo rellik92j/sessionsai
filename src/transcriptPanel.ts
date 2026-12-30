@@ -740,21 +740,14 @@ function seedModel(tab: TranscriptTab, probed?: Probed): string | undefined {
     const m = tab.session.selectedModel;
     return !tab.draft && !tab.run && isCopilotModel(m) ? m : undefined;
   }
-  const fork = tab.draft?.fork;
-  if (!isClaude(tab.session) || (tab.draft && !fork) || tab.run) {
+  if (!isClaude(tab.session) || (tab.draft && !tab.draft.fork) || tab.run) {
     return undefined;
   }
   // Until it is known what a chat with no --model starts on, the session's model may well be it: nothing is seeded.
   const fallback = tab.chatDefaults?.model?.value ?? probed?.(undefined)?.model;
-  const session = pickerSession(tab);
-  const last = fallback ? lastUsedModel(session, fallback) : undefined;
-  if (last || !fork || !fallback) {
-    return last;
-  }
-  // A fork with no --model may start on the settings' model or stay on the original's, whatever the picker says
-  // (docs/dev/claude-fork.md section 10). So the original's is named, also where a resume would not for want of knowing
-  // which window it ran with.
-  return isChatModel(session.model) && canonicalModel(session.model) !== canonicalModel(fallback) ? session.model : undefined;
+  // A fork's is the original's by the same rule, so it never starts with a smaller context window than going on in the
+  // original would (docs/dev/claude-fork.md section 10).
+  return fallback ? lastUsedModel(pickerSession(tab), fallback) : undefined;
 }
 
 /** The model a chat the tab starts passes as `--model`: the one picked ('' is Default: none), else the session's last. */

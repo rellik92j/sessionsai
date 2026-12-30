@@ -233,17 +233,48 @@ test("Fork Session: rewinding files in the fork says that the original's later c
   });
 });
 
-test("Fork Session: the original's model is named, and what is picked in its own tab goes along", async () => {
+/** A reply of `model` after `tokens` of context. */
+const replied = (model, tokens) => {
+  const r = said('a1', 'p1', 'Here is the plan.');
+  return { ...r, message: { ...r.message, model, usage: { input_tokens: 10, cache_read_input_tokens: tokens, output_tokens: 5 } } };
+};
+
+test('Fork Session: a fork starts with the --model that going on in the original gets, so never in a smaller window', async () => {
+  for (const [settings, model, tokens, expected] of [
+    // It may have run with the 1M window, which its log does not say: naming it could take that window away.
+    ['haiku', 'claude-sonnet-4-5', 190_000, undefined],
+    ['haiku', 'claude-sonnet-4-5', 210_000, 'claude-sonnet-4-5[1m]'],
+    ['sonnet', 'claude-haiku-4-5', 50_000, 'claude-haiku-4-5'],
+    ['claude-haiku-4-5', 'claude-haiku-4-5', 50_000, undefined],
+  ]) {
+    await withOriginal([FIRST[0], replied(model, tokens)], async ({ root, state, file, starts, fork, reload, send }) => {
+      fs.mkdirSync(path.join(root, 'repo', '.claude'));
+      fs.writeFileSync(path.join(root, 'repo', '.claude', 'settings.json'), JSON.stringify({ model: settings }));
+      // Not written just now, or the original's tab asks before it sends.
+      fs.utimesSync(file, new Date(Date.now() - 3_600_000), new Date(Date.now() - 3_600_000));
+      await reload();
+      await fork();
+      await send(state.panels[0], 'In the fork');
+      await waitFor(() => starts.length === 1, 'the fork to start');
+      await state.commands['claudeSessions.openTranscript']({ sessionKey: `claude:${ORIGINAL}` });
+      await send(state.panels[1], 'In the original');
+      await waitFor(() => starts.length === 2, 'the original to go on');
+      const [forked, resumed] = starts.map((args) => (args.includes('--model') ? args[args.indexOf('--model') + 1] : undefined));
+      assert.deepEqual([starts[0].includes('--fork-session'), starts[1].includes('--fork-session')], [true, false]);
+      assert.equal(resumed, expected, `${model} at ${tokens}, resumed`);
+      assert.equal(forked, resumed, `${model} at ${tokens}, forked`);
+    });
+  }
+});
+
+test('Fork Session: what is picked in the original\'s own tab goes along', async () => {
   await withOriginal(
     FIRST,
-    async ({ root, state, starts, fork, send }) => {
-      fs.mkdirSync(path.join(root, 'repo', '.claude'));
-      fs.writeFileSync(path.join(root, 'repo', '.claude', 'settings.json'), JSON.stringify({ model: 'haiku' }));
+    async ({ state, starts, fork, send }) => {
       await fork();
       await send(state.panels[0], 'As it was');
       await waitFor(() => starts.length === 1, 'the fork to start');
       const flag = (i, name) => (starts[i].includes(name) ? starts[i][starts[i].indexOf(name) + 1] : undefined);
-      assert.equal(flag(0, '--model'), 'claude-sonnet-5');
       await state.commands['claudeSessions.openTranscript']({ sessionKey: `claude:${ORIGINAL}` });
       const own = state.panels[1];
       await own.onMessage({ command: 'chatMode', mode: 'acceptEdits' });

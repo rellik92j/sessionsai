@@ -368,4 +368,16 @@ ended in a reply that nothing older came after.
 
 **With no `--model` the last model is not always kept,** in a fork or in a resume. An original that ran on Sonnet went on
 on Haiku once the settings named `haiku`, but stayed on Sonnet when they named `opus` or nothing. One that ran on Opus
-stayed on it under each. Why is not known. So a fork is given `--model` when its tab shows a model.
+stayed on it under each. Why is not known.
+
+**So a fork is given the `--model` a resume of the original would get, and none where that gets none** (`seedModel` in
+`src/transcriptPanel.ts`). The log's model id lacks the `[1m]` that asks for the 1M context window, so naming it can take
+that window away. Case `window`, with an API key, by the `contextWindow` in the turn's `result`:
+
+| The original ran on | Fork, no `--model` | Resume, no `--model` | Fork with the log's id |
+|---|---|---|---|
+| `claude-sonnet-4-5[1m]`, 1M | the settings' or default model, its window | the same | **200K** |
+| `claude-sonnet-4-5`, 200K | the settings' or default model, its window | the same | 200K |
+| `opus` (Opus 5.6), 1M | still Opus 5.6, 1M | the same | 1M |
+
+Each under four settings (no model, `haiku`, `claude-sonnet-4-5[1m]`, `claude-sonnet-4-5`): fork and resume never differed.
