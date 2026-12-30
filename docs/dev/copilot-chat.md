@@ -1146,15 +1146,20 @@ session worked normally.
 ## Finding and starting `copilot` on Windows
 
 The lookups (`resolveExecutable` for Chat here, `terminalCommandParts` for a terminal) take only the folders the PATH
-names in full (`pathFolders` in `src/programs.ts`) and give a full path, since the process works in another folder than
+names in full (`commandPathFolders` in `src/programs.ts`) and give a full path, since the process works in another folder than
 the one they look from. A folder that can't be reached is passed over. How a script is then started:
 
 - **npm's `copilot.cmd`** is left out (`shimProgram`): node starts with the file the script names, no cmd.exe. The whole
   text must be what npm writes for a file of `@github/copilot`, that file must be inside the script's folder, and node
-  must be a `node.exe`, beside the script or the first `node` on the PATH. Copilot CLI's environment is then the one it
+  must be a `node.exe`, beside the script or the first `node` on the PATH as cmd.exe reads it (`scriptPathFolders`: a
+  space round an entry is part of the folder's name). npm writes two texts: 7 to 11 take `.JS` out of `PATHEXT` in the
+  block, and 12 (cmd-shim 9.0.2) on the last line. In a terminal the script runs after all, as below, when
+  `terminal.integrated.env.windows` sets a `PATH`: it then finds the terminal's own node. A PATH that another extension
+  or a shell's profile changes can't be seen. Copilot CLI's environment is then the one it
   has as `copilot.exe`, and each argument arrives whole. Tried with `@github/copilot` 1.0.129: `--version`,
   `skill list --json` and `help config` print the same as through the script.
-- **Any other `.cmd` or `.bat`**, and `cmd /c copilot` in a terminal, runs through cmd.exe with
+- **Any other `.cmd` or `.bat`**, and `cmd /c copilot` in a terminal (also as `${env:ComSpec} /c copilot`: a variable VS
+  Code fills in is filled in here first, and one whose value isn't certain gets the variable below too), runs through cmd.exe with
   `NoDefaultCurrentDirectoryInExePath=1` (`SCRIPT_ENV`), so cmd.exe looks for the programs the script names on the PATH
   only, as PowerShell does. Copilot CLI and its commands get the variable too: in cmd.exe they need `.\` before a script
   in the current folder, and an `npm run` script that names one without it fails. Claude Code terminals through another

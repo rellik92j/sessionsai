@@ -7,11 +7,11 @@ const { execFileSync, spawnSync } = require('node:child_process');
 const fs = require('node:fs');
 const path = require('node:path');
 const { activateWithSidebar, deactivateBundle, stopStandInsAndRemove, useTmpDir, vaultFlagFixture, waitFor } = require('./helpers/activation');
-const { handShim, npmNodeShim, pnpmNodeShim } = require('./helpers/cmdShims');
+const { handShim, npm12NodeShim, npmExeShim, npmNodeShim, pnpmNodeShim } = require('./helpers/cmdShims');
 const { resolveExecutable, CLAUDE_EXECUTABLE } = require('../out/claudeChat');
 const { COPILOT_EXECUTABLE } = require('../out/copilotChat');
 const { thisComputer } = require('../out/programs');
-const { claudeShell, copilotCommand, copilotShell, NPM_PACKAGES, shimProgram, terminalCommandParts, windowsCommandLine } = require('../out/terminalCommand');
+const { claudeCommand, claudeShell, copilotCommand, copilotShell, NPM_PACKAGES, shimProgram, terminalCommandParts, windowsCommandLine } = require('../out/terminalCommand');
 
 const WINDOWS = process.platform === 'win32';
 const windowsOnly = { skip: !WINDOWS && 'the programs are Windows ones' };
@@ -46,6 +46,7 @@ async function withPath(value, body) {
 /** What each script manager puts on the PATH for `tool`, in `bin`; each ends up running `loader`, relative to `bin`, with node. */
 const SCRIPTS = {
   npm: (bin, tool, loader) => fs.writeFileSync(path.join(bin, `${tool}.cmd`), npmNodeShim(loader)),
+  'npm 12': (bin, tool, loader) => fs.writeFileSync(path.join(bin, `${tool}.cmd`), npm12NodeShim(loader)),
   pnpm: (bin, tool, loader) => fs.writeFileSync(path.join(bin, `${tool}.cmd`), pnpmNodeShim(loader)),
   Volta: (bin, tool, loader) => {
     fs.writeFileSync(path.join(bin, `${tool}.cmd`), '@echo off\r\nvolta run %~n0 %*\r\n');
@@ -89,6 +90,7 @@ function startTerminal(t, cwd) {
 
 for (const [manager, storage] of [
   ['npm', 'sto rage&x'],
+  ['npm 12', 'sto rage&x'],
   ['pnpm', 'sto rage'],
   ['Volta', 'storage'],
   ['by hand', 'storage'],
@@ -111,7 +113,7 @@ for (const [manager, storage] of [
         for (const what of Object.keys(kinds)) await waitFor(() => started(what), `${what} to run the PATH's node`);
         await waitFor(() => f.state.panelPosts.filter((m) => m.type === 'chatState').at(-1)?.busy === false, 'the turn to end');
 
-        const direct = manager === 'npm';
+        const direct = manager.startsWith('npm');
         const config = f.configFile();
         for (const what of Object.keys(kinds)) {
           const s = started(what);
@@ -122,12 +124,12 @@ for (const [manager, storage] of [
         }
 
         // Continue in terminal: Copilot CLI is the terminal's own process.
-        const terminal = async () => {
+        const terminal = async (ownPath = PATH) => {
           const [before, had] = [f.state.terminals.length, starts().length];
           await panel.onMessage({ command: 'chatToTerminal' });
           await waitFor(() => f.state.terminals.length > before, 'the terminal');
           const t = f.state.terminals.at(-1);
-          const run = startTerminal(t, f.repo);
+          const run = await withPath(ownPath, () => startTerminal(t, f.repo));
           assert.equal(starts().length, had + 1, `${t.shellPath}: ${run.stdout}${run.stderr}`);
           return { t, got: starts().at(-1) };
         };
@@ -137,6 +139,23 @@ for (const [manager, storage] of [
         assert.equal(got.variable, direct ? undefined : '1');
         assert.equal(t.shellPath.toLowerCase(), (direct ? process.execPath : path.join(bin, 'copilot.cmd')).toLowerCase());
         assert.equal(t.env?.[VARIABLE], direct ? undefined : '1');
+
+        // With a PATH of the terminal's own, npm's script runs, and takes node from there.
+        if (direct) {
+          const other = path.join(f.root, 'other node');
+          fs.mkdirSync(other);
+          fs.copyFileSync(process.execPath, path.join(other, 'node.exe'));
+          const { getConfiguration } = vscode.workspace;
+          const settings = { env: { Path: `${other};${PATH}` } };
+          vscode.workspace.getConfiguration = (section, ...rest) =>
+            String(section).startsWith('terminal.integrated.') ? { get: () => settings[section.slice('terminal.integrated.'.length)] } : getConfiguration(section, ...rest);
+          t.terminal.exitStatus = { code: 0 };
+          await f.state.commands['claudeSessions.openTranscript']({ sessionKey: `copilot-cli:${f.CHAT_ID}` });
+          const own = await terminal(settings.env.Path);
+          assert.equal(own.got.node.toLowerCase(), path.join(other, 'node.exe').toLowerCase());
+          assert.equal(own.got.variable, '1');
+          assert.deepEqual(own.got.args.slice(-2), ['--resume', f.CHAT_ID]);
+        }
         assert.deepEqual(f.state.errors, []);
       });
     } finally {
@@ -154,10 +173,13 @@ test('`cmd /c copilot` in a terminal runs the copilot on the PATH', windowsOnly,
     ownPrograms(f.repo);
     await withPath(PATH, () => {
       const env = { ...thisComputer(), cwd: f.repo, chooseCwd: () => assert.fail('no folder has to be chosen'), env: {}, folders: [] };
-      const shell = copilotShell(copilotCommand('cmd /c copilot', env), ['--resume', 'id']);
-      assert.deepEqual([shell.shellPath.toLowerCase(), shell.shellArgs], [path.join(SYSTEM, 'cmd.exe').toLowerCase(), ['/c', 'copilot', '--resume', 'id']]);
-      const run = startTerminal(shell, f.repo);
-      assert.deepEqual(starts().map((s) => s.args), [['--resume', 'id']], run.stdout + run.stderr);
+      env.env = { ComSpec: path.join(SYSTEM, 'cmd.exe') };
+      for (const [i, setting] of ['cmd /c copilot', '${env:ComSpec} /c copilot'].entries()) {
+        const shell = copilotShell(copilotCommand(setting, env), ['--resume', 'id']);
+        assert.deepEqual([shell.shellPath.toLowerCase(), shell.shellArgs], [path.join(SYSTEM, 'cmd.exe').toLowerCase(), ['/c', 'copilot', '--resume', 'id']]);
+        const run = startTerminal(shell, f.repo);
+        assert.deepEqual(starts().slice(i).map((s) => s.args), [['--resume', 'id']], `${setting}: ${run.stdout}${run.stderr}`);
+      }
     });
   } finally {
     fs.rmSync(f.root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
@@ -224,10 +246,19 @@ test("which scripts count as npm's for Copilot CLI: the whole text, for its own 
   const loader = `${BIN}\\${LOADER}`.toLowerCase();
   assert.deepEqual(start(good), ['c:\\nodejs\\node.exe', loader]);
   assert.deepEqual(start(npmNodeShim(LOADER, '--no-warnings')), ['c:\\nodejs\\node.exe', '--no-warnings', loader]);
+  const twelve = npm12NodeShim(LOADER);
+  assert.deepEqual(start(twelve), ['c:\\nodejs\\node.exe', loader], "npm 12's");
+  assert.deepEqual(start(npm12NodeShim(LOADER, '--no-warnings')), ['c:\\nodejs\\node.exe', '--no-warnings', loader]);
   assert.deepEqual(start(good, { ...node, [`${BIN}\\node.exe`]: '' }), [`${BIN}\\node.exe`.toLowerCase(), loader], 'the one beside the script first');
   assert.deepEqual(start(good, node, `.;tools;${BIN};"C:\\nodejs"`), ['c:\\nodejs\\node.exe', loader], 'only folders named in full');
 
+  // The node is the one the script would start: cmd.exe passes over these folders.
+  const two = { ...node, 'C:\\one\\node.exe': '' };
+  for (const entry of [' C:\\one', "'C:\\one'"]) assert.deepEqual(start(good, two, `${entry};C:\\nodejs`), ['c:\\nodejs\\node.exe', loader], entry);
+
   assert.equal(start(good.replace('SETLOCAL', 'SETLOCAL & rem')), undefined, 'a line changed');
+  assert.equal(start(twelve.replace('.JS', '.EXE')), undefined, 'a line changed');
+  assert.equal(start(good.replace(/(title %COMSPEC% & )/, '$1set PATHEXT=%PATHEXT:;.JS;=;% & ')), undefined, 'both at once');
   assert.equal(start(`${good}rem more\r\n`), undefined, 'a line added');
   assert.equal(start(pnpmNodeShim(LOADER)), undefined, "pnpm's");
   for (const other of ['node_modules\\@github\\copilot-x\\npm-loader.js', 'node_modules\\copilot\\npm-loader.js', 'node_modules\\@anthropic-ai\\claude-code\\cli.js']) {
@@ -239,6 +270,33 @@ test("which scripts count as npm's for Copilot CLI: the whole text, for its own 
   assert.equal(start(good, { 'C:\\volta\\node.cmd': '', ...node }, `${BIN};C:\\volta;C:\\nodejs`), undefined, 'the first node is a script');
   // Each tool's shim is its own.
   assert.equal(shimProgram(`${BIN}\\copilot.cmd`, computer({ [`${BIN}\\copilot.cmd`]: good, [`${BIN}\\${LOADER}`]: '', ...node }, 'C:\\nodejs'), NPM_PACKAGES.claude), undefined);
+});
+
+test("a variable for the setting's program is filled in to see what it starts", () => {
+  const npm = `${BIN}\\copilot.cmd`;
+  const files = { [npm]: npmNodeShim(LOADER), [`${BIN}\\${LOADER}`]: '', 'C:\\nodejs\\node.exe': '', 'C:\\p n\\copilot.cmd': pnpmNodeShim(LOADER), 'C:\\p n\\copilot.exe': '', 'C:\\Windows\\cmd.exe': '' };
+  const vars = { ComSpec: 'C:\\Windows\\cmd.exe', NPM: npm, OTHER: 'C:\\p n\\copilot.cmd', DIR: 'C:\\p n' };
+  const env = { ...computer(files, 'C:\\nodejs'), chooseCwd: () => assert.fail('no folder has to be chosen'), env: vars, folders: [] };
+  const given = (setting, from = env, of = copilotCommand) => copilotShell(of(setting, from), ['--resume', 'id']);
+  const args = ['--resume', 'id'];
+  const variable = { [VARIABLE]: '1' };
+  assert.deepEqual(given('${env:ComSpec} /c copilot'), { shellPath: vars.ComSpec, shellArgs: ['/c', 'copilot', ...args], env: variable });
+  assert.deepEqual(given('${env:OTHER}'), { shellPath: vars.OTHER, shellArgs: args, env: variable });
+  assert.deepEqual(given('${env:DIR}\\copilot.cmd'), { shellPath: vars.OTHER, shellArgs: args, env: variable });
+  const direct = given('${env:NPM}');
+  assert.deepEqual([direct.shellPath.toLowerCase(), direct.env], ['c:\\nodejs\\node.exe', undefined]);
+  // A program is left for VS Code to fill in, as before. One that can't be told here may be a script.
+  assert.deepEqual(given('${env:DIR}\\copilot.exe'), { shellPath: '${env:DIR}\\copilot.exe', shellArgs: args });
+  assert.deepEqual(given('${config:a.b}'), { shellPath: '${config:a.b}', shellArgs: args, env: variable });
+  assert.deepEqual(given('${config:a.b}', { ...env, platform: 'linux' }), { shellPath: '${config:a.b}', shellArgs: args });
+
+  // The same for claudeCommand, whose line is held to more when a script runs it.
+  assert.equal(claudeCommand('${env:OTHER}', env).kind, 'script');
+  assert.deepEqual(given('${env:ComSpec} /c claude', env, claudeCommand).env, variable);
+  assert.throws(() => claudeShell(claudeCommand('${env:OTHER}', env), ['a&b'], 'win32'), /was not started/);
+  const exe = 'node_modules\\@anthropic-ai\\claude-code\\bin\\claude.exe';
+  const claude = { ...env, ...computer({ [`${BIN}\\claude.cmd`]: npmExeShim(exe), [`${BIN}\\${exe}`]: '' }, ''), env: { NPM: BIN } };
+  assert.deepEqual(claudeCommand('${env:NPM}\\claude.cmd', claude), { kind: 'npm', exe: `${BIN}\\${exe}`, args: [] });
 });
 
 test('a lookup gives a full path, from a folder the PATH names in full', () => {

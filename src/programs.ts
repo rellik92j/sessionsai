@@ -15,12 +15,24 @@ const inFull = (dir: string, windows: boolean) => (windows ? /^(?:[a-z]:[\\/]|[\
 /**
  * The folders the PATH `value` names in full, in order. Any other entry (empty, `.`, `tools`) names a different folder
  * for each folder a program works in, so it is left out. One named in full counts wherever it is: a Git installed for one
- * user is in the home folder. On Windows spaces round an entry are left out.
+ * user is in the home folder.
  */
 export function pathFolders(value: string, windows = process.platform === 'win32'): string[] {
   // Windows takes quotes round an entry, which may then have a `;` in it.
-  const entries = windows ? (value.match(/(?:"[^"]*"|'[^']*')?[^;]*/g) ?? []).map((e) => e.trim().replace(/^["']|["']$/g, '')) : value.split(':');
+  const entries = windows ? (value.match(/(?:"[^"]*"|'[^']*')?[^;]*/g) ?? []).map((e) => e.replace(/^["']|["']$/g, '')) : value.split(':');
   return entries.filter((dir) => inFull(dir, windows));
+}
+
+/** The entries of a Windows PATH as cmd.exe reads them: only `"` is a quote, wherever it is in an entry, and a space is part of the name. */
+const cmdEntries = (value: string) => (value.match(/(?:"[^"]*(?:"|$)|[^;"])+/g) ?? []).map((e) => e.replace(/"/g, ''));
+
+/** The same folders for a program that a Windows script names, as cmd.exe finds it (cmdEntries). */
+export const scriptPathFolders = (value: string): string[] => cmdEntries(value).filter((dir) => inFull(dir, true));
+
+/** The same folders for `claude` and `copilot`: spaces round an entry don't count, as PowerShell has it. */
+export function commandPathFolders(value: string, windows: boolean): string[] {
+  const entries = windows ? cmdEntries(value) : value.split(':').map((e) => e.trim().replace(/^"(.*)"$/, '$1'));
+  return entries.map((e) => e.trim()).filter((dir) => inFull(dir, windows));
 }
 
 /** Whether `file` is there to be started; without `runnable`, one that macOS or Linux would not run counts too. */

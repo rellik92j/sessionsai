@@ -2387,29 +2387,38 @@ async function copilotToTerminal(ctx) {
 }
 
 /**
- * Runs `fn()` with `claudeSessions.copilotCommand` naming a `copilot.cmd` that `kind` (npm or pnpm) writes for the
+ * Runs `fn()` with `claudeSessions.copilotCommand` naming a `copilot.cmd` that `kind` (npm, npm 12 or pnpm) writes for the
  * @github/copilot package, in a folder of its own, then puts the sandbox's command back. The script runs the PATH's node
- * with a file that notes `script-start`, with the variable it got, and goes on as the terminal stub. Windows only.
+ * with a file that notes `script-start`, with the variable it got and which node it is, and goes on as the terminal stub.
+ * With `nodeDir`, terminals get a PATH that starts with that folder. Windows only.
  */
-async function withCopilotScript(ctx, kind, fn) {
-  const { npmNodeShim, pnpmNodeShim } = createRequire(import.meta.url)(path.join(ROOT, 'test', 'helpers', 'cmdShims.js'));
+async function withCopilotScript(ctx, kind, nodeDir, fn) {
+  const { npm12NodeShim, npmNodeShim, pnpmNodeShim } = createRequire(import.meta.url)(path.join(ROOT, 'test', 'helpers', 'cmdShims.js'));
   const stub = ctx.s.terminalStub.split(' ')[1];
-  const dir = path.join(ctx.s.dir, `${kind} copilot`);
+  const dir = path.join(ctx.s.dir, `${kind}${nodeDir ? ' own PATH' : ''} copilot`);
   const loader = 'node_modules\\@github\\copilot\\npm-loader.js';
   const command = path.join(dir, 'copilot.cmd');
   mkdirSync(path.dirname(path.join(dir, loader)), { recursive: true });
   writeFileSync(
     path.join(dir, loader),
-    `require('fs').appendFileSync(${JSON.stringify(ctx.s.events)}, JSON.stringify({ event: 'script-start', variable: process.env.NoDefaultCurrentDirectoryInExePath ?? null }) + '\\n');\nimport(${JSON.stringify(pathToFileURL(stub).href)});\n`,
+    `require('fs').appendFileSync(${JSON.stringify(ctx.s.events)}, JSON.stringify({ event: 'script-start', variable: process.env.NoDefaultCurrentDirectoryInExePath ?? null, node: process.execPath }) + '\\n');\nimport(${JSON.stringify(pathToFileURL(stub).href)});\n`,
   );
-  writeFileSync(command, (kind === 'npm' ? npmNodeShim : pnpmNodeShim)(loader));
-  await setSetting(ctx, 'claudeSessions.copilotCommand', command);
+  writeFileSync(command, { npm: npmNodeShim, 'npm 12': npm12NodeShim, pnpm: pnpmNodeShim }[kind](loader));
+  const terminalPath = (value) => {
+    const file = path.join(ctx.s.userData, 'User', 'settings.json');
+    const { 'terminal.integrated.env.windows': _, ...settings } = JSON.parse(readFileSync(file, 'utf8'));
+    writeFileSync(file, JSON.stringify({ ...settings, ...(value ? { 'terminal.integrated.env.windows': { PATH: value } } : {}) }, null, 2));
+  };
   try {
+    // VS Code reads the whole file again for the change after this one, which setSetting waits for.
+    if (nodeDir) terminalPath(`${nodeDir};\${env:PATH}`);
+    await setSetting(ctx, 'claudeSessions.copilotCommand', command);
     return await fn();
   } catch (err) {
     await ctx.failed?.(err);
     throw err;
   } finally {
+    if (nodeDir) terminalPath(undefined);
     await setSetting(ctx, 'claudeSessions.copilotCommand', ctx.s.terminalStub);
   }
 }
@@ -3957,8 +3966,8 @@ const COPILOT_SCENARIOS = [
   ...(process.platform === 'win32'
     ? [
         {
-          // Continue in terminal when `copilot` is a script: npm's is left out and node started with the file it names, and
-          // pnpm's gets the variable that has cmd.exe look for node on the PATH.
+          // Continue in terminal when `copilot` is a script: npm's is left out and node started with the file it names. pnpm's,
+          // and npm's when terminals have a PATH of their own, get the variable that has cmd.exe look for node on the PATH.
           name: 'terminal-through-a-script',
           source: COPILOT,
           prompt: 'E2E Copilot continue in terminal through a script',
@@ -3970,15 +3979,19 @@ const COPILOT_SCENARIOS = [
               const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^NoDefaultCurrentDirectoryInExePath$/i.test(k)));
               const print = (program, options) => spawnSync(program, { encoding: 'utf8', windowsHide: true, ...options }).stdout;
               assert(print('node', { cwd: ctx.s.work, shell: true, env }) === print(hostname), "the folder's node is not the one its name starts there");
+              const other = path.join(ctx.s.dir, 'other node');
+              mkdirSync(other);
+              copyFileSync(process.execPath, path.join(other, 'node.exe'));
               await withTerminalStayingUp(ctx, async () => {
                 const frame = await openTranscript(ctx);
                 await chatHere(frame);
-                for (const [kind, variable] of [['npm', null], ['pnpm', '1']]) {
-                  await withCopilotScript(ctx, kind, async () => {
+                for (const [kind, variable, nodeDir] of [['npm', null], ['npm 12', null], ['npm 12', '1', other], ['pnpm', '1']]) {
+                  await withCopilotScript(ctx, kind, nodeDir, async () => {
                     const since = (events(ctx.s).at(-1)?.i ?? -1) + 1;
                     await copilotToTerminal(ctx);
                     const started = events(ctx.s).filter((e) => e.event === 'script-start' && e.i >= since);
                     assert(started.length === 1 && started[0].variable === variable, `${kind}: ${JSON.stringify(started)}`);
+                    assert((path.dirname(started[0].node).toLowerCase() === other.toLowerCase()) === !!nodeDir, `${kind}: ${started[0].node}`);
                     await click(ctx, BACK_BUTTON);
                     await waitFor('the terminal to exit', () => events(ctx.s, ctx.id).some((e) => e.event === 'terminal-exit' && e.i >= since), 10_000);
                     await backInChat(ctx);

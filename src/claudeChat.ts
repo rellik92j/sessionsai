@@ -3,7 +3,7 @@
 // No VS Code imports here, so it can be unit-tested with plain Node.
 
 import * as path from 'path';
-import { pathFolders } from './programs';
+import { commandPathFolders } from './programs';
 import { ASK_SKIP_MESSAGE, DENY_MESSAGE, denyNoteMessage, ENDED_DENY_MESSAGE, MAX_DENY_NOTE_CHARS, ownDenyMessage, PLAN_DENY_MESSAGE, STOP_DENY_MESSAGE, USER_DENY_MESSAGE } from './denyMessages';
 import type { SessionApproval } from './copilotRuntime';
 import { KEPT_MESSAGE, type EditedAnswer, type FileProposal } from './proposedEdit';
@@ -971,7 +971,7 @@ export function resolveExecutable(command: string, env: ResolveEnv, spec: Execut
     };
   }
   const names = win ? (/\.exe$/i.test(cmd) ? [cmd] : [`${cmd}.exe`]) : [cmd];
-  const dirs = pathFolders(env.pathEnv, win);
+  const dirs = commandPathFolders(env.pathEnv, win);
   dirs.push(...spec.extraDirs.map((d) => d.replace(/^~(?=$|[\\/])/, env.home)));
   let shimFound: string | undefined;
   for (const dir of dirs) {

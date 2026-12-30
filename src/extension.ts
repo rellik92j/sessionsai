@@ -85,7 +85,7 @@ import {
   typedThroughOtherScript,
   unsafeInScript,
 } from './terminalCommand';
-import { TerminalEnvSettings } from './terminalEnv';
+import { setsVariable, TerminalEnvSettings } from './terminalEnv';
 import { keptWarmStatus, keptWarmSummary } from './keepWarmView';
 import { ComposerTarget, logChat, registerEditContentProvider, registerGitContentProvider, timeOfDay, TranscriptPanels } from './transcriptPanel';
 import { requireOnOwnRepo } from './vaultGitEnv';
@@ -347,7 +347,7 @@ function claudeCommandEnv(cwd: string | undefined): ClaudeCommandEnv {
 
 /** How the copilotCommand setting starts Copilot CLI as the process of a terminal in `cwd`. */
 function copilotForTerminal(cwd: string | undefined): ClaudeCommand {
-  return copilotCommand(config().get<string>('copilotCommand', 'copilot'), claudeCommandEnv(cwd));
+  return copilotCommand(config().get<string>('copilotCommand', 'copilot'), { ...claudeCommandEnv(cwd), otherPath: setsVariable('PATH', terminalEnvSettings()) });
 }
 
 /**

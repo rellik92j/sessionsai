@@ -11,7 +11,7 @@ const path = require('node:path');
 const ts = require('typescript');
 const { waitFor, writeSession, activateWithSidebar, deactivateBundle, vaultFlagFixture } = require('./helpers/activation');
 const { connect } = require('./helpers/mcpClient');
-const { asAsked, pathFolders, programPath, runGit, runProgram } = require('../out/programs');
+const { asAsked, commandPathFolders, pathFolders, programPath, scriptPathFolders, runGit, runProgram } = require('../out/programs');
 const { listMentionFiles } = require('../out/fileMentions');
 const { git: agentsGit } = require('../out/vaultAgents');
 const { checkFolder } = require('../out/vaultCreate');
@@ -71,6 +71,37 @@ test('only the folders the PATH names in full are looked in, in order', () => {
   ]);
   assert.deepEqual(pathFolders('/usr/bin::.:tools:../up:/home/me/bin', false), ['/usr/bin', '/home/me/bin']);
   assert.deepEqual([pathFolders('', true), pathFolders('', false)], [[], []]);
+  // A space is part of a folder's name, but for claude and copilot. cmd.exe has only one kind of quotes.
+  const odd = ' C:\\one;C:\\two ;\'C:\\three\';C:\\"fo;ur"; "C:\\five" ;tools;"C:\\six;C:\\seven';
+  assert.deepEqual(pathFolders(odd, true), ['C:\\two ', 'C:\\three', 'C:\\"fo', 'C:\\six', 'C:\\seven']);
+  assert.deepEqual(scriptPathFolders(odd), ['C:\\two ', 'C:\\fo;ur', 'C:\\six;C:\\seven']);
+  assert.deepEqual(commandPathFolders(odd, true), ['C:\\one', 'C:\\two', 'C:\\fo;ur', 'C:\\five', 'C:\\six;C:\\seven']);
+  assert.deepEqual(commandPathFolders(' /usr/bin:/opt/bin :tools: "/a b"', false), ['/usr/bin', '/opt/bin', '/a b']);
+});
+
+test('the program is the one Node and cmd.exe find, with a space or quotes in the PATH', { skip: !WINDOWS && 'Windows only' }, async () => {
+  const [one, two] = [folder(), folder()];
+  const system = path.join(process.env.SystemRoot, 'System32');
+  fs.copyFileSync(path.join(system, 'hostname.exe'), path.join(one, 'demo-odd.exe'));
+  fs.copyFileSync(path.join(system, 'whoami.exe'), path.join(two, 'demo-odd.exe'));
+  const names = new Map([one, two].map((dir) => [execFileSync(path.join(dir, 'demo-odd.exe'), { encoding: 'utf8' }), dir]));
+  assert.equal(names.size, 2);
+  const start = (shell) => names.get(execFileSync('demo-odd', { cwd: TEMP, encoding: 'utf8', shell }));
+  for (const [entry, node, cmd] of [
+    [one, one, one],
+    [` ${one}`, two, two],
+    [`${one} `, two, two],
+    [`"${one}"`, one, one],
+    [`'${one}'`, one, two],
+    [`${path.dirname(one)}\\"${path.basename(one)}"`, two, one],
+  ]) {
+    await withEnv({ PATH: `${entry};${two};${system}` }, () => {
+      assert.deepEqual([start(false), start(true)], [node, cmd], `what starts: ${entry}`);
+      assert.equal(programPath('demo-odd'), path.join(node, 'demo-odd.exe'), entry);
+      const found = scriptPathFolders(process.env.PATH).find((dir) => fs.existsSync(path.join(dir, 'demo-odd.exe')));
+      assert.equal(found, cmd, entry);
+    });
+  }
 });
 
 test('the first program of that name on the PATH is the one, looked up at each call', async () => {
