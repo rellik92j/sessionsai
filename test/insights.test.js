@@ -81,6 +81,15 @@ test('insights: every pr-link pull request, once each, with those only the trans
   );
 });
 
+test('insights: a fork that leaves a turn out leaves its pull requests out too (SA-737)', () => {
+  const link = (n) => ({ type: 'pr-link', sessionId: 's', prNumber: n, prUrl: `https://github.com/me/repo/pull/${n}` });
+  const log = jsonl(user('Ship the first'), link(41), { ...user('Ship the next'), uuid: 'cut-here' }, link(42), link(41), { ...user('And more'), uuid: 'later' }, link(43));
+  const listed = (until) => [...parseTranscriptAndTasks({ id: 's', filePath: 'x.jsonl', source: 'claude' }, log, [], until).pullRequests].map((u) => u.split('/').pop());
+  assert.deepEqual(listed('cut-here'), ['41']);
+  assert.deepEqual(listed('later'), ['41', '42']);
+  assert.deepEqual(listed(undefined), ['41', '42', '43']);
+});
+
 test('insights: a Copilot CLI session lists every pull request the search counts', () => {
   const log = fs.readFileSync(path.join(__dirname, 'fixtures', 'copilot-cli-pull-requests', 'events.jsonl'), 'utf8');
   const { entries, pullRequests } = parseTranscriptAndTasks({ id: 's', filePath: 'x.jsonl', source: 'copilot-cli' }, log);

@@ -119,7 +119,7 @@ Click a skill to find the other sessions that used it.
 
 ## The top bar
 
-Besides **Resume**, **Continue in new session** and its ⌄ menu (see [Continuing sessions](continuing-sessions.md)), and **Open in chat** for a Claude Code session when the Claude Code extension is installed, the top bar has:
+Besides **Resume**, **Continue in new session** and its ⌄ menu (see [Continuing sessions](continuing-sessions.md), and [Fork a session](chat-here.md#fork-a-session) for its **Fork Session**), and **Open in chat** for a Claude Code session when the Claude Code extension is installed, the top bar has:
 
 - the pencil, to [rename](sidebar-and-search.md#rename-a-session) a Claude Code or Copilot CLI session;
 - **Reload**;

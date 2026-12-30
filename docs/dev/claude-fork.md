@@ -23,7 +23,7 @@ The driver is [`scripts/trial-claude-fork.mjs`](../../scripts/trial-claude-fork.
 
 - It works with Chat here's flags, and **the original's log stays byte for byte the same**, also while it is mid-turn.
 - **`--session-id` and `--name` are honoured**, so Chat here can choose the fork's id and title before it starts.
-- The model and the agent carry over. **The permission mode and the effort do not.**
+- The agent carries over, and mostly the model. **The permission mode and the effort do not.**
 - To fork just before a message, `--resume-session-at` takes **that message's record's `parentUuid`**. That holds for a
   line sent mid-turn, and before a compaction.
 - The first request is read from the prompt cache, as a plain resume's is.
@@ -62,7 +62,7 @@ claude -p --resume <original-id> --input-format stream-json --output-format stre
 | `--session-id nope` | exit 1, `Error: Invalid session ID. Must be a valid UUID.` | stand-in |
 | `--name "Fork: …"` | the log's `custom-title` and `agent-name`, kept by a later `--resume`; quotes, `&` and `%` arrive as written | real; characters: stand-in |
 | no `--name` | the original's name, so both have the same title | real |
-| Model, no `--model` | the original's last model | stand-in |
+| Model, no `--model` | the original's last model, but not always ([section 10](#10-how-chat-here-starts-one-sa-737)) | stand-in |
 | `--model` | used | real |
 | Agent | the original's. `--agent <other>` is ignored | real; ignored: stand-in |
 | Permission mode, no `--permission-mode` | **not kept**: a fork of a `plan` session came up as `default`, what the settings gave | stand-in |
@@ -86,7 +86,9 @@ API request, reported the original's cost). A turn's own cost is `model_usage_si
 | The same fork command run again after that | refused, the id is in use. With no `--session-id` it would make a second fork |
 | Started in another folder | works. The fork's log is in that folder's project |
 
-So `init` divides the two: before it nothing was made, and after it the fork is a session like any other.
+So `init` divides the two: before it nothing was made, and after it the fork is a session like any other. That holds for a
+process that ends by itself. One that is killed can leave a log before `init`, or none after it, so Chat here goes by the
+log ([section 10](#10-how-chat-here-starts-one-sa-737)).
 
 ## 3. Which point `--resume-session-at` needs
 
@@ -328,3 +330,54 @@ The same command with the point added, on the first process only:
 Keep it: it works for the conversation and the files, on copied prompts as well. Conversation Only needs no change. For
 Conversation and Code and Code Only, add one line to the confirm in a fork: the files are shared with the original, and
 its later changes to the listed files are undone too. Do not hide the button.
+
+## 10. How Chat here starts one (SA-737)
+
+`src/forkStart.ts` decides how each process starts, and `ClaudeChat` (`src/claudeChat.ts`) asks it until the fork is known
+to be there. Found while building it, all with the stand-in (cases `kill`, `model` and `endings` of the driver, and `tasks`):
+
+**The log is written in steps.** A first piece with no message in it (about 300 to 1,300 bytes: the title, the mode) comes
+up to 0.4 s before the copied conversation, and `init` falls between the two or just before the first. So neither a log
+nor an `init` says that there is a fork. A log with a message in it does.
+
+| The process was killed with | The message | The next process |
+|---|---|---|
+| no log | back in the box | forks with the same id |
+| a log just begun | back in the box | forks with a **new** id: the first can be neither resumed nor used again |
+| the conversation logged, without the message | back in the box | resumes |
+| the message logged | not in the box | resumes |
+
+A log that can't be read just then (another program has it open for itself) says nothing: the fork keeps its id and nothing
+starts until it can be read. Nor does anything start while a killed process whose exit was never reported is still alive,
+unless the fork is known to be there: then the next process starts beside it, as in any chat.
+
+Killed at 64 moments from 1.45 to 2.2 s after the start, half of them with unfinished background work in the original:
+one fork each time, with the message in it once, and the originals' logs unchanged.
+
+**The extra turn's `result` says whose it is.** Unfinished background work gives a turn before the message's (section 7).
+Its `result` has `"origin":{"kind":"task-notification"}`, `num_turns: 0` and an empty `result`. A turn that the chat's
+message started has no `origin`. So `LiveChat.result` needs no log to tell them apart, in a fork or in a plain resume.
+
+**A turn can end on a tool's result.** A hook that says not to go on ends it with a `hook_stopped_continuation`
+attachment, and `--max-turns` with a `max_turns_reached` one (case `endings`). With neither, a tool's result last means
+that the turn still runs, or was cut short. Several tools at once, hooks in the background and lines sent mid-turn all
+ended in a reply that nothing older came after.
+
+**A refusal is a `result` with no `init` before it,** with `is_error`, `errors` and a `startup_failure_reason`
+(`resume_target_not_found` when the original is gone). A plain `--resume` of a session that is gone gives the same.
+
+**With no `--model` the last model is not always kept,** in a fork or in a resume. An original that ran on Sonnet went on
+on Haiku once the settings named `haiku`, but stayed on Sonnet when they named `opus` or nothing. One that ran on Opus
+stayed on it under each. Why is not known.
+
+**So a fork is given the `--model` a resume of the original would get, and none where that gets none** (`seedModel` in
+`src/transcriptPanel.ts`). The log's model id lacks the `[1m]` that asks for the 1M context window, so naming it can take
+that window away. Case `window`, with an API key, by the `contextWindow` in the turn's `result`:
+
+| The original ran on | Fork, no `--model` | Resume, no `--model` | Fork with the log's id |
+|---|---|---|---|
+| `claude-sonnet-4-5[1m]`, 1M | the settings' or default model, its window | the same | **200K** |
+| `claude-sonnet-4-5`, 200K | the settings' or default model, its window | the same | 200K |
+| `opus` (Opus 5.6), 1M | still Opus 5.6, 1M | the same | 1M |
+
+Each under four settings (no model, `haiku`, `claude-sonnet-4-5[1m]`, `claude-sonnet-4-5`): fork and resume never differed.

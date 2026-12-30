@@ -2435,6 +2435,8 @@ export function activate(context: vscode.ExtensionContext): void {
         return !!choice && continueInNewSession(s, choice.overrides, choice.target, undefined, false, view);
       })(arg),
     ),
+    // The card's right-click, and the row in a transcript's ⌄.
+    vscode.commands.registerCommand('claudeSessions.forkSession', withClaudeSession('Fork Session', (s) => transcripts.openFork(s))),
     vscode.commands.registerCommand('claudeSessions.newClaudeSession', () => newClaudeSession()),
     vscode.commands.registerCommand('claudeSessions.newChatSession', () => newChatSession()),
     vscode.commands.registerCommand('claudeSessions.newCopilotChatSession', () => newCopilotChatSession()),
@@ -2546,7 +2548,7 @@ async function pickContinuation(
   keepWarm = false,
   copy = false,
   view?: MenuView,
-): Promise<{ target: ContinueTarget; overrides: Overrides } | 'keepWarm' | SessionCopyCommand | undefined> {
+): Promise<{ target: ContinueTarget; overrides: Overrides } | 'keepWarm' | 'forkSession' | SessionCopyCommand | undefined> {
   const title = 'Continue in New Session';
   const own = sourceOf(session);
   const claudeChat = !!vscode.extensions.getExtension(CLAUDE_CODE_EXTENSION);
@@ -2589,14 +2591,23 @@ async function pickContinuation(
   };
   // From the transcript's ⌄ only: the copy and reveal entries, set apart from the tools by a line.
   const copyPicks = copy ? sessionCopyPicks(session) : [];
+  // From there too: a copy of this session, which goes on beside it (SA-737).
+  const forkPick: ValuePick<ContinueTarget> = {
+    label: '$(repo-forked) Fork Session',
+    detail: 'In a new Chat here tab. This session does not change.',
+  };
   const picks: ValuePick<ContinueTarget>[] = [
     ...tools,
+    ...(copy && isClaude(session) ? [{ label: '', kind: vscode.QuickPickItemKind.Separator }, forkPick] : []),
     ...(copyPicks.length ? [{ label: '', kind: vscode.QuickPickItemKind.Separator }, ...copyPicks.map((p) => ({ ...p, value: undefined, copy: p.value }))] : []),
     ...(keepWarm ? [keepWarmPick] : []),
   ];
   const tool = await showFrom(view, () => vscode.window.showQuickPick(picks, { title: `${title}: tool`, placeHolder: 'Where the new session runs' }));
   if (tool === keepWarmPick) {
     return 'keepWarm';
+  }
+  if (tool === forkPick) {
+    return 'forkSession';
   }
   const copied = (tool as { copy?: SessionCopyCommand } | undefined)?.copy;
   if (copied) {

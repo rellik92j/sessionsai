@@ -509,7 +509,8 @@
         const picked = chat && modePick ? chat.modes.find((m) => m.id === modePick.value) : null;
         const approval = (picked && picked.note) || 'tools that need approval ask you here first.';
         const tool = (chat && chat.tool) || 'Claude Code';
-        const what = chat && chat.draft ? `Your first message starts a new ${tool} session in this folder, and you chat with it in this tab.` : 'Chats with this session in this tab.';
+        const first = chat && chat.draft && (chat.draft === 'fork' ? 'the fork' : `a new ${tool} session in this folder`);
+        const what = first ? `Your first message starts ${first}, and you chat with it in this tab.` : 'Chats with this session in this tab.';
         status.innerHTML = `<i class="codicon codicon-${t.icon}"></i><span>${esc(`${what} ${tool} runs in the background; ${approval}`)}</span>${why ? `<span class="why">${esc(why)}</span>` : ''}`;
         renderChat();
         return;

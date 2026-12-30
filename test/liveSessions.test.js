@@ -428,6 +428,10 @@ test('the transcript and what still runs come from one parse of the log', () => 
   assert.equal(before, 2 * lines, 'before: the transcript and the tasks each parsed every line');
   assert.equal(calls, lines, 'after: every line is parsed once');
   assert.deepEqual(both.tasks, live.runningTasks(log));
+  const [, uuid] = /"uuid":"([^"]+)"/.exec(log);
+  const cut = parseTranscriptAndTasks(session, log, [], uuid);
+  assert.ok(cut.entries.length < both.entries.length && both.tasks.length > 0);
+  assert.deepEqual(cut.tasks, both.tasks, 'a transcript cut short still has the tasks of the whole log (SA-737)');
   assert.deepEqual(both.entries, parseTranscriptFor(session, log));
   assert.equal(parseTranscriptAndTasks({ ...session, source: 'copilot-cli' }, '').tasks, undefined);
 });

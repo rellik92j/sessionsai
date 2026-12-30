@@ -10475,6 +10475,56 @@ const SCENARIOS = [
     },
   },
   {
+    name: 'fork-session',
+    prompt: 'E2E fork a session from its card',
+    async run(ctx) {
+      const since = eventMark(ctx);
+      const sessionFiles = claudeLogs(ctx);
+      const before = readFileSync(logPath(ctx.s, ctx.id));
+      const side = await sidebar(ctx);
+      await pickInCardMenu(ctx, side, 'Fork Session');
+      const frame = await newSessionTab(ctx);
+      const name = `Fork: ${ctx.title}`;
+      // The original's conversation, marked as a fork that has not started, with nothing to act on yet.
+      assert(await frame.$eval('.conversation', (el, text) => (el.textContent || '').includes(text), ctx.title), "the fork's tab does not show the original's conversation");
+      assert(/Not started/.test(await frame.$eval('.chips', (el) => el.textContent || '')), 'the tab does not say "Not started"');
+      assert(/This fork has not started\./.test(await frame.$eval('#chat-live', (el) => el.textContent || '')), 'the notice about the fork is missing');
+      assert(/^Your first message starts the fork,/.test((await frame.$eval('#composer-status', (el) => el.textContent || '')).trim()), 'the line under the box does not say that the first message starts the fork');
+      assert(!(await frame.$('[data-cmd="resume"]')), 'the tab offers session actions');
+      assert((await ctx.page.locator('.tabs-container .tab', { hasText: name }).count()) === 1, `no tab titled ${name}`);
+      await pickChatOption(frame, 'mode', 'acceptEdits');
+      await new Promise((r) => setTimeout(r, 1_500));
+      assert(!events(ctx.s).some((e) => e.i >= since && e.event === 'start'), 'a claude process started before the first message');
+      assert(claudeLogs(ctx).length === sessionFiles.length, 'a log was written before the first message');
+      const text = 'Go another way in the fork and tell me twelve lines.';
+      await send(frame, text);
+      const start = await waitFor('the fork to start', () => events(ctx.s).find((e) => e.i >= since && e.event === 'start'), 15_000);
+      const forkId = argAfter(start.args, '--session-id');
+      assert(argAfter(start.args, '--resume') === ctx.id && start.args.includes('--fork-session') && argAfter(start.args, '--name') === name, `not started as a fork: ${start.args.join(' ')}`);
+      assert(argAfter(start.args, '--permission-mode') === 'acceptEdits', `started in ${argAfter(start.args, '--permission-mode')}`);
+      const made = { ...ctx, id: forkId, title: name };
+      await waitFor('the tab to become the fork', () => frameWith(ctx.page, `body[data-session="claude:${forkId}"] #composer`, "the fork's tab", 1_000).then(Boolean, () => false), 20_000, 300);
+      await waitFor('the finished reply in the logged conversation', () => logged(made, LAST_LINE), 30_000);
+      await waitFor('the chat to be ready again', async () => /^Ready/.test(await chatState(made)));
+      assert((await userBubbles(made, text)) === 1, `"${text}" shows ${await userBubbles(made, text)} times`);
+      assert(await logged(made, ctx.title), "the original's conversation went from the tab");
+      assert(await (await transcript(made)).$('[data-cmd="resume"]'), 'the session actions did not come');
+      const row = (await sidebar(made)).locator(`.card[data-id$=":${forkId}"] .title`);
+      await waitFor(`the sidebar row to read "${name}"`, async () => (await row.count()) > 0 && (await row.first().textContent()).trim() === name, 15_000);
+      // A second process goes on in the fork.
+      await click(made, '#chat-end');
+      await waitFor('the first process to exit', () => events(ctx.s).some((e) => e.i >= since && e.event === 'exit'), 15_000);
+      const second = 'And twelve more lines in the fork.';
+      await send(await transcript(made), second);
+      const again = await waitFor('a second process', () => events(ctx.s).filter((e) => e.i >= since && e.event === 'start')[1], 20_000);
+      assert(argAfter(again.args, '--resume') === forkId && !again.args.includes('--fork-session'), `the second process did not resume the fork: ${again.args.join(' ')}`);
+      await waitFor('the second turn to end', async () => (await userBubbles(made, second)) === 1 && /^Ready/.test(await chatState(made)), 30_000);
+      const added = claudeLogs(ctx).filter((f) => !sessionFiles.includes(f));
+      assert(added.length === 1 && added[0].endsWith(`${forkId}.jsonl`), `expected one fork, found ${JSON.stringify(added)}`);
+      assert(readFileSync(logPath(ctx.s, ctx.id)).equals(before), "the original's log changed");
+    },
+  },
+  {
     name: 'new-session-chat-palette-close',
     prompt: 'E2E new session in a chat tab from the palette, closed unsent',
     async run(ctx) {

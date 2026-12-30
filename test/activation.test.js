@@ -1382,7 +1382,8 @@ test('Copy Log Path, Reveal Log and Copy Resume Command, from the sidebar and fr
     assert.match(copied.pop(), /chatSessions[\\/]63869299-99f3-491c-89c4-bb361f7147f7\.jsonl$/);
     assert.deepEqual(warnings, []);
 
-    // The transcript's ⌄ menu: after the tools, a line, then the three entries; a VS Code chat has no resume command.
+    // The transcript's ⌄ menu: after the tools, a line and Fork Session for a Claude Code session (SA-737), then a line
+    // and the three entries; a VS Code chat has no resume command.
     const menuOf = async (key, pickLabel) => {
       await state.commands['claudeSessions.openTranscript']({ sessionKey: key });
       const panel = state.panels.at(-1);
@@ -1395,8 +1396,8 @@ test('Copy Log Path, Reveal Log and Copy Resume Command, from the sidebar and fr
     const sep = items.findIndex((i) => i.kind === vscode.QuickPickItemKind.Separator);
     assert.ok(sep > 0, 'a separator after the tools');
     assert.deepEqual(
-      items.slice(sep + 1).map((i) => i.label),
-      ['$(terminal) Copy resume command', '$(copy) Copy log path', '$(folder-opened) Reveal log in file explorer'],
+      items.slice(sep + 1).map((i) => (i.kind === vscode.QuickPickItemKind.Separator ? '---' : i.label)),
+      ['$(repo-forked) Fork Session', '---', '$(terminal) Copy resume command', '$(copy) Copy log path', '$(folder-opened) Reveal log in file explorer'],
     );
     const resumeLine = copied.pop();
     assert.match(resumeLine, /^cd ".+" && claude --resume copy-0001$/);
@@ -1404,7 +1405,8 @@ test('Copy Log Path, Reveal Log and Copy Resume Command, from the sidebar and fr
     assert.deepEqual(state.terminals, [], 'nothing was continued');
     await menuOf('claude:copy-0001', '$(copy) Copy log path');
     assert.equal(copied.pop(), claudeLog);
-    await menuOf(copilot.id, '$(folder-opened) Reveal log in file explorer');
+    items = await menuOf(copilot.id, '$(folder-opened) Reveal log in file explorer');
+    assert.ok(!items.some((i) => /Fork/.test(i.label)), 'a Copilot CLI session offers no fork');
     assert.match(revealed.pop(), /session-state[\\/].+\.jsonl$/);
     items = await menuOf(chat.id);
     assert.deepEqual(

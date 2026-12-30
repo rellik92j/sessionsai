@@ -229,6 +229,16 @@ test('the confirm offers Conversation and Code first when files changed, with th
   assert.match(ask.detail, /Changes made by shell commands are not undone\./);
 });
 
+test('in a fork the confirm says that the files are shared with the original, only when files would go back (SA-737)', () => {
+  const changed = { canRewind: true, filesChanged: ['/w/a.txt'], insertions: 1, deletions: 0 };
+  const detail = (dry, midTurn, fork) => rewindConfirm('p', dry, '/w', undefined, midTurn, fork).detail;
+  const line = "This session is a fork, and its files are shared with the original. The original's later changes to these files are undone too.";
+  assert.ok(detail(changed, undefined, true).includes(line));
+  assert.ok(detail(changed, { start: 'q' }, true).includes(line));
+  assert.ok(!detail(changed, undefined, false).includes(line));
+  assert.ok(!detail({ ...changed, filesChanged: [] }, undefined, true).includes(line));
+});
+
 test('the confirm lists at most ten files, then says how many more', () => {
   const files = Array.from({ length: 13 }, (_, i) => `/w/f${i}.txt`);
   const ask = rewindConfirm('p', { canRewind: true, filesChanged: files, insertions: 13, deletions: 0 }, '/w');

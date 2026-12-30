@@ -23,7 +23,7 @@ A Claude Code session that is open in another Claude Code process right now, suc
 
 ### Forked sessions
 
-A fork is a copy of a session that carries on by itself, made with `claude --fork-session` for example. It starts with everything said in the original up to then, so the two can look like the same session twice. A Claude Code session that was forked has a **Forked from *title*** label on its card and in its transcript's header, naming the session it came from. A long title is cut short; hover to read all of it. Click the label to open the original's transcript.
+A fork is a copy of a session that carries on by itself, made with [**Fork Session**](chat-here.md#fork-a-session) or `claude --fork-session`. It starts with everything said in the original up to then, so the two can look like the same session twice. A Claude Code session that was forked has a **Forked from *title*** label on its card and in its transcript's header, naming the session it came from. A long title is cut short; hover to read all of it. Click the label to open the original's transcript.
 
 - **Forked, original gone** means the session is a fork, but the original's log was deleted or isn't in the sessions folder, so there is nothing to open.
 - A fork of a fork names the fork it was made from, not the first session.
@@ -68,6 +68,7 @@ Right-click a card for everything:
 | **Resume Session** | Resume it in a terminal. See [Continuing sessions](continuing-sessions.md#resume). |
 | **Continue in New Session** | Start a fresh session with a handoff of where this one stopped. |
 | **Continue in New Session with Tool or Model…** | The same, in a tool, model, effort or agent you pick. |
+| **Fork Session** | Claude Code sessions: a copy of the session to carry on in, in a new tab. See [Fork a session](chat-here.md#fork-a-session). |
 | **Open in Claude Code Chat** | Claude Code sessions, when the Claude Code extension is installed. |
 | **Open Transcript** | Read it in the shared preview tab. |
 | **Open Transcript in New Tab** | Read it in a tab of its own. |
