@@ -1,7 +1,8 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { parseSession } = require('../out/sessionParser');
-const { buildOverview } = require('../out/overview');
+const { buildOverview, pickedProjects } = require('../out/overview');
+const { countedOnce } = require('../out/repeatedRequests');
 const { dayKey } = require('../out/usage');
 const { normalizePath } = require('../out/format');
 
@@ -117,4 +118,28 @@ test('overview: project filter', () => {
   assert.deepEqual(o.allProjects.map((p) => p.name), ['third', 'other', 'repo'], 'every project, most recent first');
   assert.equal(buildOverview(sessions, 7, now).totals.sessions, 3, 'no filter: all projects');
   assert.equal(buildOverview(sessions, 7, now, []).totals.sessions, 0, 'an empty filter shows nothing');
+});
+
+test('overview: a picked project stays picked while any session has it, in the order picked', () => {
+  const key = normalizePath;
+  const claude = session('a', '/repo', [2]);
+  const copilot = { ...session('b', '/other', [1]), source: 'copilot-cli', key: 'copilot-cli:b' };
+  const picks = [key('/other'), key('/gone'), key('/repo')];
+  assert.deepEqual(pickedProjects([claude, copilot], picks).map((p) => [p.key, p.name]), [[key('/other'), 'other'], [key('/repo'), 'repo']]);
+  // The overview of one source shows only what that source has, and says so in its own filter.
+  assert.deepEqual(buildOverview([claude], 7, now, picks).filter, [key('/repo')]);
+  assert.deepEqual(pickedProjects([claude, copilot], []), []);
+});
+
+test("overview: one source's figures are the same with the shared requests worked out over every source", () => {
+  const original = session('a', '/repo', [3, 2]);
+  // A fork: the original's requests again, and one of its own.
+  const own = session('f', '/fork', [1]);
+  const fork = { ...own, forkedFrom: 'a', requestCosts: [...original.requestCosts, ...own.requestCosts] };
+  const copilot = { ...session('b', '/other', [1]), source: 'copilot-cli', key: 'copilot-cli:b' };
+  const claude = [fork, original];
+  const every = [copilot, ...claude];
+  const alone = buildOverview(claude, 7, now);
+  close(alone.totals.cost, 12);
+  assert.deepEqual(buildOverview(claude, 7, now, undefined, countedOnce(every)), alone);
 });

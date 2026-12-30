@@ -5,7 +5,7 @@ const assert = require('node:assert/strict');
 const path = require('path');
 const fs = require('fs');
 const os = require('os');
-const { stopStandInsAndRemove, waitFor, wholeLines, writeSession, activateWithSidebar } = require('./helpers/activation');
+const { stopStandInsAndRemove, waitFor, wholeLines, stateSinceSent, writeSession, activateWithSidebar } = require('./helpers/activation');
 
 test('Chat here: refuses a second writer, shows start errors in the tab, and spawns the CLI without a shell', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-chat-'));
@@ -470,7 +470,7 @@ process.stdin.on('end', () => {
       await panel.onMessage({ command: 'chatSend', text, permissionMode: 'read' });
       return state.panelPosts.find((m) => m.type === 'sent' || m.type === 'sendFailed')?.type;
     };
-    const turnDone = (n) => waitFor(() => spawned.length >= n && !alive(spawned[n - 1].child) && lastState()?.busy === false, `turn ${n} to end`);
+    const turnDone = (n) => waitFor(() => spawned.length >= n && !alive(spawned[n - 1].child) && stateSinceSent(state.panelPosts)?.busy === false, `turn ${n} to end`);
     const modelArg = (n) => spawned[n].args.find((a) => a.startsWith('--model='));
 
     // The seed goes as --model.
@@ -797,7 +797,7 @@ setInterval(() => {}, 1000);
     assert.deepEqual(menu.map((c) => c.name), ['rc', 'remote-control', 'clear', 'reset', 'new', 'demo-skill', 'compact', 'color']);
     assert.equal(menu.find((c) => c.name === 'demo-skill').kind, 'skill');
     assert.equal(menu.find((c) => c.name === 'color').terminal, true);
-    await waitFor(() => state.panelPosts.filter((m) => m.type === 'chatState').at(-1)?.busy === false, 'the turn to end');
+    await waitFor(() => stateSinceSent(state.panelPosts)?.busy === false, 'the turn to end');
     // Another folder reported since (another window): this folder is no longer the newest stored.
     const ours = Object.keys(state.memento.slashCommands)[0];
     state.memento.slashCommands = { '/elsewhere': { commands: ['compact'], skills: [], terminal: [] }, ...state.memento.slashCommands };
@@ -1112,7 +1112,7 @@ setInterval(() => {}, 1000);
     assert.ok(spawned[3].args.includes('--resume'), 'a chat, not a probe');
     assert.deepEqual(posts().at(-1).commands.map((c) => c.name).slice(5), ['here-skill', 'late-skill', 'compact']);
     assert.deepEqual(state.memento.slashCommands[key(folders.repo)].commands, ['here-skill', 'late-skill', 'compact']);
-    await waitFor(() => state.panelPosts.filter((m) => m.type === 'chatState').at(-1)?.busy === false, 'the turn to end');
+    await waitFor(() => stateSinceSent(state.panelPosts)?.busy === false, 'the turn to end');
 
     for (const p of state.panels) await p.dispose();
     await require(path.join(process.env.EXT_DIR || path.join(__dirname, '..'), 'dist', 'extension.js')).deactivate();
@@ -3460,7 +3460,7 @@ setInterval(() => {}, 1000);
 
     // Sent with the chip's number: the typed text, then Claude Code's own selection block.
     await panel.onMessage({ command: 'chatSend', text: 'What does this do?', context: chip.id });
-    await waitFor(() => spawned.length === 1 && sentUsers().length === 1 && posted('chatState').at(-1)?.busy === false, 'the first turn to end');
+    await waitFor(() => spawned.length === 1 && sentUsers().length === 1 && stateSinceSent(state.panelPosts)?.busy === false, 'the first turn to end');
     assert.deepEqual(sentUsers()[0], [
       { type: 'text', text: 'What does this do?' },
       {
@@ -3476,11 +3476,11 @@ setInterval(() => {}, 1000);
     // Dismissed (no number), a slash command, or an @ mention (Claude Code reads one only in a message of text alone):
     // the message goes as typed.
     await panel.onMessage({ command: 'chatSend', text: 'again' });
-    await waitFor(() => sentUsers().length === 2 && posted('chatState').at(-1)?.busy === false, 'the second turn to end');
+    await waitFor(() => sentUsers().length === 2 && stateSinceSent(state.panelPosts)?.busy === false, 'the second turn to end');
     await panel.onMessage({ command: 'chatSend', text: '/review now', context: chip.id });
-    await waitFor(() => sentUsers().length === 3 && posted('chatState').at(-1)?.busy === false, 'the third turn to end');
+    await waitFor(() => sentUsers().length === 3 && stateSinceSent(state.panelPosts)?.busy === false, 'the third turn to end');
     await panel.onMessage({ command: 'chatSend', text: 'Compare with @notes.txt', context: chip.id });
-    await waitFor(() => sentUsers().length === 4 && posted('chatState').at(-1)?.busy === false, 'the fourth turn to end');
+    await waitFor(() => sentUsers().length === 4 && stateSinceSent(state.panelPosts)?.busy === false, 'the fourth turn to end');
     assert.deepEqual(sentUsers().slice(1), ['again', '/review now', 'Compare with @notes.txt']);
 
     // Another file, nothing selected: a new number, the file alone. Closing it clears the chip.

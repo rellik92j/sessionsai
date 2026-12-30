@@ -4022,13 +4022,11 @@
     // Malformed attribute; open without highlights.
   }
 
-  /** Wraps every occurrence of the search words in message text (not tool calls or thinking) in <mark class="hit">. */
-  function markHits(words) {
+  /** Wraps every occurrence of the search words in `root`'s message text (not tool calls or thinking) in <mark class="hit">. */
+  function markHits(words, root) {
     // Spaces in a phrase match any whitespace. A phrase split by formatting (e.g. "dark **mode**") isn't marked.
     const pattern = (w) => w.split(' ').map((p) => p.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('\\s+');
     const re = new RegExp(words.map(pattern).join('|'), 'gi');
-    const root = document.querySelector('.conversation');
-    if (!root) return [];
     const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
       acceptNode: (n) =>
         n.parentElement.closest('.md') && !n.parentElement.closest('details.tool, details.thinking, .code-head')
@@ -4037,7 +4035,6 @@
     });
     const nodes = [];
     while (walker.nextNode()) nodes.push(walker.currentNode);
-    const marks = [];
     for (const node of nodes) {
       const text = node.nodeValue;
       re.lastIndex = 0;
@@ -4052,16 +4049,19 @@
         mark.className = 'hit';
         mark.textContent = m[0];
         frag.append(mark);
-        marks.push(mark);
         last = m.index + m[0].length;
       }
       frag.append(text.slice(last));
       node.replaceWith(frag);
     }
-    return marks;
   }
 
-  const hits = highlight.length ? markHits(highlight) : [];
+  const hitsIn = (root) => Array.from(root.querySelectorAll('mark.hit'));
+
+  const searched = document.querySelector('.conversation');
+  if (searched && highlight.length) markHits(highlight, searched);
+  /** Every match marked, in the order they stand in the conversation. */
+  let hits = searched ? hitsIn(searched) : [];
   let current = -1;
 
   /** Floating bar with the match count and previous/next/close buttons. */
@@ -4101,7 +4101,41 @@
       d.dataset.touched = '';
     }
     reveal(mark, 'center');
-    findBar.querySelector('.find-count').textContent = `${current + 1} of ${hits.length}`;
+    countHits();
+  }
+
+  function countHits() {
+    const count = findBar.querySelector('.find-count');
+    const text = `${current + 1} of ${hits.length}`;
+    if (count.textContent !== text) count.textContent = text;
+  }
+
+  /**
+   * Counts the matches again after an update drew blocks with their own marks (patchBlocks). The current match stays
+   * where it is. If its message was redrawn, it is the match in the same place there: `at` is its block's index and its
+   * place among the block's matches, from before the update.
+   */
+  function recountHits(conv, at) {
+    const mark = hits[current];
+    hits = hitsIn(conv);
+    if (!hits.length) return clearHits();
+    if (!mark.isConnected) {
+      const inBlock = hits.filter((m) => blockOf(m) === at.block);
+      const next = inBlock[Math.min(at.place, inBlock.length - 1)] ?? hits.find((m) => blockOf(m) > at.block) ?? hits[hits.length - 1];
+      next.classList.add('current');
+      current = hits.indexOf(next);
+    } else {
+      current = hits.indexOf(mark);
+    }
+    countHits();
+  }
+
+  const blockOf = (mark) => Number(mark.closest('.block').dataset.block);
+
+  /** The current match's block and its place among that block's matches, for recountHits. */
+  function currentHitAt() {
+    const mark = hits[current];
+    return { block: blockOf(mark), place: hitsIn(mark.closest('.block')).indexOf(mark) };
   }
 
   function clearHits() {
@@ -4606,12 +4640,14 @@
   function patchBlocks(patch, fromLive = []) {
     const conv = document.querySelector('.conversation');
     if (!conv) return 0;
+    const hitAt = findBar && currentHitAt();
     let added = 0;
     for (const { index, html } of patch.blocks) {
       const block = document.createElement('div');
       block.className = 'block';
       block.dataset.block = String(index);
       block.innerHTML = html;
+      if (findBar) markHits(highlight, block);
       const old = conv.querySelector(`:scope > .block[data-block="${index}"]`);
       if (old) {
         keepTouched(old, block);
@@ -4631,16 +4667,7 @@
     });
     if (conv.querySelector(':scope > .block > *')) conv.querySelector(':scope > .empty')?.remove();
 
-    // Matches in a redrawn message are gone with it; the find bar counts what is left.
-    if (hits.length) {
-      const kept = hits.filter((m) => m.isConnected);
-      if (kept.length !== hits.length) {
-        hits.splice(0, hits.length, ...kept);
-        current = Math.min(current, hits.length - 1);
-        if (!hits.length) clearHits();
-        else findBar.querySelector('.find-count').textContent = `${current + 1} of ${hits.length}`;
-      }
-    }
+    if (findBar) recountHits(conv, hitAt);
 
     // The entrance animation is for messages that arrived since the page was drawn; remember how many there are now.
     saved.seen = { key: document.body.dataset.session, count: conv.querySelectorAll('.msg').length };

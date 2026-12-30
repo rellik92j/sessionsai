@@ -4,7 +4,8 @@
 // Isolation: a VS Code downloaded once into a shared folder outside the checkout (see cacheDir), a throwaway user-data and extensions folder, a throwaway
 // CLAUDE_CONFIG_DIR holding synthetic sessions, and settings that point every source of sessions into that sandbox.
 // VS Code runs in portable mode on the sandbox folder (vscodeEnv), so it leaves the taskbar's list, the vscode: link
-// handler and ~/.vscode-shared alone; realProfileCheck looks after each run.
+// handler and ~/.vscode-shared alone. Its built-in Copilot code gets a state folder in the sandbox too, not ~/.copilot.
+// realProfileCheck looks at both after each run.
 // The user's own VS Code, settings and ~/.claude are never read or written, and the real claude CLI is never run: the
 // chat starts the stand-in (SESSIONSAI_E2E_CLAUDE) and Resume's terminal runs a stub that only records it was called.
 
@@ -67,6 +68,8 @@ export function makeSandbox(sessions) {
     extensions: path.join(dir, 'extensions'),
     claudeConfig: path.join(dir, 'claude-config'),
     copilot: path.join(dir, 'copilot'),
+    // XDG_STATE_HOME, where VS Code 1.131 and older keep a `.copilot` folder of their own (see vscodeEnv).
+    xdgState: path.join(dir, 'xdg-state'),
     vscodeUser: path.join(dir, 'vscode-user'),
     work: path.join(dir, 'work', 'demo'),
     bin: path.join(dir, 'bin'),
@@ -78,7 +81,7 @@ export function makeSandbox(sessions) {
   };
   // Claude Code's registry of running processes, one <pid>.json each; scenarios write synthetic ones here.
   s.registry = path.join(s.claudeConfig, 'sessions');
-  for (const d of [s.userData, s.extensions, s.claudeConfig, s.copilot, s.vscodeUser, s.work, s.bin, s.registry]) {
+  for (const d of [s.userData, s.extensions, s.claudeConfig, s.copilot, s.xdgState, s.vscodeUser, s.work, s.bin, s.registry]) {
     mkdirSync(d, { recursive: true });
   }
   writeFileSync(s.events, '');
@@ -250,13 +253,19 @@ export function makeSandbox(sessions) {
  * taskbar's jump list and the `vscode:` link handler with its own exe and no `--user-data-dir`, and keeps its recent
  * folders in `~/.vscode-shared`. A click on either then opened the test copy on the user's real profile (SA-574). In
  * portable mode it does neither, and keeps that shared data, argv.json and the user data under the folder named here.
+ *
+ * VS Code's built-in Copilot extension notes each Copilot CLI session it finds in `session-state/<id>` and
+ * `vscode.session.metadata.cache.json` of the Copilot folder. From 1.132 that folder is COPILOT_HOME. Up to 1.131 it is
+ * `.copilot` in XDG_STATE_HOME, or in the home folder without one, while the sessions are still read from COPILOT_HOME:
+ * a run on 1.123.0 wrote the scenarios' sessions into the user's own ~/.copilot (SA-726). So both are set.
  */
 export function vscodeEnv(s) {
   const env = {};
   for (const [k, v] of Object.entries(process.env)) {
-    // The last two: the developer's own Copilot CLI instructions, which a scenario checks the extension's go after (SA-523),
-    // and what Claude Code sets for the commands it runs, which a VS Code that a person starts doesn't have.
-    if (!/^(VSCODE_|ELECTRON_|COPILOT_CUSTOM_INSTRUCTIONS_DIRS$|NoDefaultCurrentDirectoryInExePath$)/i.test(k)) env[k] = v;
+    // COPILOT_CUSTOM_INSTRUCTIONS_DIRS is the developer's own Copilot CLI instructions, which a scenario checks the
+    // extension's go after (SA-523). The two folders are set below, and Windows would keep one in another letter case.
+    // The last one Claude Code sets for the commands it runs, and a VS Code that a person starts doesn't have it.
+    if (!/^(VSCODE_|ELECTRON_|(COPILOT_CUSTOM_INSTRUCTIONS_DIRS|COPILOT_HOME|XDG_STATE_HOME|NoDefaultCurrentDirectoryInExePath)$)/i.test(k)) env[k] = v;
   }
   return {
     ...env,
@@ -264,6 +273,7 @@ export function vscodeEnv(s) {
     VSCODE_PORTABLE: s.dir,
     CLAUDE_CONFIG_DIR: s.claudeConfig,
     COPILOT_HOME: s.copilot,
+    XDG_STATE_HOME: s.xdgState,
     SESSIONSAI_E2E_CLAUDE: STAND_IN,
     SESSIONSAI_E2E_COPILOT: STAND_IN_COPILOT,
     SESSIONSAI_E2E_GH: STAND_IN_GH,
@@ -387,8 +397,25 @@ export async function withCacheLock(dir, fn) {
   }
 }
 
+/**
+ * Why the harness will not start VS Code `version`, or null. One older than the extension supports would not load it,
+ * and where such a version writes was never checked (SA-726). A name (`stable`, `insiders`) or a commit is let through.
+ */
+export function versionRefusal(version) {
+  const { engines } = JSON.parse(readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
+  const oldest = /\d+\.\d+\.\d+/.exec(engines.vscode)[0];
+  const parts = (v) => /^(\d+)\.(\d+)(?:\.(\d+))?(?:-|$)/.exec(v)?.slice(1).map((n) => Number(n ?? 0));
+  const asked = parts(version);
+  const least = parts(oldest);
+  const differs = asked?.findIndex((n, i) => n !== least[i]) ?? -1;
+  if (differs < 0 || asked[differs] > least[differs]) return null;
+  return `E2E_VSCODE_VERSION=${version} is older than ${oldest}, the oldest VS Code the extension supports. The e2e tests do not run on it: it was never checked that such a version keeps out of your own ~/.copilot.`;
+}
+
 /** Downloads VS Code into the shared cache once (stable, or E2E_VSCODE_VERSION) and returns its executable. */
 export async function vscodeExecutable() {
+  const refusal = versionRefusal(process.env.E2E_VSCODE_VERSION || 'stable');
+  if (refusal) throw new Error(refusal);
   const { downloadAndUnzipVSCode } = await import('@vscode/test-electron');
   const cachePath = cacheDir();
   return withCacheLock(cachePath, () => downloadAndUnzipVSCode({ cachePath, version: process.env.E2E_VSCODE_VERSION || 'stable' }));
@@ -522,20 +549,85 @@ export function compareLaunchers(before, after) {
   };
 }
 
+/** The shape of every session id the scenarios write down (sessionIdFor and their own). */
+const TEST_SESSION = /^e2e[0-9a-f]{5}-[0-9a-f]{4}-4000-8000-[0-9a-f]{12}$/i;
+/** Any session's id. `session-state` has other names in it, as `.session-operation-locks`, in the sandbox and out of it. */
+const SESSION = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+
+/** The user's own Copilot folders: the one in the home folder, and any this process's environment names. */
+function realCopilotDirs() {
+  const { COPILOT_HOME, XDG_STATE_HOME } = process.env;
+  const dirs = [path.join(os.homedir(), '.copilot'), COPILOT_HOME, XDG_STATE_HOME && path.join(XDG_STATE_HOME, '.copilot')];
+  return [...new Set(dirs.filter(Boolean).map((d) => path.resolve(d)))];
+}
+
+/** The names in a folder, or none when there is no such folder. */
+function namesIn(dir) {
+  try {
+    return readdirSync(dir);
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * The session ids Copilot folders name: `{ folders, cached }`, those with a folder in `session-state` and those in
+ * VS Code's `vscode.session.metadata.cache.json`. Only read.
+ */
+export function copilotSessionsNow(dirs = realCopilotDirs()) {
+  const folders = [];
+  const cached = [];
+  for (const dir of dirs) {
+    folders.push(...namesIn(path.join(dir, 'session-state')));
+    try {
+      cached.push(...Object.keys(JSON.parse(readFileSync(path.join(dir, 'vscode.session.metadata.cache.json'), 'utf8'))));
+    } catch {
+      // No such file, or the installed VS Code is writing it.
+    }
+  }
+  return { folders, cached };
+}
+
+/**
+ * Compares copilotSessionsNow() from before and after a run. `error` when a test session was added to the user's own
+ * Copilot folder, `note` when one was there before. A test session has an id shaped like the scenarios' or is one of
+ * `own`, the ids in the sandbox (a chat started in a run has a random one). Any other is the user's own, who may be
+ * using Copilot meanwhile. An id only the cache gained does not count when its folder was there before: the installed
+ * VS Code lists what it finds.
+ */
+export function compareCopilotSessions(before, after, own = []) {
+  const known = new Set([...before.folders, ...before.cached]);
+  const isTest = (id) => TEST_SESSION.test(id) || (SESSION.test(id) && own.includes(id));
+  const added = [...new Set([...after.folders, ...after.cached])].filter((id) => isTest(id) && !known.has(id)).sort();
+  const kept = [...known].filter(isTest);
+  const some = (ids) => `${ids.length} test session${ids.length === 1 ? '' : 's'} (${ids.slice(0, 3).join(', ')}${ids.length > 3 ? ', ...' : ''})`;
+  return {
+    error: added.length
+      ? `during this run ${some(added)} came into your own Copilot folder, ~/.copilot. An e2e run going on at the same time from a checkout without SA-726's fix does this too. Nothing was removed. See docs/dev/e2e.md, under "What keeps it isolated".`
+      : undefined,
+    note: kept.length ? `${some(kept)} from an earlier run were already in your own Copilot folder, ~/.copilot; this check cannot see the same ones written again.` : undefined,
+  };
+}
+
 /**
  * Call before VS Code starts; call the function it returns once VS Code has closed and before the sandbox is removed.
  * That gives `{ error, note }`: whether the run left anything that starts the downloaded VS Code on the user's real
- * profile (Windows only), and whether VS Code kept its shared data in the sandbox, not in `~/.vscode-shared`.
+ * profile (Windows only), whether VS Code kept its shared data in the sandbox, not in `~/.vscode-shared`, and whether
+ * a test session came into the user's own Copilot folder (`copilotDirs`, for the tests).
  */
-export function realProfileCheck(s) {
+export function realProfileCheck(s, copilotDirs = realCopilotDirs()) {
   const windows = process.platform === 'win32';
   const before = windows ? launchersNow() : undefined;
+  const sessionsBefore = copilotSessionsNow(copilotDirs);
   return () => {
-    const { error, note } = windows ? compareLaunchers(before, launchersNow()) : {};
+    const launchers = windows ? compareLaunchers(before, launchersNow()) : {};
+    const own = [s.copilot, s.xdgState && path.join(s.xdgState, '.copilot')].filter(Boolean).flatMap((d) => namesIn(path.join(d, 'session-state')));
+    const copilot = compareCopilotSessions(sessionsBefore, copilotSessionsNow(copilotDirs), own);
     const shared = existsSync(path.join(s.dir, 'shared-data'))
       ? undefined
       : 'VS Code kept no shared-data folder in the sandbox, so it was not in portable mode and wrote to ~/.vscode-shared';
-    return { error: [shared, error].filter(Boolean).join('; ') || undefined, note };
+    const all = (...texts) => texts.filter(Boolean).join('; ') || undefined;
+    return { error: all(shared, launchers.error, copilot.error), note: all(launchers.note, copilot.note) };
   };
 }
 

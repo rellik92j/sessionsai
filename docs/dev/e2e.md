@@ -31,7 +31,7 @@ last line.
 It bundles `dist/extension.js` first, so it tests the working tree as it is. A VS Code window opens on the desktop
 while it runs; leave it alone until it closes. The first run downloads VS Code (stable), about 1 GB on disk once
 unpacked, into one folder shared by every checkout and worktree; later runs reuse it. `E2E_VSCODE_VERSION=1.148.0`
-pins a version.
+pins a version. One older than `engines.vscode` in `package.json` is refused before anything starts.
 
 On Windows, a run pinned to VS Code 1.123 to 1.130 (the oldest supported version is 1.123) can fail before its first
 scenario with `VS Code 1.123.0 would not start: the installed VS Code is applying an update and holds the
@@ -103,14 +103,24 @@ Windows is where it has been run. The harness has a POSIX terminal stub too, but
   sandbox. Read in the code of 1.123.0 and 1.151.1, and checked in runs of 1.123.0, 1.151.0 and 1.151.1. Portable mode
   reads its settings from `user-data` in the folder it is given, over `--user-data-dir`, so the sandbox's folder must
   keep that name.
-- **Each run checks that** and ends with a `harness/real-profile` result (`realProfileCheck` in `harness.mjs`; the
-  screenshot script does the same). On Windows it reads the list and the handler before and after, and fails when
+- **VS Code's own Copilot folder** is in the sandbox too (SA-726). VS Code's built-in Copilot extension finds the
+  sandbox's Copilot CLI sessions through `COPILOT_HOME` and notes each one in `session-state/<id>/vscode.metadata.json`
+  and `vscode.session.metadata.cache.json`. From 1.132 it writes those under `COPILOT_HOME` as well. Up to 1.131 it
+  writes them to `.copilot` in `XDG_STATE_HOME`, or in the home folder when that is not set, so a run on 1.123.0 left
+  test sessions in the user's own `~/.copilot`. `vscodeEnv` sets both, the second to `xdg-state` in the sandbox.
+- **Each run checks the taskbar's list and the link handler** and ends with a `harness/real-profile` result
+  (`realProfileCheck` in `harness.mjs`; the screenshot script does the same). On Windows it reads the list and the handler before and after, and fails when
   either names a downloaded copy it did not name before. It only reads: it never puts them back. A `note:` line says
   when they already named one before the run, which does not fail it. On every system it fails when the sandbox has no
   `shared-data`. A run going on at the same time from an old checkout, without portable mode, can fail it too.
+- **The same result covers `~/.copilot`**, on every system. It compares the session ids named in `session-state` and in
+  the cache file before and after, and fails when a test session was added: an id shaped like the scenarios'
+  (`e2e…-4000-8000-…`), or one that is in the sandbox. Other new ids are the user's own Copilot sessions and do not
+  count. It only reads, and removes nothing. Test sessions already there give a `note:` line, and the check cannot see
+  those same ones written again. It does not look at other files there. Give a new scenario's session an id of that shape.
 - **Sessions** come from a sandbox `CLAUDE_CONFIG_DIR` holding one synthetic session per scenario. The settings point
-  `claudeSessions.projectsDir`, `copilotDir` and `vscodeUserDir` into the sandbox, so the real `~/.claude`, `~/.copilot`
-  and VS Code chat folders are never read.
+  `claudeSessions.projectsDir`, `copilotDir` and `vscodeUserDir` into the sandbox, so the extension never reads the real
+  `~/.claude`, `~/.copilot` and VS Code chat folders.
 - **`claudeSessions.sources`**, which tools' sessions the sidebar starts on, is set once for the whole run by
   `makeSandbox`: `["claude", "copilot-cli"]` when any chosen scenario has `source: 'copilot-cli'` (the chat area's
   `copilot-` scenarios), otherwise `["claude"]`. So it changes with the areas chosen, and the source chips may be left
@@ -979,6 +989,7 @@ Area `transcript`, `test/e2e/scenarios/transcript.mjs`, reading a session as a c
 | `transcript-subagent-run` | A subagent block in the session has Open run; it opens the run's own log with none of the session's message box (the run has its own, SA-279) and a Back to session button, which returns to the session. |
 | `transcript-search-highlights` | Searching in the sidebar and opening the session into an empty editor area marks every match in message text (not in a tool call), starts at the first ("1 of 3", in view); the new tab takes the keyboard without a click, even with the workbench's own focus on it taken away (`loseNextWebviewFocus`), F3 and Shift+F3 move and wrap, Escape clears. No box around a webview is left scrolled (`scrolledWebviews`). |
 | `transcript-details-panel` | The panel's sections count and list changed files (with New), to-dos, skills and prompts; a section folds and opens; a folded one (Web) opens; clicking a prompt scrolls to it and flashes it, and leaves no box around a webview scrolled. |
+| `transcript-search-marks-while-growing` | With a transcript open from a search and the reader on the third of its three matches, more text in that reply (which draws the message again) and two new messages get their marks too: "3 of 5", still on the same match, and Next goes on to the fourth. Once the marks are cleared, a text drawn later has none. |
 | `transcript-details-scrollbars` | With the panel docked (zoomed out if the tab needs it) and both it and the conversation long enough to scroll, the window has no scrollbar of its own, the conversation's ends at the panel's left edge, and the panel's is at the window's right edge. The jump button sits left of the conversation's bar and goes to the bottom; Page Up/Down and Home/End scroll the conversation after a click into it, the panel after a click into the panel, and leave the keyboard in a focused message box; a prompt in the panel scrolls to it with the panel still docked. A wheel over the panel at its end moves neither the panel nor the conversation; a wheel over the jump button, and over the find bar once a search reopens the session, scrolls the conversation. Closed, the bar is at the window's edge; undocked (zoomed in), the open panel covers it. VS Code's own Ctrl+F is not checked: it does not move the page in the test window. |
 | `transcript-details-resize` | Zoomed so the page is about 1,120 px wide (70% in the test window), the docked panel starts at 300 with its handle inside its left edge, clear of the conversation's scrollbar. Dragging the handle 180 px left makes it 480: the conversation ends at its new edge, fewer changed files are cut short, the message being read stays in view, and `transcriptDetailsWidth` is 480. Dragged as far left as the page goes, it stops where the conversation keeps 600 and the panel half the page; as far right, at 300, which clears the setting. On the focused handle, Left ×3, End, Shift+Right and Home give 330, the most, 50 less (saved) and 300, without scrolling the conversation. A double-click puts it back to 300. A transcript opened again starts at the saved 450. Zoomed to a 1,000 px page it gives way to the most that page allows, a drag there follows the pointer, and it grows back when zoomed out; zoomed under 900, it opens over the conversation at 300 with no handle. |
 | `transcript-todo-in-progress-past-eight` | In a list of 12 to-dos, the 10th, in progress, shows first under an **In progress** group with Others below and Show 4 more; when it is done and the next starts while the pointer is on it, it keeps its place; once the pointer leaves, the new one goes first and the done one back to its place behind Show more. |
@@ -1024,6 +1035,7 @@ not count it.
 | `sidebar-tooltip-a11y-unchanged` | Chromium's accessibility tree of the sidebar (over CDP) is the same with the tooltips taken over and with every `title` put back, except icon-only buttons, which are now named by their tooltip instead of their icon's glyph (see [tooltips.md](tooltips.md)). |
 | `sidebar-search-words` | Words in any case, an exact phrase (with the matching passage and its highlight), `-` exclusion, `OR`, file paths searched and tool output not, the no-matches message, the summary. |
 | `sidebar-search-filters` | `source:`, `file:`, `skill:`, `has:commits`, `has:pr`, `has:edits` and their `-` forms, and a filter with a word. |
+| `sidebar-search-enter` | With the search results held back from the page (`holdSearchResults`), as a busy extension host does: Enter leaves the keyboard in the search box and opens nothing, not even the search before's first result; more typing or Escape takes it back; once the results are in, their first one opens, marked with the current words. With the results already in, Enter opens at once. |
 | `sidebar-search-help` | The ? button lists the filters, clicking one adds it to the box; Escape, the clear button and `/` behave. |
 | `sidebar-arrow-keys-scroll-the-list` | ArrowDown from the first header through up to 40 headers and cards, then ArrowUp back: the list scrolls to keep the focused one in view, and neither the sidebar page itself nor any box around a webview is left scrolled. Then `alpha-api` is opened and closed again by clicks, and ArrowDown on its header moves to the next item and ArrowUp comes back: a closed group leaves no hidden cards to step on (SA-102). |
 | `sidebar-fork-label` | A fork's card says "Forked from" and the original's title, at most 200 px wide, on one line, cut with "…" and whole in its tooltip; a fork whose original is gone says so with nothing to click; other sessions have no label. The label opens the original, whose Session details lists the fork; that row opens the fork, and the fork's header label opens the original again. |
@@ -1091,9 +1103,10 @@ figures wherever they appear. Its sessions are synthetic and seeded in two proje
 and one on a model with no price. The module computes every expected figure from the token counts and `src/prices.json`,
 and the overview scenarios narrow the page to the two projects, so the sessions of other areas do not change a total.
 A third project, `overview-east`, holds one Copilot CLI session whose log records one request with its AI credits; only
-`overview-copilot-cost` picks it. The cost label follows the sources counted in the projects shown: "Estimated cost" or
-"Cost (Copilot estimated)" with Copilot CLI sessions, and "VS Code Chat not counted" added with VS Code Chat sessions
-(another area's, under All projects). `kpis` reads all of them as the Cost row, as it read the older "Claude only".
+`overview-copilot-cost` and `overview-source-filter` pick it. The cost label follows the sources counted in the
+projects shown: "Estimated cost" or "Cost (Copilot estimated)" with Copilot CLI sessions, and "VS Code Chat not
+counted" added with VS Code Chat sessions (another area's, under All projects). `kpis` reads all of them as the Cost
+row, as it read the older "Claude only".
 Which label goes with which sources is unit-tested in `test/costLabel.test.js`.
 
 `openOverview` clicks the dashboard button, waits until the SessionsAI Overview tab is the active tab, and returns the
@@ -1110,6 +1123,7 @@ second group to the right of an empty one that VS Code had locked for an earlier
 | `overview-opens` | The dashboard button at the top of the sidebar opens the tab on the current workspace, with the six ranges; Open Overview from the command palette shows that tab instead of opening a second; the Projects menu offers the workspace and all projects. |
 | `overview-tooltips` | The Refresh button's tooltip behaves as in `sidebar-tooltip-hover-stays`, and the overview's accessibility tree is the same as in `sidebar-tooltip-a11y-unchanged`. |
 | `overview-projects` | All projects, then picking projects in the menu (search box, no-match message), pills that remove a project, clicking a project's name in the table to show just it and again to go back. |
+| `overview-source-filter` | With `overview-north` and the Copilot CLI project picked: Claude only shows the first and keeps both pills, also after another range, and All brings the second back. Then Copilot CLI only, with its folder and VS Code Chat's set to one that doesn't exist: the page is empty, the chips are still there, and All undoes it. |
 | `overview-totals-and-tables` | The five totals and their notes, the Projects table (sessions, prompts, cost, most expensive first) and the Models table (cost and share, no unpriced model). |
 | `overview-copilot-cost` | With `overview-north` and the Copilot CLI project shown: the totals count the Copilot session at its estimate (credits / 100), the cost is labelled "Cost (Copilot estimated)" and its tooltip names both pricings, the chart says "at Claude API prices and Copilot estimates", the Models table lists `claude-sonnet-4.5` apart from Claude Code's `sonnet-4-5`, and the most expensive list has the session at its estimate. |
 | `overview-cost-chart` | One bar a day, each worded with its day, cost, sessions and cost by model; the legend by model and by project, plain bars under Total; hovering a bar shows that day's breakdown. |

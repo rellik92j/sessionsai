@@ -2703,7 +2703,7 @@ export class TranscriptPanels {
    */
   async openSubagent(session: SessionInfo, agentId: string, keepOpen = false): Promise<void> {
     const run = isClaude(session)
-      ? await findSubagentRun(session.filePath, session.id, agentId)
+      ? await findSubagentRun(session.filePath, session.id, agentId, this.model.subagentLogs)
       : sourceOf(session) === 'copilot-cli'
         ? // A Copilot CLI run's records are in the session's own log (SA-343).
           findCopilotSubagentRun(await fs.readFile(session.filePath, 'utf8').catch(() => ''), session.filePath, agentId)
@@ -5314,21 +5314,21 @@ export class TranscriptPanels {
         // The run's own log, with the runs it started itself as their cards (SA-295), so a running one can be stopped
         // from here as from the session's view; and what it launched in the background with no word of ending.
         // Read as bytes, so the prompts' images can be placed in them (fixImageRanges).
-        const nested = isClaude(session) && run.agentId ? await readNestedRuns(session.filePath, session.id, run.agentId) : [];
+        const nested = isClaude(session) && run.agentId ? await readNestedRuns(session.filePath, session.id, run.agentId, this.model.subagentLogs) : [];
         const raw = await fs.readFile(run.file);
         const tracker = trackTasks({ sidechain: true });
         entries = parseTranscript(raw.toString('utf8'), { sidechain: true, sessionId: session.id, subagents: nested, onRecord: tracker.add });
         fixImageRanges(raw, entries);
         tab.tasks = tracker.tasks();
       } else {
-        const subagents = isClaude(session) ? await readSubagentRuns(session.filePath, session.id) : [];
+        const subagents = isClaude(session) ? await readSubagentRuns(session.filePath, session.id, this.model.subagentLogs) : [];
         const raw = await fs.readFile(session.filePath);
         logText = raw.toString('utf8');
         const read = parseTranscriptAndTasks(session, logText, subagents);
         entries = read.entries;
         tab.copilotRuns = read.copilotRuns;
         fixImageRanges(raw, entries);
-        tab.tasks = read.tasks && (await settleWaitingFromDisk(read.tasks, session.filePath, session.id));
+        tab.tasks = read.tasks && (await settleWaitingFromDisk(read.tasks, session.filePath, session.id, (log) => this.model.subagentLogs.waiting(log)));
         tab.rewoundAgents = read.cutByRewind;
       }
     } catch (err) {

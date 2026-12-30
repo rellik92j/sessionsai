@@ -3,7 +3,7 @@
 // No VS Code imports here so it can be unit-tested with plain Node.
 
 import { TranscriptEntry, TranscriptPart, TurnStats } from './sessionParser';
-import { COMMIT_LINE, PR_URL, commitSubject, fileAccess, filePathOf, isCommitCommand, isPrCreateCommand, isShellTool, skillCallLoaded } from './tools';
+import { COMMIT_LINE, PR_URL, changedFilesOf, commitSubject, fileAccess, fileKey, filePathOf, isCommitCommand, isPrCreateCommand, isShellTool, skillCallLoaded } from './tools';
 
 export { commitSubject } from './tools';
 
@@ -279,19 +279,21 @@ export function collectInsights(entries: TranscriptEntry[]): SessionInsights {
       }
 
       const access = fileAccess(p.name, p.args);
-      const file = access && !failed ? filePathOf(p.args) : undefined;
-      if (file && access) {
-        const target = access === 'read' ? read : changed;
-        const touch = bump<FileTouch>(target, file, () => ({ path: file, count: 0 }));
+      for (const file of changedFilesOf(p)) {
+        const touch = bump<FileTouch>(changed, file, () => ({ path: file, count: 0 }));
         if (access === 'write') {
           touch.written = true;
         }
-        if (target === changed && touch.count === 1 && p.fileBefore) {
+        if (touch.count === 1 && p.fileBefore) {
           touch.beforeLogged = true;
         }
         if (p.diff) {
           (touch.edits ??= []).push(p.userModified ? { ...p.diff, userModified: true } : p.diff);
         }
+      }
+      const seen = access === 'read' && !failed ? filePathOf(p.args) : undefined;
+      if (seen) {
+        bump<FileTouch>(read, seen, () => ({ path: seen, count: 0 }));
       }
 
       if (name === 'skill') {
@@ -340,8 +342,11 @@ export function collectInsights(entries: TranscriptEntry[]): SessionInsights {
   });
 
   // A file read and then changed is listed once, under changed.
-  for (const key of changed.keys()) {
-    read.delete(key);
+  const changedKeys = new Set([...changed.keys()].map(fileKey));
+  for (const file of [...read.keys()]) {
+    if (changedKeys.has(fileKey(file))) {
+      read.delete(file);
+    }
   }
   return {
     changed: [...changed.values()],

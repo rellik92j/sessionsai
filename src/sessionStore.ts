@@ -4,7 +4,8 @@ import * as os from 'os';
 import * as path from 'path';
 import { fileURLToPath } from 'url';
 import { parseCopilotSession } from './copilotCliParser';
-import { parseSession, parseSubagentRun, SessionInfo, SessionSource, SubagentRun } from './sessionParser';
+import { parseSession, parseSubagentMeta, SessionInfo, SessionSource, SubagentLog, subagentRun, SubagentRun } from './sessionParser';
+import { SubagentLogFile, SubagentLogs } from './subagentLogs';
 import { parseChatSession } from './vscodeChatParser';
 
 export function defaultProjectsDir(): string {
@@ -54,68 +55,38 @@ interface CacheEntry {
   /** Signature of the other files the session depends on (subagent logs, workspace.yaml). */
   extra: string;
   info: SessionInfo;
+  /**
+   * How many of those files were there but could not be read, so `info` lacks what they hold: they are tried again at
+   * the next load, though nothing changed.
+   */
+  unread: number;
   /** A hash of the log, worked out only when another folder has a log of the same session (`withoutCopies`). */
   digest?: string;
 }
 
-/** The session's subagent logs and a signature that changes when any of them does. */
-async function subagentLogs(dir: string): Promise<{ files: string[]; signature: string }> {
-  let names: string[];
-  try {
-    names = (await fs.readdir(dir)).filter((n) => n.endsWith('.jsonl')).sort();
-  } catch {
-    return { files: [], signature: '' };
-  }
-  const files: string[] = [];
-  const parts: string[] = [];
-  for (const n of names) {
-    try {
-      const st = await fs.stat(path.join(dir, n));
-      files.push(path.join(dir, n));
-      parts.push(`${n}:${st.mtimeMs}:${st.size}`);
-    } catch {
-      // Deleted between readdir and stat.
-    }
-  }
-  return { files, signature: parts.join('|') };
+/** Where a Claude Code session's subagent logs are: `<sessionId>/subagents/` beside its log. */
+const subagentsDir = (sessionFile: string, id: string) => path.join(path.dirname(sessionFile), id, 'subagents');
+
+const NO_LOG: SubagentLog = { stoppedRow: false, requests: [], vault: [] };
+
+/** The run one log holds, with what `logs` keeps of its meta file. */
+async function runOf(logs: SubagentLogs, found: SubagentLogFile): Promise<SubagentRun> {
+  const [log, meta] = await Promise.all([logs.log(found), logs.meta(found.file)]);
+  // A log that cannot be read is an empty one here; it is tried again the next time.
+  const run = subagentRun(log ?? NO_LOG, meta);
+  run.file = found.file;
+  // A log whose records name no agent is still known by its file name, so it can be opened.
+  run.agentId ??= /^agent-([\w-]+)\.jsonl$/.exec(path.basename(found.file))?.[1];
+  return run;
 }
 
 /**
  * The subagent runs of a Claude Code session, from `<sessionId>/subagents/` beside its log. Only this session's
- * folder is read, and the transcript also drops any run whose records name another session.
+ * folder is read, and the transcript also drops any run whose records name another session. With `logs`, only the ones
+ * that changed since it last read them are read.
  */
-export async function readSubagentRuns(sessionFile: string, id: string): Promise<SubagentRun[]> {
-  const { files } = await subagentLogs(path.join(path.dirname(sessionFile), id, 'subagents'));
-  return Promise.all(
-    files.map(async (f) => {
-      const [log, meta] = await Promise.all([
-        fs.readFile(f, 'utf8').catch(() => ''),
-        fs.readFile(f.replace(/\.jsonl$/, '.meta.json'), 'utf8').catch(() => undefined),
-      ]);
-      const run = parseSubagentRun(log, meta);
-      run.file = f;
-      // A log whose records name no agent is still known by its file name, so it can be opened.
-      run.agentId ??= /^agent-([\w-]+)\.jsonl$/.exec(path.basename(f))?.[1];
-      return run;
-    }),
-  );
-}
-
-/**
- * The run that started this one, from its meta file's text: its `parentAgentId`, '' for none or unreadable JSON, and
- * undefined with no meta file.
- */
-function metaParent(meta: string | undefined): string | undefined {
-  if (meta === undefined) {
-    return undefined;
-  }
-  try {
-    const parent: unknown = JSON.parse(meta)?.parentAgentId;
-    return typeof parent === 'string' ? parent : '';
-  } catch {
-    // An unreadable meta file ties the run to no parent.
-    return '';
-  }
+export async function readSubagentRuns(sessionFile: string, id: string, logs = new SubagentLogs()): Promise<SubagentRun[]> {
+  return Promise.all((await logs.list(subagentsDir(sessionFile, id))).map((found) => runOf(logs, found)));
 }
 
 /**
@@ -124,33 +95,32 @@ function metaParent(meta: string | undefined): string | undefined {
  */
 export async function runParent(logFile: string): Promise<string | undefined> {
   const meta = await fs.readFile(logFile.replace(/\.jsonl$/, '.meta.json'), 'utf8').catch(() => undefined);
-  return metaParent(meta);
+  return meta === undefined ? undefined : parseSubagentMeta(meta).parent;
 }
 
 /**
  * The runs a subagent started itself (spawn depth 2 and on), found by the `parentAgentId` in each run's meta file. Only
  * the small meta files are read for the others, since a run's view is drawn again every time its own log grows.
  */
-export async function readNestedRuns(sessionFile: string, id: string, parentAgentId: string): Promise<SubagentRun[]> {
-  const { files } = await subagentLogs(path.join(path.dirname(sessionFile), id, 'subagents'));
+export async function readNestedRuns(sessionFile: string, id: string, parentAgentId: string, logs = new SubagentLogs()): Promise<SubagentRun[]> {
   const runs = await Promise.all(
-    files.map(async (f): Promise<SubagentRun | undefined> => {
-      const meta = await fs.readFile(f.replace(/\.jsonl$/, '.meta.json'), 'utf8').catch(() => undefined);
-      if (metaParent(meta) !== parentAgentId) {
-        return undefined;
-      }
-      const run = parseSubagentRun(await fs.readFile(f, 'utf8').catch(() => ''), meta);
-      run.file = f;
-      run.agentId ??= /^agent-([\w-]+)\.jsonl$/.exec(path.basename(f))?.[1];
-      return run;
-    }),
+    (await logs.list(subagentsDir(sessionFile, id))).map(async (found) =>
+      (await logs.meta(found.file))?.parent === parentAgentId ? runOf(logs, found) : undefined,
+    ),
   );
   return runs.filter((r): r is SubagentRun => !!r);
 }
 
-/** One subagent run of a session, found by its agent id; undefined when its log is gone or answered another session. */
-export async function findSubagentRun(sessionFile: string, id: string, agentId: string): Promise<SubagentRun | undefined> {
-  return (await readSubagentRuns(sessionFile, id)).find((r) => r.agentId === agentId && (!r.sessionId || r.sessionId === id));
+/**
+ * One subagent run of a session, found by its agent id; undefined when its log is gone or answered another session. The
+ * log Claude Code names after the agent is read alone; the others are only looked through when it is not that run's.
+ */
+export async function findSubagentRun(sessionFile: string, id: string, agentId: string, logs = new SubagentLogs()): Promise<SubagentRun | undefined> {
+  const wanted = (r: SubagentRun) => r.agentId === agentId && (!r.sessionId || r.sessionId === id);
+  // An id that is no plain name never becomes part of a path.
+  const found = /^[\w-]+$/.test(agentId) ? await logs.find(path.join(subagentsDir(sessionFile, id), `agent-${agentId}.jsonl`)) : undefined;
+  const run = found && (await runOf(logs, found));
+  return run && wanted(run) ? run : (await readSubagentRuns(sessionFile, id, logs)).find(wanted);
 }
 
 async function readdirSafe(dir: string) {
@@ -198,7 +168,7 @@ const projectDirName = (cwd: string) => cwd.replace(/[^a-zA-Z0-9]/g, '-');
 
 /**
  * Scans the session folders of every source and keeps parsed sessions cached by file mtime/size, so refreshes only
- * re-read changed logs.
+ * re-read changed logs. Of a session's subagent logs, only the changed ones are read (`subagentLogs`).
  */
 export class SessionStore {
   private cache = new Map<string, CacheEntry>();
@@ -208,12 +178,15 @@ export class SessionStore {
   constructor(
     public projectsDir: string,
     public roots: SourceRoots = {},
+    /** What was read of each session's subagent logs; the transcripts take it from here too. */
+    readonly subagentLogs = new SubagentLogs(),
   ) {}
 
   setProjectsDir(dir: string): void {
     if (dir !== this.projectsDir) {
       this.projectsDir = dir;
       this.cache.clear();
+      this.subagentLogs.clear();
     }
   }
 
@@ -253,6 +226,7 @@ export class SessionStore {
         this.cache.delete(key);
       }
     }
+    this.subagentLogs.keepOnly(new Set(files.filter((f) => f.source === 'claude').map((f) => subagentsDir(f.filePath, f.id))));
     return (await this.withoutCopies(results)).sort((a, b) => sortTime(b) - sortTime(a));
   }
 
@@ -391,23 +365,23 @@ export class SessionStore {
   private async loadOne(f: LogFile): Promise<SessionInfo | undefined> {
     try {
       const stat = await fs.stat(f.filePath);
-      const subagents =
-        f.source === 'claude' ? await subagentLogs(path.join(path.dirname(f.filePath), f.id, 'subagents')) : undefined;
+      const subagents = f.source === 'claude' ? await this.subagentLogs.list(subagentsDir(f.filePath, f.id)) : [];
       const sidecar = f.sidecar ? await fs.stat(f.sidecar).catch(() => undefined) : undefined;
-      const extra = subagents?.signature ?? (sidecar ? `${sidecar.mtimeMs}:${sidecar.size}` : '');
+      const extra = sidecar ? `${sidecar.mtimeMs}:${sidecar.size}` : subagents.map((s) => `${path.basename(s.file)}:${s.stamp}`).join('|');
       const cached = this.cache.get(f.filePath);
       if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size && cached.extra === extra) {
-        return cached.info;
+        if (!cached.unread || (await this.readBeside(f, subagents)).unread >= cached.unread) {
+          return cached.info;
+        }
       }
+      const { logs, yaml, unread } = await this.readBeside(f, subagents);
       const text = await fs.readFile(f.filePath, 'utf8');
       let info: SessionInfo;
       if (f.source === 'copilot-cli') {
-        const yaml = f.sidecar ? await fs.readFile(f.sidecar, 'utf8').catch(() => undefined) : undefined;
         info = parseCopilotSession(text, f.filePath, f.id, yaml);
       } else if (f.source === 'vscode-chat') {
         info = parseChatSession(text, f.filePath, f.id, f.cwd);
       } else {
-        const logs = await Promise.all(subagents!.files.map((p) => fs.readFile(p, 'utf8').catch(() => '')));
         info = parseSession(text, f.filePath, f.projectDir ?? '', f.id, logs);
       }
       // Fall back to file mtime when the log has no timestamped messages.
@@ -416,11 +390,27 @@ export class SessionStore {
       if (stat.birthtimeMs) {
         info.fileCreated = stat.birthtimeMs;
       }
-      this.cache.set(f.filePath, { mtimeMs: stat.mtimeMs, size: stat.size, extra, info });
+      this.cache.set(f.filePath, { mtimeMs: stat.mtimeMs, size: stat.size, extra, info, unread });
       return info;
     } catch {
       return undefined;
     }
+  }
+
+  /**
+   * What the session's other files hold: its subagent logs, or its workspace.yaml. `unread` counts those that are there
+   * but could not be read.
+   */
+  private async readBeside(f: LogFile, subagents: SubagentLogFile[]): Promise<{ logs: SubagentLog[]; yaml?: string; unread: number }> {
+    if (f.sidecar) {
+      try {
+        return { logs: [], yaml: await fs.readFile(f.sidecar, 'utf8'), unread: 0 };
+      } catch (err) {
+        return { logs: [], unread: (err as NodeJS.ErrnoException).code === 'ENOENT' ? 0 : 1 };
+      }
+    }
+    const logs = (await Promise.all(subagents.map((s) => this.subagentLogs.log(s)))).filter((l): l is SubagentLog => !!l);
+    return { logs, unread: subagents.length - logs.length };
   }
 }
 

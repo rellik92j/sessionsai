@@ -1,0 +1,5 @@
+{"type":"session-owner","sessionId":"cleared"}
+{"type":"derived-from","v":1,"sessionId":"cleared","sessions":[{"type":"claude_code_session","id":"B","via":"clear"},{"type":"claude_code_session","id":"A","via":"fork"}]}
+{"sessionId":"cleared","cwd":"/north","version":"2.1.357","timestamp":"2026-12-01T09:00:00.000Z","type":"user","uuid":"u1","parentUuid":null,"isMeta":true,"message":{"role":"user","content":"<local-command-caveat>Made-up caveat.</local-command-caveat>"}}
+{"sessionId":"cleared","cwd":"/north","version":"2.1.357","timestamp":"2026-12-01T09:00:00.000Z","type":"user","uuid":"u2","parentUuid":"u1","message":{"role":"user","content":"<command-name>/clear</command-name>\n<command-message>clear</command-message>\n<command-args></command-args>"}}
+{"sessionId":"cleared","cwd":"/north","version":"2.1.357","timestamp":"2026-12-01T09:00:00.000Z","type":"system","subtype":"local_command","uuid":"u3","parentUuid":"u2","content":"<local-command-stdout></local-command-stdout>"}

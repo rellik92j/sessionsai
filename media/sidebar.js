@@ -122,6 +122,12 @@
     if (searching()) vscode.postMessage({ type: 'search', query });
   }
 
+  /** Changes the query. The results kept no longer answer it, even if they once answered the same words. */
+  function setQuery(value) {
+    if (value !== query) search.query = null;
+    query = value;
+  }
+
   const searchPending = () => searching() && search.query !== query;
 
   const DATE_ICONS = { Today: 'calendar', Yesterday: 'history', 'Previous 7 Days': 'history', 'Previous 30 Days': 'history', Older: 'archive' };
@@ -609,31 +615,55 @@
   });
 
   let searchTimer;
-  $q.addEventListener('input', () => {
+  /** Searches for what the box says now. */
+  function searchBox() {
     clearTimeout(searchTimer);
-    searchTimer = setTimeout(() => {
-      query = $q.value;
-      save();
-      requestSearch();
-      render();
-    }, 60);
+    setQuery($q.value);
+    save();
+    requestSearch();
+    render();
+  }
+
+  /**
+   * Enter was pressed before the box's own results were in: their first one opens once they are (SA-758). The keyboard
+   * stays in the box until then. Typing, Escape, or the focus going elsewhere in the page takes the Enter back.
+   */
+  let openWhenAnswered = false;
+  function openFirstResult() {
+    openWhenAnswered = !state?.loaded || searchPending();
+    if (openWhenAnswered) return;
+    const first = $list.querySelector('.card');
+    if (first) run('openTranscript', first.dataset.id);
+  }
+  document.addEventListener('focusin', (e) => {
+    if (e.target !== $q) openWhenAnswered = false;
+  });
+
+  $q.addEventListener('input', () => {
+    openWhenAnswered = false;
+    clearTimeout(searchTimer);
+    searchTimer = setTimeout(searchBox, 60);
   });
   $q.addEventListener('keydown', (e) => {
     if (e.key === 'Escape' && $q.value) {
       e.stopPropagation();
+      openWhenAnswered = false;
       $q.value = '';
       query = '';
       save();
       render();
     } else if (e.key === 'ArrowDown' || e.key === 'Enter') {
+      // Typed just now: the search does not wait for the timer, whose redraw would take the focus off a card.
+      if ($q.value !== query) searchBox();
+      if (e.key === 'Enter' && searching()) {
+        e.preventDefault();
+        openFirstResult();
+        return;
+      }
       const first = $list.querySelector('.card') || navItems()[0];
       if (first) {
         e.preventDefault();
-        if (e.key === 'Enter' && query) {
-          run('openTranscript', first.dataset.id);
-        } else {
-          first.focus();
-        }
+        first.focus();
       }
     }
   });
@@ -722,6 +752,8 @@
   window.addEventListener('message', (e) => {
     const msg = e.data;
     if (msg?.type === 'state') {
+      // Results from before the sessions were read say nothing about them.
+      if (!state?.loaded) search.query = null;
       state = msg;
       // Sessions may have changed; refresh transcript matches (the previous ones stay shown meanwhile).
       requestSearch();
@@ -730,13 +762,12 @@
       if (msg.query === query) {
         search = { query: msg.query, ids: new Set(msg.ids || []), snippets: msg.snippets || {}, vault: msg.vault || {}, highlight: msg.highlight || [] };
         redraw();
+        if (openWhenAnswered) openFirstResult();
       }
     } else if (msg?.type === 'setQuery') {
-      clearTimeout(searchTimer);
-      $q.value = query = msg.query || '';
-      save();
-      requestSearch();
-      render();
+      openWhenAnswered = false;
+      $q.value = msg.query || '';
+      searchBox();
       $q.focus();
     } else if (msg?.type === 'focusSearch') {
       $q.focus();

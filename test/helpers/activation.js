@@ -420,6 +420,16 @@ function wholeLines(file) {
   return fs.existsSync(file) ? fs.readFileSync(file, 'utf8').split('\n').slice(0, -1) : [];
 }
 
+/**
+ * The chat bar's last state posted since the last message was taken (`sent`), or undefined. Wait on this for a turn to
+ * end or its process to exit. The tab posts its state a moment after a change (LIVE_REDRAW_MS), so just after a send the
+ * last state of all can still be the one from before the message, which says idle too (SA-618).
+ */
+function stateSinceSent(posts) {
+  const sent = posts.findLastIndex((m) => m.type === 'sent');
+  return sent < 0 ? undefined : posts.slice(sent).findLast((m) => m.type === 'chatState');
+}
+
 /** The last activation's context.subscriptions, until its window closes. */
 let subscriptions = [];
 
@@ -658,6 +668,7 @@ module.exports = {
   fakeVscode,
   waitFor,
   wholeLines,
+  stateSinceSent,
   deactivateBundle,
   removeTempFolder,
   waitForLoadedState,

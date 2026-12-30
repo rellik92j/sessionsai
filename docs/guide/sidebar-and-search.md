@@ -27,6 +27,7 @@ A fork is a copy of a session that carries on by itself, made with `claude --for
 
 - **Forked, original gone** means the session is a fork, but the original's log was deleted or isn't in the sessions folder, so there is nothing to open.
 - A fork of a fork names the fork it was made from, not the first session.
+- A session you start with `/clear` in a fork is new and empty, so it isn't called a fork.
 - The original's [Session details](transcripts.md#session-details) lists its forks.
 - The label comes from what Claude Code wrote in the fork's log. Older versions of Claude Code (2.1.296, for example) didn't record it, so their forks have no label.
 
@@ -94,6 +95,8 @@ VS Code Chat sessions can't be renamed here.
 ## Search
 
 Press `/` to search. The search covers the card details and the full conversation: your prompts, Claude's replies, messages from other Claude sessions, and the paths of files Claude's tools read or edited, but not tool output. When a session matches inside its conversation, its card shows the matching passage.
+
+Press Enter in the search box to open the first result. If the results aren't in yet, it opens as soon as they are, unless you type more or press Escape.
 
 Opening a transcript from a search highlights your search words and starts at the first match. See [Transcripts](transcripts.md#search-in-a-transcript).
 

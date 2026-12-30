@@ -75,12 +75,32 @@ export function branchOfName(name: string | undefined): string | undefined {
   return at > 0 ? text(name!.slice(at + 1)) : undefined;
 }
 
-interface Pending {
+/** One vault call as it counts once its result comes back: no text of it is kept. */
+export interface VaultCall {
+  id: string;
   keys: string[];
   name?: string;
   claim: boolean;
-  run?: string;
   at?: number;
+}
+
+/**
+ * A vault call by its id, its short tool name (`vaultToolName`, `copilotVaultToolName`) and its arguments; undefined
+ * for another tool's, or one that names no item.
+ */
+export function vaultCall(id: unknown, tool: string | undefined, input: any, at: number | undefined): VaultCall | undefined {
+  if (!tool || typeof id !== 'string' || !input || typeof input !== 'object' || Array.isArray(input)) {
+    return undefined;
+  }
+  const keys: string[] = (tool === 'add_comment' && Array.isArray(input.keys) ? (input.keys as unknown[]) : [input.key as unknown]).filter(
+    (k: unknown): k is string => typeof k === 'string' && KEY.test(k),
+  );
+  if (!keys.length) {
+    return undefined;
+  }
+  const name = tool === 'claim' ? text(input.agent) : tool === 'add_comment' ? text(input.author) : tool === 'update_item' ? text(input.assignee) : undefined;
+  // A comment signed with the default "me" names nobody.
+  return { id, keys: [...new Set(keys)], name: name === 'me' ? undefined : name, claim: tool === 'claim', at };
 }
 
 /**
@@ -89,7 +109,7 @@ interface Pending {
  * without an error; a refused claim (a lost race) counts for nothing. Malformed input is skipped.
  */
 export class VaultCalls {
-  private readonly pending = new Map<string, Pending>();
+  private readonly pending = new Map<string, VaultCall & { run?: string }>();
   private readonly found = new Map<string, VaultWork>();
   private readonly settled = new Set<string>();
 
@@ -101,24 +121,22 @@ export class VaultCalls {
     this.add(part?.id, vaultToolName(part?.name), part?.input, at, run);
   }
 
-  /**
-   * One vault call by its id, its short tool name (`vaultToolName`, `copilotVaultToolName`) and its arguments. A call
-   * already waiting, or one that already went through, under this id is left as it is, so a call a log announces twice
-   * counts once.
-   */
+  /** One vault call by what `vaultCall` takes. */
   add(id: unknown, tool: string | undefined, input: any, at: number | undefined, run?: string): void {
-    if (!tool || typeof id !== 'string' || !input || typeof input !== 'object' || Array.isArray(input) || this.pending.has(id) || this.settled.has(id)) {
-      return;
+    const call = vaultCall(id, tool, input, at);
+    if (call) {
+      this.wait(call, run);
     }
-    const keys: string[] = (tool === 'add_comment' && Array.isArray(input.keys) ? (input.keys as unknown[]) : [input.key as unknown]).filter(
-      (k: unknown): k is string => typeof k === 'string' && KEY.test(k),
-    );
-    if (!keys.length) {
-      return;
+  }
+
+  /**
+   * One vault call. One already waiting, or one that already went through, under its id is left as it is, so a call a
+   * log announces twice counts once.
+   */
+  wait(call: VaultCall, run?: string): void {
+    if (!this.pending.has(call.id) && !this.settled.has(call.id)) {
+      this.pending.set(call.id, { ...call, run });
     }
-    const name = tool === 'claim' ? text(input.agent) : tool === 'add_comment' ? text(input.author) : tool === 'update_item' ? text(input.assignee) : undefined;
-    // A comment signed with the default "me" names nobody.
-    this.pending.set(id, { keys: [...new Set(keys)], name: name === 'me' ? undefined : name, claim: tool === 'claim', run, at });
   }
 
   result(part: any): void {
