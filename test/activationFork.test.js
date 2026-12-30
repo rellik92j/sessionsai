@@ -49,7 +49,8 @@ async function withOriginal(records, run, more = {}) {
     fs.mkdirSync(path.dirname(file), { recursive: true });
     const write = (...recs) => fs.appendFileSync(file, recs.map((r) => `${JSON.stringify({ cwd: repo, sessionId: ORIGINAL, ...r })}\n`).join(''));
     write(...records);
-    await activateWithSidebar(state);
+    const { vscode } = await activateWithSidebar(state);
+    vscode.window.showWarningMessage = async (message, options) => void state.warnings.push([message, options?.detail].join('\n'));
     const posted = (type) => state.panelPosts.filter((m) => m.type === type);
     await run({
       root,
@@ -58,6 +59,7 @@ async function withOriginal(records, run, more = {}) {
       starts,
       write,
       posted,
+      noted: (event) => (fs.existsSync(events) ? fs.readFileSync(events, 'utf8') : '').split('\n').filter(Boolean).map((l) => JSON.parse(l)).filter((e) => e.event === event),
       fork: () => state.commands['claudeSessions.forkSession']({ sessionKey: `claude:${ORIGINAL}` }),
       reload: () => state.commands['claudeSessions.refresh'](),
       logs: () => fs.readdirSync(projectsDir).flatMap((d) => fs.readdirSync(path.join(projectsDir, d)).filter((n) => n.endsWith('.jsonl'))),
@@ -202,6 +204,32 @@ test('Fork Session: with the original gone the message comes back and says why, 
     await waitFor(() => /the original session(&#39;|')s log is gone\. Your message is back in the box\./.test(notice()), 'the reason');
     assert.equal(starts.length, 0);
     assert.ok(panel.webview.html.includes('Here is the plan.'));
+  });
+});
+
+test("Fork Session: rewinding files in the fork says that the original's later changes go too", async () => {
+  // The original was itself started with /clear, so its fork's record opens with that entry (docs/dev/claude-fork.md section 6).
+  const cleared = { type: 'claude_code_session', id: '7f7f7f7f-1111-4222-8333-944455556602', via: 'clear' };
+  const from = (sessions) => ({ type: 'derived-from', v: 1, sessions });
+  await withOriginal([from([cleared]), ...FIRST], async ({ root, state, starts, posted, noted, fork, reload, send }) => {
+    await fork();
+    const [panel] = state.panels;
+    await send(panel, 'Edit file notes, please.');
+    await waitFor(() => starts.length === 1 && noted('edit-asked').length === 1, 'the edit to be asked about');
+    await panel.onMessage({ command: 'chatPermission', requestId: noted('edit-asked')[0].requestId, allow: true });
+    await waitFor(() => posted('chatState').at(-1)?.busy === false, 'the turn to end');
+    const id = starts[0][starts[0].indexOf('--session-id') + 1];
+    const own = fs.readdirSync(path.join(root, 'projects')).map((d) => path.join(root, 'projects', d, `${id}.jsonl`)).find((p) => fs.existsSync(p));
+    fs.appendFileSync(own, `${JSON.stringify({ sessionId: id, ...from([cleared, { type: 'claude_code_session', id: ORIGINAL, via: 'fork' }]) })}\n`);
+    for (let i = 0; i < 100 && !panel.webview.html.includes(`data-session="claude:${id}"`); i++) {
+      await reload();
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    await reload();
+    const prompt = fs.readFileSync(own, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)).find((r) => r.type === 'user' && JSON.stringify(r.message).includes('Edit file notes'));
+    await panel.onMessage({ command: 'chatRewind', uuid: prompt.uuid, seen: prompt.uuid, prompt: 'Edit file notes, please.' });
+    await waitFor(() => state.warnings.length === 1, 'the question');
+    assert.match(state.warnings[0], /This session is a fork, and its files are shared with the original\./);
   });
 });
 

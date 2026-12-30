@@ -90,7 +90,7 @@ import { AppliedDefaults, DefaultsProber, ManagedSettings } from './defaultsProb
 import { lastUsedEffort, lastUsedMode, lastUsedModel } from './lastUsed';
 import { e2eEnv, e2eRecord } from './e2eEnv';
 import { listMentionFiles } from './fileMentions';
-import { forkLabel, ForkLinks, forkLinks } from './forks';
+import { forkLabel, ForkLinks, forkLinks, forkOrigin } from './forks';
 import { findForkLog, FORK_CLEAR_NOTICE, FORK_REWIND_NOTICE, type ForkDraft, forkExtent, forkName, forkNotice, type ForkSource, forkSource, newFork, originalNow, readForkTail } from './forkStart';
 import { escapeHtml, formatDateTime, formatTokens, formatUsd } from './format';
 import {
@@ -3925,7 +3925,7 @@ export class TranscriptPanels {
       const cut = running.filter((t) => cutIds.has(t.id));
       const cutShells = cut.filter((t) => t.kind === 'shell');
       const background = { cutAgents: cut.length - cutShells.length, cutShells: cutShells.length, kept: running.length - cut.length };
-      const ask = rewindConfirm(prompt, dry, tab.session.cwd, background, midTurn && { start: midTurn.uuid ? midTurn.text : undefined }, tab.session.forkedFrom !== undefined);
+      const ask = rewindConfirm(prompt, dry, tab.session.cwd, background, midTurn && { start: midTurn.uuid ? midTurn.text : undefined }, forkOrigin(tab.session, this.model.allSessions) !== undefined);
       e2eRecord({ event: 'rewind', session: tab.session.id, phase: 'confirm', buttons: ask.buttons, files: dry?.filesChanged.length ?? 0, canRewind: dry?.canRewind ?? false, midTurn: !!midTurn, background });
       const asked = await vscode.window.showWarningMessage(ask.message, { modal: true, detail: ask.detail }, ...ask.buttons);
       if (!asked || asked === REWIND_KEEP || tab.disposed) {
