@@ -16,12 +16,14 @@ import {
   DESCRIPTION_MAX,
   parseTextSave,
   unchangedSince,
+  vaultItemId,
 } from './vaultItemEdits';
 import { CANCELLED, EditFrom, EditOp, ItemEdit, Outcome, PickOp, SAVED, VaultItemEditor } from './vaultItemEditor';
 import { buildItemModel, ItemPanelModel, panelTitle, parseItemKey, sameModel } from './vaultItemModel';
 import { VaultItemPicker } from './vaultItemPicker';
 import { decideOpen, OpenKind } from './vaultOpen';
 import type { ItemSessionView } from './vaultSessionLinks';
+import { parseUnsent, UNSENT_FIELDS, UnsentField, UnsentTexts } from './vaultUnsentText';
 import { notOpenReason, pageStateFor, VAULT_FOLDER_SETTING_ID, VaultPageState } from './vaultView';
 import { START_WORKER_COMMAND } from './vaultWorker';
 
@@ -95,6 +97,20 @@ export interface VaultItemPanelsDeps {
   memento?: Pick<vscode.Memento, 'get' | 'update'>;
   /** The sessions that worked on an item (SA-437); the panel has no Sessions section without it. */
   sessions?: ItemSessionsSource;
+  /** The folder unsent text is kept in (SA-794); without it, a closed tab's is lost. */
+  unsentDir?: string;
+}
+
+/** A page's comment, by the number the page gave it, and how it ended; no `result` while it is being saved. */
+type SentComment = { n: number; result?: Outcome };
+
+/** What the panels share. */
+interface Shared {
+  unsent?: UnsentTexts;
+  /** `vaultItemId` -> the item's last comment, for the page that comes back, also in a tab closed and opened again. */
+  comments: Map<string, SentComment>;
+  /** The panel of an item now, which can be another than the one an edit was made in. */
+  panel(key: string): ItemPanel | undefined;
 }
 
 /** Where an item panel's Sessions section comes from (SA-437). */
@@ -125,7 +141,10 @@ const message = (err: unknown) => (err instanceof Error ? err.message : String(e
  *
  * Comments (SA-454): the page's composer sends the body only; the panel signs it with the comment author setting,
  * never "me", and appends it through the same write path. A page hidden while its comment is saved is gone, and its
- * answer with it, so the panel keeps the answer for the page that comes back (SA-787).
+ * answer with it, so the answer is kept for the page that comes back (SA-787), also in a new tab (SA-794).
+ *
+ * Unsent text (SA-794): the page says what is typed and not sent or saved, which is kept on this computer
+ * (vaultUnsentText.ts) under the vault it was started in, and given to the page that shows that item of that vault next.
  *
  * Drafts (SA-482): typed text outlives a change of the vault folder, and the new vault can have an item with the same
  * key. So the page sends the vault each text was started in, and text from another one is written only after a question.
@@ -136,15 +155,22 @@ export class VaultItemPanels {
   private readonly panels = new Map<string, ItemPanel>();
   private readonly editor: VaultItemEditor;
   private readonly picker: VaultItemPicker;
+  private readonly shared: Shared;
 
   constructor(private readonly deps: VaultItemPanelsDeps) {
     this.editor = deps.editor ?? new VaultItemEditor(deps);
+    this.shared = { unsent: deps.unsentDir ? new UnsentTexts(deps.unsentDir, deps.log) : undefined, comments: new Map(), panel: (key) => this.panels.get(key) };
     this.picker = new VaultItemPicker({ host: deps.host, log: deps.log, openItem: (key) => this.open(key) });
     deps.host.onDidChangeState(() => this.refresh());
     deps.host.onChanged(() => this.refresh());
     // The Sessions section (SA-437): the branch index is built after the vault opens, and sessions come and go.
     deps.host.onDidChangeLinks?.(() => this.refresh());
     deps.sessions?.onDidChange(() => this.refresh());
+  }
+
+  /** The window closes: what was typed last is written. */
+  dispose(): void {
+    this.shared.unsent?.flush();
   }
 
   /** The keys of the panels open now, for tests. */
@@ -159,7 +185,7 @@ export class VaultItemPanels {
       existing.reveal();
       return;
     }
-    const panel = new ItemPanel(key, this.deps, this.editor, (k) => this.open(k), () => this.refresh(), () => this.panels.delete(key));
+    const panel = new ItemPanel(key, this.deps, this.editor, this.shared, (k) => this.open(k), () => this.refresh(), () => this.panels.delete(key));
     this.panels.set(key, panel);
   }
 
@@ -244,13 +270,16 @@ class ItemPanel {
   private historyRetry: ReturnType<typeof setTimeout> | undefined;
   /** The item the history was last read for, as JSON: another change in the vault reads nothing. */
   private historyItem: string | undefined;
-  /** The page's last comment, by the number the page gave it, and how it ended; no `result` while it is being saved. */
-  private comment: { n: number; result?: Outcome } | undefined;
+  /** The unsent text the page has, by the vault each was started in. */
+  private readonly unsent = new Map<UnsentField, { root: string; text: string }>();
+  /** The vault whose unsent text the page was last given. */
+  private unsentRoot: string | undefined;
 
   constructor(
     private readonly key: string,
     private readonly deps: VaultItemPanelsDeps,
     private readonly editor: VaultItemEditor,
+    private readonly shared: Shared,
     private readonly openItem: (key: string) => void,
     private readonly refreshAll: () => void,
     onDispose: () => void,
@@ -279,6 +308,7 @@ class ItemPanel {
       if (!this.panel.visible) {
         this.pageReady = false;
         this.closeHistory();
+        this.shared.unsent?.flush();
       }
       this.syncHold();
     });
@@ -286,6 +316,7 @@ class ItemPanel {
       this.disposed = true;
       this.pageReady = false;
       this.closeHistory();
+      this.shared.unsent?.flush();
       this.syncHold();
       onDispose();
     });
@@ -356,7 +387,61 @@ class ItemPanel {
       }
       void this.panel.webview.postMessage({ type: 'state', state });
     }
+    if (state.kind === 'open' && state.root !== this.unsentRoot) {
+      this.unsentRoot = state.root;
+      this.giveUnsent();
+    }
     this.refreshHistory(state.kind === 'open');
+  }
+
+  // --------------------------------------------------------------- unsent text (SA-794)
+
+  /** Gives the page what is kept for this item of the vault it shows. The page takes it where it has no text of its own. */
+  private giveUnsent(): void {
+    const { unsent } = this.shared;
+    const root = this.unsentRoot;
+    const { state } = this.deps.host;
+    const item = state.kind === 'open' && state.root === root ? this.deps.host.item(this.key) : undefined;
+    if (!unsent || root === undefined || !item) {
+      return;
+    }
+    const texts = unsent.read(root, this.key);
+    for (const field of ['summary', 'description'] as const) {
+      const t = texts[field];
+      // Saved after all, such as just before the window was reloaded.
+      if (t && !t.ahead && unchangedSince(t.text, item[field])) {
+        unsent.remove(root, this.key, field, t.text);
+        delete texts[field];
+      }
+    }
+    if (Object.keys(texts).length) {
+      void this.panel.webview.postMessage({ type: 'unsent', root, texts });
+      this.answerComment(texts.comment?.sent?.n, root);
+    }
+  }
+
+  /** The page says what the text of a field is now, or, with none, that it was sent, saved or cleared. */
+  private keepUnsent(msg: any): void {
+    const { unsent } = this.shared;
+    const field = UNSENT_FIELDS.find((f) => f === msg.field);
+    if (!unsent || !field) {
+      return;
+    }
+    const text = typeof msg.root === 'string' && msg.root ? parseUnsent(field, msg.draft) : undefined;
+    const had = this.unsent.get(field);
+    if (had && (!text || had.root !== msg.root)) {
+      unsent.remove(had.root, this.key, field, had.text);
+    }
+    if (text) {
+      this.unsent.set(field, { root: msg.root, text: text.text });
+      unsent.write(msg.root, this.key, field, text);
+      return;
+    }
+    this.unsent.delete(field);
+    // The page was full of another vault's text when this vault's was given.
+    if (had && had.root !== this.unsentRoot) {
+      this.giveUnsent();
+    }
   }
 
   // --------------------------------------------------------------- history (SA-520)
@@ -428,10 +513,13 @@ class ItemPanel {
     switch (msg?.type) {
       case 'saveSummary':
       case 'saveDescription':
-        await this.edit(msg.type === 'saveSummary' ? 'summary' : 'description', (edit) => this.saveText(edit, msg), msg.n);
+        await this.edit(msg.type === 'saveSummary' ? 'summary' : 'description', (edit) => this.saveText(edit, msg), msg);
         break;
       case 'addComment':
         await this.addComment(msg);
+        break;
+      case 'unsent':
+        this.keepUnsent(msg);
         break;
       case 'preview':
         this.preview(msg);
@@ -453,8 +541,9 @@ class ItemPanel {
         this.pageReady = true;
         this.closeHistory();
         this.last = undefined;
+        this.unsentRoot = undefined;
         await this.post();
-        this.answerComment(msg.comment);
+        this.answerComment(msg.comment, msg.root);
         break;
       case 'openItem':
         if (typeof msg.key === 'string') {
@@ -508,13 +597,14 @@ class ItemPanel {
   // ------------------------------------------------------------------ edits (SA-436)
 
   /**
-   * Runs one edit of the panel's item, and tells the page how it ended. `n` is the page's number for a save of its text.
-   * It goes back with the vault the save was for, since the page's draft can be a longer one by then, or another.
+   * Runs one edit of the panel's item, and tells the page how it ended. `sent` is the page's message for a save of its
+   * text. Its number goes back with the vault the save was for, since the page's draft can be a longer one by then, or
+   * another. Text the vault has taken is unsent no more, whether or not there is still a page to say so.
    *
    * The item as it was written goes to the page before the answer: an editor open or opened then would otherwise take the
    * user's own save for a change made by someone else, until the vault's next snapshot (SA-639).
    */
-  private async edit(op: EditOp, run: (edit: ItemEdit) => Promise<Outcome>, n?: unknown): Promise<Outcome> {
+  private async edit(op: EditOp, run: (edit: ItemEdit) => Promise<Outcome>, sent?: any): Promise<Outcome> {
     let root: string | undefined;
     const began = (edit: ItemEdit) => {
       root = edit.root;
@@ -522,27 +612,47 @@ class ItemPanel {
     };
     const result = await this.editor.edit(this.key, op, began, { focus: () => this.takeKeyboard(), pickers: this.deps.pickers });
     if (result.outcome === 'saved') {
+      const field = UNSENT_FIELDS.find((f) => f === op);
+      const text = field === 'comment' ? sent?.body : sent?.text;
+      if (field && typeof sent?.root === 'string' && typeof text === 'string') {
+        this.shared.unsent?.taken(sent.root, this.key, field, text, sent.n);
+      }
       await this.post();
     }
-    this.postEdit(op, result, typeof n === 'number' ? { n, root } : {});
+    this.postEdit(op, result, typeof sent?.n === 'number' ? { n: sent.n, root } : {});
     return result;
   }
 
   private async addComment(msg: any): Promise<void> {
-    const sent: { n: number; result?: Outcome } = { n: msg.n };
-    this.comment = sent;
-    sent.result = await this.edit('comment', (edit) => this.saveComment(edit, msg), msg.n);
+    const sent: SentComment = { n: msg.n };
+    this.shared.comments.set(vaultItemId(msg.root, this.key), sent);
+    // Before the vault has it: a window closed during the save must still know that it was sent.
+    this.shared.unsent?.flush();
+    const result = await this.edit('comment', (edit) => this.saveComment(edit, msg), msg);
+    sent.result = result;
+    // Closed meanwhile, and maybe opened again: that tab's page waits for the answer.
+    const now = this.disposed ? this.shared.panel(this.key) : undefined;
+    if (now) {
+      if (result.outcome === 'saved') {
+        await now.post();
+      }
+      now.postEdit('comment', result, { n: msg.n });
+    }
   }
 
   /**
-   * Answers a page shown again that still waits for its comment `n` (SA-787). One still being saved is answered when it
-   * ends. One the panel knows nothing of never reached it, or was sent before the window was reloaded.
+   * Answers a page shown again that still waits for its comment `n`, started in the vault at `root` (SA-787). One still
+   * being saved is answered when it ends. One not known here never came, or was sent before the window was reloaded.
    */
-  private answerComment(n: unknown): void {
-    if (typeof n !== 'number' || (this.comment?.n === n && !this.comment.result)) {
+  private answerComment(n: unknown, root: unknown): void {
+    if (typeof n !== 'number') {
       return;
     }
-    const result: Outcome = (this.comment?.n === n && this.comment.result) || { outcome: 'failed', error: 'This comment may not have been added. Look for it above before you send it again.' };
+    const last = this.shared.comments.get(vaultItemId(typeof root === 'string' ? root : undefined, this.key));
+    if (last?.n === n && !last.result) {
+      return;
+    }
+    const result: Outcome = (last?.n === n && last.result) || { outcome: 'failed', error: 'This comment may not have been added. Look for it above before you send it again.' };
     this.postEdit('comment', result, { n });
   }
 

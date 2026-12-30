@@ -781,6 +781,7 @@ export function activate(context: vscode.ExtensionContext): void {
     editor: vaultEditor,
     pickers: vaultItemPickers,
     memento: context.globalState,
+    unsentDir: context.globalStorageUri && path.join(context.globalStorageUri.fsPath, 'vault-unsent-text'),
     log: logChat,
     revealInOS,
     // Its Sessions section (SA-437): from the sessions already loaded, with no scan of its own.
@@ -804,6 +805,7 @@ export function activate(context: vscode.ExtensionContext): void {
     },
   });
   context.subscriptions.push(
+    vaultItems,
     vscode.window.registerWebviewViewProvider(VaultView.viewId, vaultView),
     vscode.commands.registerCommand(OPEN_VAULT_TAB_COMMAND, () => vaultTab.open()),
     vscode.commands.registerCommand(CREATE_VAULT_COMMAND, () => vaultCreator.run()),
