@@ -92,7 +92,7 @@ import { AppliedDefaults, DefaultsProber, ManagedSettings } from './defaultsProb
 import { lastUsedEffort, lastUsedMode, lastUsedModel } from './lastUsed';
 import { e2eEnv, e2eRecord } from './e2eEnv';
 import { listMentionFiles } from './fileMentions';
-import { forkLabel, ForkLinks, forkLinks, forkOrigin } from './forks';
+import { forkLabel, ForkLinks, forkLinks, forkOrigin, originalsOf } from './forks';
 import { findForkLog, FORK_CLEAR_NOTICE, FORK_REWIND_NOTICE, type ForkDraft, forkExtent, forkName, forkNotice, type ForkSource, forkSource, newFork, originalNow, readForkTail } from './forkStart';
 import { escapeHtml, formatDateTime, formatTokens, formatUsd } from './format';
 import {
@@ -155,7 +155,7 @@ import { NPM_PACKAGES, SCRIPT_ENV, shimProgram } from './terminalCommand';
 import { diffFile } from './proposedEdit';
 import { type MenuView, showFrom } from './rowPickers';
 import { AutoOnlyState, autoOnlyHolds, imagesLabel, LoggedImage, LOGGED_IMAGE_TYPES, parseTranscript, SessionInfo, SubagentRun, TranscriptEntry, TranscriptPart, TurnStats } from './sessionParser';
-import { findSubagentRun, readNestedRuns, readSubagentRuns, runParent } from './sessionStore';
+import { findSubagentRun, readNestedRuns, readShownRuns, runParent } from './sessionStore';
 import { commandsFromInitialize, copilotSlashMenu, fallbackReported, loadReported, ReportedCommands, sameReported, SlashCommand, slashMenu, storedKinds, storedNewest, storeReported, withMcpPrompts } from './slashCommands';
 import { trustQuestion, TrustAnswer, TrustAnswers } from './copilotTrust';
 import { COPILOT_SKILLS_MAX_BYTES, COPILOT_SKILLS_TIMEOUT_MS, CopilotSkillCatalog } from './copilotSkills';
@@ -218,6 +218,8 @@ interface TranscriptTab {
    * the session itself. Its own message box passes a message on to the run through the session's chat (runMessage).
    */
   run?: SubagentRun;
+  /** A run's tab opened from a fork that copied the run: the fork's key, for the way back. The tab's session is the original. */
+  runBack?: string;
   /** A run's tab: reads the run's own log incrementally, to tell whether it has ended (runBlock). */
   runReader?: SubagentProgressReader;
   /** A run's tab: why its message box cannot send, as the page last got it ('' when it can). */
@@ -366,6 +368,8 @@ interface TranscriptTab {
   subWatcher?: { key: string; disposable: vscode.Disposable };
   /** Reads the subagent logs incrementally, for the rows' counts and current step. */
   progress?: SubagentProgressReader;
+  /** In a fork: the logs of the runs it copied from its originals, by agent id, as last drawn (readShownRuns). */
+  copiedRuns?: Map<string, string>;
   /**
    * A Copilot CLI session's (or run's) subagent runs, by agent id, from the last read of its log (SA-343): their records
    * are in that log, so there are no logs of their own to follow.
@@ -1789,7 +1793,8 @@ export class TranscriptPanels {
    * now. Running takes all three: its own log has no end for it, the main log has none either (a foreground call with
    * no result, or a background launch still listed), and a process has the session open, since a run whose process
    * died leaves an unfinished log behind. A run's tab does this for the runs it started itself (SA-295): its own log
-   * stands in for the main one, and the process is the session's.
+   * stands in for the main one, and the process is the session's. A run a fork copied has its log with the original,
+   * and never runs here: if it still does, it is the original's.
    */
   private async subagentProgress(tab: TranscriptTab, insights: SessionInsights): Promise<Map<string, RowProgress> | undefined> {
     const session = tab.session;
@@ -1818,13 +1823,14 @@ export class TranscriptPanels {
       if (!a.agentId || !/^[\w-]+$/.test(a.agentId) || out.has(a.agentId)) {
         continue;
       }
-      const p = await tab.progress.read(path.join(dir, `agent-${a.agentId}.jsonl`));
+      const copied = tab.copiedRuns?.get(a.agentId);
+      const p = await tab.progress.read(copied ?? path.join(dir, `agent-${a.agentId}.jsonl`));
       if (!p) {
         continue;
       }
       // One that ran in the foreground is a background task once SendMessage resumes it (SA-581).
       const open = tasks.some((t) => t.kind === 'agent' && t.id === a.agentId) || (!a.background && !!a.pending);
-      const running = live && open && !p.finished;
+      const running = live && open && !p.finished && !copied;
       if (!running) {
         // A stop on its way has landed: its logs say it ended.
         this.stopping.delete(`${key}#${a.agentId}`);
@@ -2606,7 +2612,7 @@ export class TranscriptPanels {
     }
   }
 
-  async open(session: SessionInfo, highlight: string[] = [], keepOpen = false, run?: SubagentRun): Promise<void> {
+  async open(session: SessionInfo, highlight: string[] = [], keepOpen = false, run?: SubagentRun, back?: SessionInfo): Promise<void> {
     const usePreview = !keepOpen && vscode.workspace.getConfiguration('claudeSessions').get<boolean>('reuseTranscriptTab', true);
     const key = tabKey(session, run);
     let tab = this.pinned.get(key);
@@ -2624,6 +2630,7 @@ export class TranscriptPanels {
       tab.session = session;
       // Before the mode is worked out: a subagent run's tab has none, so after a run the session's own would be missed.
       tab.run = run;
+      tab.runBack = back && sessionKey(back);
       // The preview tab may switch to a session of another tool, whose chat has other modes. A mode it only started in
       // is the setting's, read again for the new session; one the user picked stays. A chat's own tab never switches.
       const kept = switched && !tab.chatModePicked ? undefined : tab.chatFollows && !tab.chatModePicked ? tab.chatMode : chatModeFor(session, tab.chatMode);
@@ -2667,6 +2674,7 @@ export class TranscriptPanels {
       return;
     }
     tab = this.create(session, highlight, usePreview, run);
+    tab.runBack = back && sessionKey(back);
     this.showEnding(tab);
     await this.render(tab);
   }
@@ -2867,20 +2875,39 @@ export class TranscriptPanels {
 
   /**
    * Opens one of a Claude Code session's subagent runs, by agent id, as a read-only transcript of its own log. A run
-   * whose log is gone gets a message instead.
+   * whose log is gone gets a message instead. One that a fork copied is opened as the original's, where its log is and
+   * where it can be sent to or stopped if it still runs.
    */
   async openSubagent(session: SessionInfo, agentId: string, keepOpen = false): Promise<void> {
-    const run = isClaude(session)
+    let owner = session;
+    let run = isClaude(session)
       ? await findSubagentRun(session.filePath, session.id, agentId, this.model.subagentLogs)
       : sourceOf(session) === 'copilot-cli'
         ? // A Copilot CLI run's records are in the session's own log (SA-343).
           findCopilotSubagentRun(await fs.readFile(session.filePath, 'utf8').catch(() => ''), session.filePath, agentId)
         : undefined;
+    const { originals, gone } = originalsOf(session, this.model.allSessions);
+    for (const original of run?.file ? [] : originals) {
+      run = await findSubagentRun(original.filePath, original.id, agentId, this.model.subagentLogs);
+      if (run?.file) {
+        owner = original;
+        break;
+      }
+    }
     if (!run?.file) {
-      vscode.window.showInformationMessage("This subagent run's log is no longer on disk, so only what the session recorded of it can be shown.");
+      vscode.window.showInformationMessage(
+        gone
+          ? `${COPIED_RUN_GONE} Only what this session recorded of it can be shown.`
+          : "This subagent run's log is no longer on disk, so only what the session recorded of it can be shown.",
+      );
       return;
     }
-    await this.open(session, [], keepOpen, run);
+    await this.open(owner, [], keepOpen, run, owner === session ? undefined : session);
+  }
+
+  /** The fork a run's tab was opened from, when the run is its original's. */
+  private backFrom(tab: TranscriptTab): SessionInfo | undefined {
+    return tab.runBack === undefined ? undefined : this.model.find(tab.runBack);
   }
 
   private create(session: SessionInfo, highlight: string[], preview: boolean, run?: SubagentRun): TranscriptTab {
@@ -3045,7 +3072,7 @@ export class TranscriptPanels {
       switch (msg?.command) {
         case 'openSubagent':
           if (typeof msg.arg === 'string') {
-            await this.openSubagent(pickerSession(tab), msg.arg);
+            await this.openSubagent(this.backFrom(tab) ?? pickerSession(tab), msg.arg);
           }
           break;
         case 'openVaultItem':
@@ -3070,7 +3097,7 @@ export class TranscriptPanels {
           break;
         case 'openParent':
           if (tab.run) {
-            await this.open(tab.session);
+            await this.open(this.backFrom(tab) ?? tab.session);
           }
           break;
         case 'keepWarmMenu':
@@ -5498,6 +5525,7 @@ export class TranscriptPanels {
     let bySubagents: SubagentWork | undefined;
     let runs: SubagentRun[] = [];
     let logText = '';
+    tab.copiedRuns = undefined;
     try {
       if (draft && !fork) {
         entries = [];
@@ -5522,12 +5550,13 @@ export class TranscriptPanels {
         tab.tasks = tracker.tasks();
       } else {
         const from = pickerSession(tab);
-        const subagents = isClaude(from) ? await readSubagentRuns(from.filePath, from.id, this.model.subagentLogs) : [];
+        const shownRuns = isClaude(from) ? await readShownRuns(from, originalsOf(from, this.model.allSessions).originals, this.model.subagentLogs) : undefined;
+        tab.copiedRuns = shownRuns?.copied;
         const raw = await fs.readFile(from.filePath);
         const began = Date.now();
         const text = raw.toString('utf8');
         const extent = fork && forkExtent(fork.fork, { text, working });
-        const read = parseTranscriptAndTasks(from, text, subagents, extent && 'point' in extent ? extent.point?.before : undefined);
+        const read = parseTranscriptAndTasks(from, text, shownRuns?.runs, extent && 'point' in extent ? extent.point?.before : undefined);
         entries = read.entries;
         pullRequests = read.pullRequests;
         tab.copilotRuns = read.copilotRuns;
@@ -5540,9 +5569,9 @@ export class TranscriptPanels {
           fork.notice = 'refused' in extent ? extent.refused : forkNotice({ leavesOut: extent.leavesOut, background: liveTasks(this.sessionLive(from), tasks ?? []).length > 0, loop: extent.state.loop, goal: extent.state.goal });
           fork.readAfter = Date.now() + Math.max(FORK_READ_PAUSE_MS, FORK_READ_PAUSE_TIMES * (Date.now() - began));
         } else {
-          // Not in a fork: like the runs, their files and commits stay with the original.
-          runs = subagents;
-          bySubagents = subagentWork(subagents, entries, from.id);
+          // Not of a fork that has not started, nor of the runs a fork copied: their files and commits are the original's.
+          runs = shownRuns?.own ?? [];
+          bySubagents = subagentWork(runs, entries, from.id);
           logText = text;
           tab.tasks = tasks;
           tab.rewoundAgents = read.cutByRewind;
@@ -5595,7 +5624,7 @@ export class TranscriptPanels {
     const fromLive = tab.shown ? tookLivePlace(entries, tab.shown.blocks.length, pending, livePieces(tab)) : [];
     const options: HtmlOptions = {
       subagent: run
-        ? { name, agentId: run.agentId ?? '', agentType: run.agentType, description: run.description, blocked: runBlocked, unsent: tab.runUnsent, stop: runStop, model: runState?.own }
+        ? { name, agentId: run.agentId ?? '', agentType: run.agentType, description: run.description, blocked: runBlocked, unsent: tab.runUnsent, stop: runStop, model: runState?.own, back: this.backFrom(tab)?.title }
         : undefined,
       showThinking,
       lineWidth: lineWidthSetting(),
@@ -6808,6 +6837,8 @@ interface HtmlOptions {
      * (SA-281); none before its first request.
      */
     model?: Partial<ModelEffort> & { earlier?: readonly ModelEffort[] };
+    /** The title of the fork it was opened from, when the session is the original the fork copied it from. */
+    back?: string;
   };
   /**
    * Offer keep-warm on the prompt cache tile and the top-bar timer (a Claude Code session's own tab), starting with
@@ -7736,6 +7767,8 @@ function sideSection(id: string, icon: string, title: string, rows: string[], op
 
 const countBadge = (n: number) => (n > 1 ? `<span class="side-badge">×${n}</span>` : '');
 
+/** Why a fork has no log of a subagent run, when the original is gone: on the run's row, and when it is to be opened. */
+const COPIED_RUN_GONE = "This session is a fork. If it copied this subagent's run, the run's log was with the original session, which is gone.";
 /** The tooltips of a changed file's two diffs, which say how they differ. */
 const COMPARE_TITLE = 'Compare with before the session: the file at the last commit before the session against the file now, from git, so changes made since show too';
 const SHOW_EDITS_TITLE = "Show this session's edits: the file before the session's first edit against after its last, from the session's log, so changes made since do not show";
@@ -7836,6 +7869,7 @@ export function renderSideSections(ins: SessionInsights, cwd: string, progress?:
    * row in the next draw, whichever group either draw puts it in.
    */
   const holdKey = (key: string) => ` data-hold="${escapeHtml(key)}"`;
+  const originalGone = !!forks?.from && forks.from.key === undefined;
   const subagentRow = (a: SessionInsights['subagents'][number], p: RowProgress | undefined, order: number) => {
     // The model and effort it ran at as a chip on the title line, so the second line keeps room for its type and
     // what it did.
@@ -7861,7 +7895,7 @@ export function renderSideSections(ins: SessionInsights, cwd: string, progress?:
     const hold = holdKey(a.callId ? `call:${a.callId}` : `order:${order}`);
     return a.agentId
       ? `<li${stop ? ' class="has-stop"' : ''}${hold}><button class="${cls}" data-cmd="openSubagent" data-arg="${escapeHtml(a.agentId)}" data-agent="${escapeHtml(a.agentId)}" title="Open this run's full log.${escapeHtml(tip)}">${body}</button>${stop}</li>`
-      : `<li${hold}><div class="${cls} static">${body}</div></li>`;
+      : `<li${hold}><div class="${cls} static"${originalGone ? ` title="${COPIED_RUN_GONE}"` : ''}>${body}</div></li>`;
   };
   /**
    * The subagents in the order they started. While any runs (SA-286), the running ones go first under a Running
@@ -8118,7 +8152,7 @@ function renderChips(session: SessionInfo, entries: TranscriptEntry[], sub: Html
         `<span class="chip agent" title="Agent type"><i class="codicon codicon-hubot"></i>${escapeHtml(sub.agentType ?? sub.name)}</span>`,
         // The chip its card has, from the same reading of its own log; nothing when no model is recorded (SA-281).
         modelEffortHtml(sub.model, escapeHtml),
-        `<button class="chip parent" data-cmd="openParent" title="Back to the session that ran this agent"><i class="codicon codicon-arrow-left"></i>${escapeHtml(session.title)}</button>`,
+        `<button class="chip parent" data-cmd="openParent" title="Back to ${sub.back === undefined ? 'the session' : 'this fork of the session'} that ran this agent"><i class="codicon codicon-arrow-left"></i>${escapeHtml(sub.back ?? session.title)}</button>`,
         `<span class="chip" title="${escapeHtml(proj || NO_FOLDER)}"><i class="codicon codicon-folder"></i>${escapeHtml(projectName(proj))}</span>`,
         session.gitBranch ? `<span class="chip"><i class="codicon codicon-git-branch"></i>${escapeHtml(session.gitBranch)}</span>` : '',
         times.length
@@ -8241,7 +8275,7 @@ function buildPage(session: SessionInfo, o: HtmlOptions, parts: PageParts, fromL
     ? ''
     : sub
     ? `
-    <button class="btn" data-cmd="openParent" title="Back to ${escapeHtml(session.title)}"><i class="codicon codicon-arrow-left"></i><span>Back to session</span></button>
+    <button class="btn" data-cmd="openParent" title="Back to ${escapeHtml(sub.back ?? session.title)}"><i class="codicon codicon-arrow-left"></i><span>Back to session</span></button>
     ${keepOpen}
     <button class="icon-btn" data-cmd="refresh" title="Reload"><i class="codicon codicon-refresh"></i></button>
     <button class="icon-btn" data-cmd="copyId" title="Copy agent ID"><i class="codicon codicon-copy"></i></button>

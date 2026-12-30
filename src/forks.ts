@@ -112,6 +112,29 @@ export function forkOrigin(s: SessionInfo, sessions: readonly SessionInfo[]): Fo
   return from ? { key: sessionKey(from), title: from.title } : {};
 }
 
+/**
+ * The sessions `s` was copied from, nearest first: its original, then the one that was forked from, and on up. `gone`:
+ * the last step names a session whose log was not found. A chain that loops ends before the first one it repeats.
+ */
+export function originalsOf(s: SessionInfo, sessions: readonly SessionInfo[]): { originals: SessionInfo[]; gone: boolean } {
+  const originals: SessionInfo[] = [];
+  if (s.forkedFrom === undefined && !s.clearedFrom) {
+    return { originals, gone: false };
+  }
+  const { byId } = indexOf(sessions);
+  const seen = new Set([idIn(sourceOf(s), s.id)]);
+  for (let id = originalIn(byId, s); id !== undefined && !seen.has(id); ) {
+    seen.add(id);
+    const from = byId.get(id);
+    if (!from) {
+      return { originals, gone: true };
+    }
+    originals.push(from);
+    id = originalIn(byId, from);
+  }
+  return { originals, gone: false };
+}
+
 /** Both ways: where `s` was forked from, and its own forks. */
 export function forkLinks(s: SessionInfo, sessions: readonly SessionInfo[]): ForkLinks {
   const from = forkOrigin(s, sessions);

@@ -263,7 +263,7 @@ test('SessionVaultLinks holds the vault only while wanted and a folder is set, a
     rules: () => rules,
     state: { kind: 'closed' },
   };
-  const v = new SessionVaultLinks({ host, folder: () => folder });
+  const v = new SessionVaultLinks({ host, folder: () => folder, sessions: () => [] });
   v.want(true);
   assert.equal(held, 0, 'held with no folder');
   folder = 'C:/synthetic-vault';
@@ -285,6 +285,87 @@ test('SessionVaultLinks holds the vault only while wanted and a folder is set, a
   folder = '';
   v.folderChanged();
   assert.equal(held, 0, 'a cleared folder lets go');
+});
+
+/** A made-up session log and its forks (SA-786): a fork's log starts with its original's records, under its own id. */
+const forkLogs = () => {
+  let n = 0;
+  const vault = (tool, input, ok = true) => {
+    const id = `toolu_v${++n}`;
+    const timestamp = new Date(Date.parse('2026-12-01T10:00:00.000Z') + n * 60_000).toISOString();
+    return [
+      { type: 'assistant', uuid: `a${n}`, timestamp, message: { id: `m${n}`, content: [{ type: 'tool_use', id, name: `mcp__agent-vault__vault_${tool}`, input }] } },
+      { type: 'user', uuid: `r${n}`, timestamp, message: { content: [{ type: 'tool_result', tool_use_id: id, content: '{}', ...(ok ? {} : { is_error: true }) }] } },
+    ];
+  };
+  const prompt = (gitBranch = 'main') => ({ type: 'user', uuid: `p${++n}`, gitBranch, timestamp: '2026-12-01T10:00:00.000Z', message: { content: 'Work' } });
+  const parse = (id, sessions, ...recs) =>
+    parseSession([...(sessions.length ? [{ type: 'derived-from', v: 1, sessions: sessions.map(([via, from]) => ({ type: 'claude_code_session', id: from, via })) }] : []), ...recs].map((r) => JSON.stringify({ sessionId: id, ...r })).join('\n'), `p/${id}.jsonl`, 'p', id);
+  return { vault, prompt, parse };
+};
+/** What SessionVaultLinks says of each session: the items it owns with why, then those it touched. */
+const linksOf = (all) => {
+  const v = new SessionVaultLinks({ host: { links: index, state: { kind: 'open' } }, folder: () => 'x', sessions: () => (typeof all === 'function' ? all() : all) });
+  const said = (s) => {
+    const { owned, touched } = v.items(s);
+    return [...owned.map((o) => `${o.key} ${o.claimed ? 'claimed' : o.via}`), ...touched.map((t) => `${t.key} touched`)];
+  };
+  return { v, said };
+};
+
+test("a fork's vault items are those it worked on itself, not the ones its original's records bring along", () => {
+  const { vault, prompt, parse } = forkLogs();
+  const signed = 'ext-worker@syn-branch-one';
+  const work = [prompt(), ...vault('claim', { key: 'SYN-1', agent: signed }), ...vault('add_comment', { key: 'SYN-9', author: 'orchestrator', body: 'x' })];
+  const a = parse('aaa', [], ...work, prompt(), ...vault('add_comment', { key: 'SYN-7', author: 'orchestrator', body: 'after the fork' }));
+  const b = parse('bbb', [['fork', 'aaa']], ...work, prompt());
+  const own = vault('add_comment', { key: 'SYN-1', author: signed, body: 'x' });
+  const c = parse('ccc', [['fork', 'aaa'], ['fork', 'bbb']], ...work, prompt(), ...own);
+  const all = [a, b, c];
+  const { v, said } = linksOf(all);
+  assert.deepEqual(said(a), ['SYN-1 claimed', 'SYN-7 touched', 'SYN-9 touched']);
+  assert.equal(b.vaultWork.length, 2, 'its log has them');
+  assert.deepEqual(said(b), []);
+  assert.equal(v.chip(b), undefined, 'no tag on its card, no chip, nothing in Session details');
+  // What the fork did itself, on the same item: worked on, not claimed.
+  assert.deepEqual(said(c), ['SYN-1 branch']);
+  assert.equal(v.items(c).owned[0].at, Date.parse(own[0].timestamp));
+  // The item's own list of sessions.
+  assert.deepEqual(v.sessionsFor('SYN-1', all).map((r) => [r.sessionKey, r.role, !!r.claimed]), [['claude:ccc', 'owned', false], ['claude:aaa', 'owned', true]]);
+  assert.deepEqual(v.sessionsFor('SYN-9', all).map((r) => r.sessionKey), ['claude:aaa']);
+});
+
+test('a fork keeps every vault item when its log does not tell: original gone, no record, or started with /clear', () => {
+  const { vault, prompt, parse } = forkLogs();
+  const work = [prompt(), ...vault('claim', { key: 'SYN-1', agent: 'ext-worker@syn-branch-one' })];
+  const a = parse('aaa', [], ...work);
+  const b = parse('bbb', [['fork', 'aaa']], ...work, prompt());
+  const shown = ['SYN-1 claimed'];
+  let all = [b];
+  const { said } = linksOf(() => all);
+  assert.deepEqual(said(b), shown, 'the original is gone');
+  all = [a, b];
+  assert.deepEqual(said(b), [], 'it is there');
+  all = [b];
+  assert.deepEqual(said(b), shown, 'and gone again');
+  const old = parse('ddd', [], ...work, prompt());
+  assert.deepEqual(linksOf([a, old]).said(old), shown, 'an older fork, with no record that it is one');
+  const cleared = parse('eee', [['clear', 'bbb'], ['fork', 'aaa']], prompt(), ...vault('claim', { key: 'SYN-1', agent: 'ext-worker@syn-branch-one' }));
+  assert.deepEqual(linksOf([a, b, cleared]).said(cleared), shown, "its own claim: it has nothing of the fork's");
+  // A call that failed in the original and went through in the fork, under the same id, is the fork's.
+  const [use, failed] = vault('claim', { key: 'SYN-2', agent: 'ext-worker@syn-branch-two' }, false);
+  const again = { ...failed, uuid: 'again', message: { content: [{ ...failed.message.content[0], is_error: false }] } };
+  const f = parse('fff', [['fork', 'aaa']], ...work, use, failed, use, again);
+  assert.deepEqual(linksOf([parse('aaa', [], ...work, use, failed), f]).said(f), ['SYN-2 claimed']);
+});
+
+test("a fork that runs on an item's branch has the item as any session there does", () => {
+  const { vault, prompt, parse } = forkLogs();
+  const work = [prompt('syn-branch-one'), ...vault('claim', { key: 'SYN-1', agent: 'ext-worker@syn-branch-one' })];
+  const a = parse('aaa', [], ...work);
+  const b = parse('bbb', [['fork', 'aaa']], ...work, prompt('syn-branch-one'));
+  const { v } = linksOf([a, b]);
+  assert.deepEqual(itemSessionViews(v.sessionsFor('SYN-1', [a, b]), (key) => ({ title: key, source: 'claude' })).map((r) => [r.title, r.tag]).sort(), [['claude:aaa', 'claimed'], ['claude:bbb', 'on its branch']]);
 });
 
 test('matching a 2,000-session list, cold and cached (reported, not asserted)', () => {
