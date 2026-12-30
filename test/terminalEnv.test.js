@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { terminalVariable } = require('../out/terminalEnv');
+const { setsVariable, terminalVariable } = require('../out/terminalEnv');
 
 const NAME = 'COPILOT_HOME';
 const env = { [NAME]: '/from-env', ROOT: '/root', ODD: '${x}' };
@@ -17,6 +17,14 @@ test("terminalVariable: the terminal setting's value, else VS Code's own", () =>
   assert.deepEqual(of({ env: { copilot_home: '/set' } }, 'win32'), { value: '/set' });
   assert.deepEqual(of({ env: { copilot_home: '/set' } }), { value: '/from-env' });
   assert.deepEqual(of({}, 'win32', { Copilot_Home: '/low' }), { value: '/low' });
+});
+
+test('setsVariable: whether the terminal setting has the variable, whatever it is', () => {
+  for (const env of [{ Path: 'C:\\x' }, { PATH: '' }, { path: null }]) assert.equal(setsVariable('PATH', { env }, 'win32'), true);
+  for (const env of [undefined, null, 'x', {}, { PATHEXT: '.EXE' }]) assert.equal(setsVariable('PATH', { env }, 'win32'), false);
+  assert.equal(setsVariable('PATH', { env: { Path: '/x' } }, 'linux'), false);
+  // A profile's variables are for its own shell, not for a program an extension names.
+  assert.equal(setsVariable('PATH', { defaultProfile: 'Mine', profiles: { Mine: { env: { PATH: 'C:\\x' } } } }, 'win32'), false);
 });
 
 test('terminalVariable fills in ${env:NAME}, and gives nothing for a value with any other variable', () => {

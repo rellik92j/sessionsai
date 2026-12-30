@@ -52,20 +52,26 @@ const reason = (err: unknown): string => (err instanceof Error ? err.message : S
 const SKILL_SETTINGS = ['skillDirectories', 'disabledSkills', 'ignoredSkillsLocations'] as const;
 type SkillSettings = Partial<Record<(typeof SKILL_SETTINGS)[number], string[]>>;
 
-/** Those settings as the runtime reads them from the user's settings.json, without a repository's. This never rejects. */
-async function skillSettings(request: Request, log: Log): Promise<SkillSettings> {
+/**
+ * The user's Copilot CLI settings as the runtime reads them from settings.json, without a repository's: `{ value, default,
+ * isDefault }` under each name. It reads the file again each time. Undefined with no answer; this never rejects.
+ */
+export async function userSettings(request: Request, log: Log): Promise<unknown> {
   try {
-    const settings = field(await request('user.settings.get', {}), 'settings');
-    return Object.fromEntries(
-      SKILL_SETTINGS.map((name) => {
-        const value = field(field(settings, name), 'value');
-        return [name, Array.isArray(value) ? value.filter((v): v is string => typeof v === 'string' && v.trim() !== '') : []];
-      }),
-    );
+    return field(await request('user.settings.get', {}), 'settings');
   } catch (err) {
-    log(`Copilot CLI's skill settings: ${reason(err)}`);
-    return {};
+    log(`Copilot CLI's settings: ${reason(err)}`);
+    return undefined;
   }
+}
+
+function skillSettings(settings: unknown): SkillSettings {
+  return Object.fromEntries(
+    SKILL_SETTINGS.map((name) => {
+      const value = field(field(settings, name), 'value');
+      return [name, Array.isArray(value) ? value.filter((v): v is string => typeof v === 'string' && v.trim() !== '') : []];
+    }),
+  );
 }
 
 /** How long finding out where folders really are may take, before they count as unknown. */
@@ -169,17 +175,17 @@ const isFullPath = (p: string): boolean => path.isAbsolute(p) && (path.sep === '
  * they are named: `skills` and `agents` under COPILOT_HOME (else ~/.copilot, with ~/.agents/skills), and the skill
  * folders the user added (the `skillDirectories` setting and COPILOT_SKILLS_DIRS). An added one in the repository that
  * holds `folder` waits for trust with the rest of it (inRepository), and so does every one given as a relative path,
- * wherever it leads. `env` is the process's.
+ * wherever it leads. `userSettings` is that function's result, `env` the process's.
  */
 export async function sessionSetup(
-  request: Request,
+  userSettings: unknown,
   folder: string | undefined,
   log: Log,
   env: NodeJS.ProcessEnv = process.env,
   home = os.homedir(),
   disk?: Disk,
 ): Promise<SessionSetup> {
-  const settings = await skillSettings(request, log);
+  const settings = skillSettings(userSettings);
   const agents = copilotUserAgentsDir(env, home);
   const skills = ownSkillFolders(folder, env, home);
   const added = [...(settings.skillDirectories ?? []), ...(env.COPILOT_SKILLS_DIRS ?? '').split(',')]

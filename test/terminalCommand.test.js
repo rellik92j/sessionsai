@@ -9,6 +9,7 @@ const {
   claudeShell,
   claudeStartRefusal,
   passesArgumentsOn,
+  SCRIPT_ENV,
   scriptMessageNeedsFile,
   scriptSafeName,
   terminalCommandParts,
@@ -225,11 +226,11 @@ test("with the session's folder gone, a relative PATH entry is read from a chose
   // What the chosen folder holds comes first, as the PATH says.
   const there = start({ [`${home}\\node_modules\\.bin\\claude.cmd`]: '', ...exe }, 'node_modules\\.bin;C:\\tools').command;
   assert.deepEqual([there.kind, there.file.toLowerCase()], ['script', `${home}\\node_modules\\.bin\\claude.cmd`.toLowerCase()]);
-  // npm's shim keeps the folder too, also when only the search for its node reaches a relative entry.
+  // npm's shim keeps the folder too. Its node is looked for only in folders the PATH names in full.
   assert.equal(start(npmInstall(), `;${NPM}`).command.kind, 'npm');
   const older = { [`${NPM}\\claude.cmd`]: npmNodeShim(CLI, ''), [`${NPM}\\${CLI}`]: '', 'C:\\tools\\node.exe': '' };
   const node = start(older, `${NPM};;C:\\tools`);
-  assert.deepEqual([node.command.kind, node.command.exe.toLowerCase(), node.asked], ['npm', 'c:\\tools\\node.exe', true]);
+  assert.deepEqual([node.command.kind, node.command.exe.toLowerCase(), node.asked], ['npm', 'c:\\tools\\node.exe', false]);
   // No choice is made when an absolute entry has it first, or there is no relative one: VS Code picks the folder.
   assert.deepEqual(start(exe, 'C:\\tools;'), { command: direct, asked: false });
   assert.deepEqual(start({}, 'C:\\Windows'), { command: direct, asked: false });
@@ -591,7 +592,7 @@ test("what goes on a Claude Code script's line is the same whatever Copilot CLI'
 });
 
 test('a script is given only text cmd cannot act on; anything else throws rather than runs (SA-532)', () => {
-  assert.deepEqual(claudeShell({ ...script, exe: 'cmd', args: ['/c', 'claude'] }, ['--resume', 'id', 'Go on, please.']), { shellPath: 'cmd', shellArgs: ['/c', 'claude', '--resume', 'id', 'Go on, please.'] });
+  assert.deepEqual(claudeShell({ ...script, exe: 'cmd', args: ['/c', 'claude'] }, ['--resume', 'id', 'Go on, please.']), { shellPath: 'cmd', shellArgs: ['/c', 'claude', '--resume', 'id', 'Go on, please.'], env: SCRIPT_ENV });
   for (const text of ['a&rem', '"a"', '%TEMP%', '^a', 'a|b', 'a>b', 'one\ntwo', 'a!b']) {
     assert.throws(() => claudeShell(script, ['--resume', 'id', text]), /was not started/, text);
     assert.equal(scriptMessageNeedsFile(script, text), true, text);

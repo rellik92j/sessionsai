@@ -2866,8 +2866,10 @@ test('a Windows app alias, which cannot be read, starts Claude Code as before (S
   const f = vaultFlagFixture('claude-sessions-alias-', 'storage');
   const realStat = fs.statSync;
   const savedPath = process.env.PATH;
-  // As stat answers for a file in Microsoft\WindowsApps.
+  // As stat answers for a file in Microsoft\WindowsApps, which lstat finds.
   const alias = path.join(f.root, 'WindowsApps', 'demo-shell');
+  fs.mkdirSync(path.dirname(alias));
+  fs.writeFileSync(`${alias}.exe`, '');
   fs.statSync = (p, ...rest) => {
     if (String(p).toLowerCase() === `${alias}.exe`.toLowerCase()) {
       throw Object.assign(new Error(`EACCES: permission denied, stat '${p}'`), { code: 'EACCES' });

@@ -52,6 +52,9 @@ export const MODE_LABELS: Record<PermissionMode, { label: string; title: string;
   deny: { label: MODE_NAMES.deny, title: 'Anything that needs approval is declined without asking, and Claude carries on without it.', note: 'tools that need approval are declined.' },
 };
 
+/** Approvals the user saved in Copilot CLI count whatever the mode: it asks nobody about what they cover. */
+const REMEMBERED = 'What you told Copilot CLI not to ask about again in this repo still runs.';
+
 /**
  * Copilot CLI's modes (copilotChat.ts): Ask me shows a card for what needs approval (SA-390), and the others say up front
  * what runs. A change applies from the next tool call.
@@ -59,22 +62,22 @@ export const MODE_LABELS: Record<PermissionMode, { label: string; title: string;
 export const COPILOT_MODE_LABELS: Record<CopilotMode, { label: string; title: string; note: string }> = {
   ask: {
     label: MODE_NAMES.ask,
-    title: 'Copilot can read and search files in the session folder. File edits, shell commands and anything else show a card here, to allow or deny.',
+    title: `Copilot can read and search files in the session folder. File edits, shell commands and anything else show a card here, to allow or deny. ${REMEMBERED}`,
     note: 'tools that need approval ask you here first.',
   },
   read: {
     label: 'Read only',
-    title: 'Copilot can read and search files in the session folder. File edits and shell commands are declined without asking.',
+    title: `Copilot can read and search files in the session folder. File edits and shell commands are declined without asking. ${REMEMBERED}`,
     note: 'it can read files, and edits and commands are declined.',
   },
   edits: {
     label: 'Allow edits',
-    title: 'Copilot can also edit files (--allow-tool=write). Shell commands are still declined.',
+    title: `Copilot can also edit files (--allow-tool=write). Shell commands are still declined. ${REMEMBERED}`,
     note: 'it can read and edit files, and commands are declined.',
   },
   all: {
     label: 'Allow all tools',
-    title: 'Every tool runs without asking, shell commands included (--allow-all-tools). Paths stay limited to the session folder.',
+    title: `Every tool runs without asking, shell commands included (--allow-all-tools). Paths stay limited to the session folder, apart from what you had Copilot CLI remember. Requests to leave Copilot CLI's sandbox are declined. ${REMEMBERED}`,
     note: 'every tool runs without asking, shell commands included.',
   },
 };
