@@ -163,7 +163,8 @@ Windows is where it has been run. The harness has a POSIX terminal stub too, but
   session id) to the events file; it opens nothing. It is also how a scenario knows VS Code has read a setting it
   wrote to settings.json: once started, and on every change, it appends a `settings` line whose `values` are the
   `claudeSessions.*` user settings as VS Code sees them (by name under the section, a sub-section's by its dotted name such as `agentVault.folder`, unset ones left out). The chat
-  area's `setSetting` waits for the line with the new value, never for a fixed time. A change to
+  area's `setSetting` waits for the line with the new value, never for a fixed time, and so does the resume area's, which
+  also sets `terminal.integrated.env.<os>`: the stub reports that one as a `terminal-env` line. A change to
   `workbench.editorAssociations` gets an `editor-associations` line (`values`, the user setting), which
   `withEditorAssociations(ctx, associations, fn)` in `harness.mjs` waits for the same way: it sets the associations,
   runs `fn`, and removes them again. Each pickup took 0.3 to 0.9 s in a transcript run beside a sidebar run; the wait
@@ -238,6 +239,9 @@ If it is the test copy, and no e2e run is going on:
 starts the first scenario. The Claude Code stub activates on `onStartupFinished` and writes a `settings` line first
 thing, so that line shows the extension host is up. The wait allows 120 s and prints a `note:` line when the start
 took over 10 s. Its own error, if it runs out, names a slow extension host start.
+
+A start that fails, whichever wait ran out, closes the window it opened before the run ends (`readyPage`): VS Code is
+asked to close, and after 20 s its process and those under it are ended. No other window is touched (SA-799).
 
 Without it, the first scenario's own waits also covered the extension host's start, since SessionsAI activates only
 when its view opens. Two VS Codes starting at once, two runs from two worktrees say, can push that start past 10 s:
@@ -525,7 +529,7 @@ Each user message plays a script, picked by a word in it:
 | a relay turn | A client-composed turn (`client_composed: true` on the stdin line; `turn-start` then has `composed: true`) that asks to pass a message on `with SendMessage`, as Chat here writes one for a run's message box (SA-279). Checked before every other script. A SendMessage call with the agent id and the text the turn names; its result says the message was queued for the agent's next tool round when that `messageable agent` still runs (it goes in that agent's inbox), and is an error otherwise. Then a one-line reply. Noted as `relay`, with `to`, `message` and `delivered`. |
 | `behind a task notification` | Before the message, a turn of the stand-in's own for a background task that finished (SA-533): the notification's user record in the log and an `init`, with no replay, as Claude Code 2.1.357 does (`notified-turn-start`). It holds until the scenario releases it (see [The held reply](#the-held-reply)), and then the process exits with code 1 (`exit`), so the message never runs. |
 | `during a task notification` | The same kind of turn, with a Bash call in it that runs until the scenario releases it (SA-534). The message is taken in at the tool result, logged and replayed as in `long tool` (`joined-turn`, with `text`), one reply answers it, and one `result` ends the turn (`turn-end`). No turn starts for the message. |
-| anything else | A slow reply: 12 lines, one every 450 ms, streamed as `text_delta`s. With `slowly` in the message, one every 1.5 s (about 18 s in all), for a scenario with many steps to take while the reply runs. With `until released`, it holds after line 2 until the scenario releases it (see below). |
+| anything else | A slow reply: 12 lines, one every 450 ms, streamed as `text_delta`s. With `slowly` in the message, one every 1.5 s (about 18 s in all), for a scenario with many steps to take while the reply runs. With `quick reply`, one every 25 ms (0.3 s in all), for a scenario that only waits for the turn to end (see [Writing a scenario](#writing-a-scenario)). With `until released`, it holds after line 2 until the scenario releases it (see below). |
 
 ### The held reply
 
@@ -687,7 +691,8 @@ page alone cannot.
 Copilot CLI runs one process per message (`copilot --resume=<id> --output-format json --stream on`, the message on
 stdin), so the stand-in plays one turn and exits. It writes Copilot CLI's JSON lines to stdout and appends the same
 records, with the same `id`s, to the session's `events.jsonl` (shapes from `test/fixtures/copilot-stream/`, synthetic
-text). Every message streams the same 12-line reply as the stand-in claude; one containing the word `edit` first makes
+text). Every message streams the same 12-line reply as the stand-in claude, at its quick pace with `quick reply` in the
+message; one containing the word `edit` first makes
 an `apply_patch` call, which runs when the arguments allow writes (`--allow-tool=write` or `--allow-all-tools`) and is
 declined otherwise, as Copilot CLI declines what it cannot ask about. One containing the word `hold` waits 30 seconds
 before taking the message (no `user.message` yet), so a scenario can press Stop before copilot has it. With no
@@ -1481,6 +1486,9 @@ Throw to fail; `assert(ok, message)` is there for that. Things to know:
 - **Wait, do not sleep.** `waitFor(what, check, timeout)` polls; `waitEvent(s, id, name, match)` waits for the
   stand-in to record something. Events carry `i`, their position in the file, to order events from different
   processes (the chat and the terminal stub).
+- **Say `quick reply` when the scenario only waits for the turn to end.** The ordinary reply takes 5.4 s, so a scenario
+  about pickers, menus or start arguments sends `Say hello in Plan, quick reply.` and gets it in 0.3 s (SA-799). Leave it
+  out when anything is checked or done while the reply runs: streaming, Stop, queued messages, live notices, redraws.
 - **A new behaviour of the stand-in** goes in `stand-in-claude.mjs` as another script picked by a word in the message.
   Use real record shapes (from `docs/dev/claude-stream-json.md` or `test/fixtures/claude-stream/`) and synthetic text,
   never lines from a real log.

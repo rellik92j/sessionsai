@@ -80,6 +80,79 @@ test('other start failures are left as they are', async () => {
   assert.equal(updateMutexError('[error] Extension host terminated unexpectedly\n'), null);
 });
 
+// ---------- a failed start leaves no window (SA-799) ----------
+
+const { spawn } = require('node:child_process');
+
+/** A process that runs until it is ended, standing in for a VS Code window. */
+const running = () => spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+const ended = (proc) => (proc.exitCode !== null || proc.signalCode !== null ? Promise.resolve() : new Promise((r) => proc.once('exit', r)));
+/** What `readyPage` uses of Playwright's app: `close` ends the process, unless `stuck`. */
+const fakeApp = (proc, { stuck = false, page = { waitForSelector: async () => undefined } } = {}) => {
+  const app = {
+    closes: 0,
+    process: () => proc,
+    firstWindow: async () => {
+      if (page instanceof Error) throw page;
+      return page;
+    },
+    close: () => {
+      app.closes++;
+      if (stuck) return new Promise(() => undefined);
+      proc.kill();
+      return ended(proc);
+    },
+  };
+  return app;
+};
+
+test('a start that fails closes the window it opened, by force when it hangs, and no other', async () => {
+  const { readyPage } = await load();
+  const s = { userData: path.join(__dirname, 'no-such-user-data') };
+  const other = running();
+  const mine = [];
+  const app = (options) => {
+    mine.push(running());
+    return fakeApp(mine.at(-1), options);
+  };
+  try {
+    const noHost = { hostReady: async () => Promise.reject(new Error('no extension host')), closeIn: 200 };
+    const noWorkbench = { waitForSelector: async () => Promise.reject(new Error('no workbench')) };
+    for (const [options, message] of [
+      [{}, /no extension host/],
+      [{ stuck: true }, /no extension host/],
+      [{ page: noWorkbench }, /no workbench/],
+      [{ page: new Error('no window') }, /no window/],
+    ]) {
+      const a = app(options);
+      await assert.rejects(readyPage(a, s, noHost), message);
+      assert.equal(a.closes, 1);
+      await ended(a.process());
+    }
+    assert.equal(other.exitCode ?? other.signalCode, null, 'another process was ended');
+
+    // A start that works leaves its window open.
+    const good = app();
+    assert.ok(await readyPage(good, s, { hostReady: async () => undefined }));
+    assert.equal(good.closes, 0);
+    assert.equal(good.process().exitCode ?? good.process().signalCode, null);
+  } finally {
+    for (const p of [other, ...mine]) p.kill();
+  }
+});
+
+test('a window that has ended is not ended again: its process number may be another program by then', async () => {
+  const { killApp } = await load();
+  const other = running();
+  try {
+    killApp({ process: () => ({ pid: other.pid, exitCode: 0, signalCode: null, kill: () => other.kill() }) });
+    await new Promise((r) => setTimeout(r, 200));
+    assert.equal(other.exitCode ?? other.signalCode, null);
+  } finally {
+    other.kill();
+  }
+});
+
 // ---------- the test copy keeps off the user's real profile (SA-574) ----------
 
 const fs = require('node:fs');

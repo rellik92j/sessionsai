@@ -13,7 +13,7 @@
 import { existsSync, readdirSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { OUT, events, failureReporter, hideSandbox, killApp, launch, makeSandbox, realProfileCheck, recordToasts, removeSandbox, resetOut, resetWorkbench, seededFiles, sessionIdFor, versionRefusal, within } from './harness.mjs';
+import { OUT, closeApp, events, failureReporter, hideSandbox, launch, makeSandbox, realProfileCheck, recordToasts, removeSandbox, resetOut, resetWorkbench, seededFiles, sessionIdFor, versionRefusal, within } from './harness.mjs';
 
 const SCENARIO_TIMEOUT_MS = 90_000;
 const RESET_TIMEOUT_MS = 20_000;
@@ -139,9 +139,7 @@ async function openWindow() {
 
 /** Closes a window, by force when it has not closed in 20 s, and checks what it left on the user's real profile. */
 async function closeWindow({ app, checkRealProfile }) {
-  const closed = app.close().catch(() => undefined);
-  const timedOut = await Promise.race([closed.then(() => false), new Promise((r) => setTimeout(() => r(true), 20_000))]);
-  if (timedOut) killApp(app);
+  await closeApp(app);
   const { error, note } = checkRealProfile();
   profileChecks.push(error);
   if (note) console.log(`     note: ${note}`);

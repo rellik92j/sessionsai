@@ -423,6 +423,7 @@ export async function vscodeExecutable() {
 /**
  * Starts the isolated VS Code on the sandbox's work folder and waits for the workbench. `args` adds command-line
  * switches; the screenshot script (docs/dev/screenshots.md) passes `--force-device-scale-factor`, the scenarios none.
+ * A start that fails closes the window it opened (readyPage); Playwright ends one it could not connect to itself.
  */
 export async function launch(s, { args = [] } = {}) {
   const { _electron } = await import('playwright-core');
@@ -447,19 +448,35 @@ export async function launch(s, { args = [] } = {}) {
     env: vscodeEnv(s),
     timeout: 90_000,
   });
+  return { app, page: await readyPage(app, s) };
+}
+
+/**
+ * The first window of `app`, once its workbench is drawn and its extension host has started. When either does not come,
+ * nobody else has the handle, so `app` is closed before the error goes on: the window stayed open otherwise (SA-799).
+ */
+export async function readyPage(app, s, { hostReady = waitForExtensionHost, closeIn } = {}) {
   let page;
   try {
     page = await app.firstWindow();
+    await page.waitForSelector('.monaco-workbench', { timeout: 90_000 });
+    await hostReady(s);
+    return page;
   } catch (err) {
     // VS Code logs the mutex wait to main.log only, not to its stdout or stderr.
-    const why = updateMutexError(mainLogs(s.userData));
-    if (!why) throw err;
-    await app.close().catch(() => undefined);
-    throw new Error(why);
+    const why = page ? null : updateMutexError(mainLogs(s.userData));
+    await closeApp(app, closeIn);
+    throw why ? new Error(why) : err;
   }
-  await page.waitForSelector('.monaco-workbench', { timeout: 90_000 });
-  await waitForExtensionHost(s);
-  return { app, page };
+}
+
+/** Closes a VS Code this run started, by force (killApp) when it has not closed in `ms`. */
+export async function closeApp(app, ms = 20_000) {
+  let timer;
+  const closed = app.close().then(() => true, () => false);
+  const done = await Promise.race([closed, new Promise((r) => (timer = setTimeout(() => r(false), ms)))]);
+  clearTimeout(timer);
+  if (!done) killApp(app);
 }
 
 /**
@@ -469,7 +486,8 @@ export async function launch(s, { args = [] } = {}) {
  */
 export function killApp(app) {
   const proc = app.process();
-  if (!proc?.pid) return;
+  // One that has ended is left alone: Windows may have given its number to another program since.
+  if (!proc?.pid || proc.exitCode !== null || proc.signalCode !== null) return;
   if (process.platform !== 'win32') return void proc.kill('SIGKILL');
   try {
     execFileSync('taskkill', ['/PID', String(proc.pid), '/T', '/F'], { stdio: 'ignore', timeout: 20_000 });
