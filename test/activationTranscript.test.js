@@ -92,6 +92,65 @@ test('subagent runs render as their own collapsible speakers in the transcript',
   }
 });
 
+test('with a transcript open, a change to the main log reads no subagent log again, and a changed one is read once (SA-751)', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-subagent-reads-'));
+  const projectsDir = path.join(root, 'claude');
+  const ID = '9b9b9b9b-1111-4222-8333-944455556666';
+  const fsp = require('fs/promises');
+  const realReadFile = fsp.readFile;
+  try {
+    fs.cpSync(path.join(__dirname, 'fixtures', 'claude-subagents'), projectsDir, { recursive: true });
+    relocate(projectsDir, 'C:\\repo', path.join(root, 'repo'));
+    const state = {
+      projectsDir,
+      config: { copilotDir: path.join(root, 'none'), vscodeUserDir: path.join(root, 'none') },
+      providers: {},
+      commands: {},
+      panels: [],
+      panelPosts: [],
+      errors: [],
+      terminals: [],
+      infos: [],
+    };
+    const reads = [];
+    fsp.readFile = function (f, ...rest) {
+      if (/^agent-.*\.jsonl$/.test(path.basename(String(f)))) {
+        reads.push(path.basename(String(f)));
+      }
+      return realReadFile.call(this, f, ...rest);
+    };
+    await activateWithSidebar(state);
+    await state.commands['claudeSessions.openTranscript']({ sessionKey: `claude:${ID}` });
+    assert.match(state.panels[0].webview.html, /SA-1 is done up to the merge/);
+    const names = ['5e1f0c2a-1111-4222-8333-944455556666', '7a7a7a7a-1111-4222-8333-944455556666', ID]
+      .map((id) => path.join(projectsDir, 'C--repo', id, 'subagents'))
+      .flatMap((dir) => (fs.existsSync(dir) ? fs.readdirSync(dir) : []))
+      .filter((n) => n.endsWith('.jsonl'));
+    assert.ok(names.length > 3);
+    assert.deepEqual(reads.splice(0).sort(), names.sort(), 'the sidebar and the transcript read each once between them');
+
+    const log = path.join(projectsDir, 'C--repo', `${ID}.jsonl`);
+    const sub = path.join(projectsDir, 'C--repo', ID, 'subagents');
+    const sessionWatcher = state.watchers.find((w) => w.pattern.pattern === '*/*.jsonl');
+    const promptArrives = async (text, uuid) => {
+      fs.appendFileSync(log, JSON.stringify({ type: 'user', sessionId: ID, isSidechain: false, uuid, timestamp: '2026-11-30T10:00:00.000Z', message: { role: 'user', content: text } }) + '\n');
+      sessionWatcher.change.forEach((f) => f());
+      await waitFor(() => state.panelPosts.some((m) => m.type === 'update' && JSON.stringify(m).includes(text)), 'the tab to show the new prompt');
+    };
+    await promptArrives('And the next one?', 'e0000000-0000-4000-8000-000000000001');
+    assert.deepEqual(reads, []);
+
+    const changed = fs.readdirSync(sub).find((n) => n.endsWith('.jsonl'));
+    fs.appendFileSync(path.join(sub, changed), '{"type":"custom-title","customTitle":"x"}\n');
+    await promptArrives('And the last one?', 'e0000000-0000-4000-8000-000000000002');
+    assert.deepEqual(reads, [changed]);
+    assert.deepEqual(state.errors, []);
+  } finally {
+    fsp.readFile = realReadFile;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("a subagent's full run opens from the transcript as a read-only transcript of its own log", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-subagent-run-'));
   const projectsDir = path.join(root, 'claude');

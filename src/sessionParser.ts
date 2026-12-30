@@ -2,13 +2,13 @@
 // No VS Code imports here so it can be unit-tested with plain Node.
 
 import { fileAccess, filePathOf, isCommitCommand, isShellTool, SkillCalls } from './tools';
-import { RequestCost, UsageCollector, UsageSummary } from './usage';
+import { LoggedRequest, RequestCost, UsageCollector, UsageSummary } from './usage';
 import { answerLoggedAsk, ASK_TOOL_NAME, LoggedAsk, loggedAsk } from './loggedQuestions';
 import { LoggedPlan, loggedPlan, PLAN_TOOL_NAME, settleLoggedPlan } from './loggedPlans';
 import { denialNote, isUserDenial } from './denyMessages';
 import { HookRun, loggedStartHook } from './loggedHooks';
 import { IdeContext, ideContextPlaceholder, splitIdeContext } from './editorContext';
-import { VaultCalls, VaultWork } from './vaultWork';
+import { VaultCall, vaultCall, VaultCalls, vaultToolName, VaultWork } from './vaultWork';
 
 export type TitleSource = 'custom' | 'ai' | 'prompt' | 'command' | 'none';
 
@@ -985,14 +985,15 @@ export function* numberedRecords(text: string): Generator<{ record: any; line: n
 
 /**
  * Extracts summary metadata for one session log. `subagentLogs` are the logs of its subagents
- * (`<sessionId>/subagents/*.jsonl`), which only add to its usage; one whose records name another session is skipped.
+ * (`<sessionId>/subagents/*.jsonl`), as text or already read (`readSubagentLog`). They add to its usage, vault work and
+ * search text; one whose records name another session is skipped.
  */
 export function parseSession(
   text: string,
   filePath: string,
   projectDir: string,
   id: string,
-  subagentLogs: string[] = [],
+  subagentLogs: readonly (string | SubagentLog)[] = [],
 ): SessionInfo {
   const info: SessionInfo = {
     id,
@@ -1293,33 +1294,13 @@ export function parseSession(
   }
   owner = undefined;
 
-  for (const log of subagentLogs) {
-    // A log whose records name another session is not this session's, as in the transcript: it adds nothing here.
-    // One whose records name no session is still counted.
-    const run = parseSubagentRun(log);
-    if (run.sessionId && run.sessionId !== id) {
-      continue;
-    }
-    // The run's own agent vault writes, under its agent id: a worker's claim is usually here, not in the main thread.
-    const runId = run.agentId;
-    for (const r of records(log)) {
-      if (r?.type === 'assistant') {
-        usage.add(r, true);
-      }
-      if (runId && (r?.type === 'assistant' || r?.type === 'user') && Array.isArray(r.message?.content)) {
-        for (const p of r.message.content) {
-          if (p?.type === 'tool_use' && r.type === 'assistant') {
-            vaultCalls.call(p, parseTime(r.timestamp), runId);
-          } else if (p?.type === 'tool_result' && r.type === 'user') {
-            vaultCalls.result(p);
-          }
-        }
-      }
-    }
+  for (const l of subagentLogs) {
+    const log = typeof l === 'string' ? readSubagentLog(Buffer.from(l)) : l;
     // The transcript shows each subagent's reply, so a search for it should find the session.
-    if (run.reply) {
-      owner = run.agentId ? subagentOwners.get(run.agentId) : undefined;
-      search(run.reply);
+    const reply = addSubagentLog(log, id, usage, vaultCalls) ? subagentRun(log).reply : undefined;
+    if (reply) {
+      owner = log.agentId ? subagentOwners.get(log.agentId) : undefined;
+      search(reply);
     }
   }
   owner = undefined;
@@ -1539,68 +1520,117 @@ export function truncate(text: string, max = MAX_TOOL_TEXT): string {
 const str = (v: unknown): string | undefined => (typeof v === 'string' && v.trim() ? v : undefined);
 
 /**
- * Reads one subagent log and its meta file (JSON text, if any) into the prompt it was given and the reply it sent
- * back. The reply is its SubagentHandback message, or else the text of its last message.
+ * What one subagent's log says, without its meta file: enough to work out its run and what it adds to its session's
+ * figures, so the log need not be read again until it changes (subagentLogs.ts). Its requests and vault calls are kept
+ * one by one, not added up, since the main log or another subagent's log can hold the same ones.
  */
-export function parseSubagentRun(log: string, metaText?: string): SubagentRun {
-  let meta: any;
-  try {
-    meta = metaText ? JSON.parse(metaText) : undefined;
-  } catch {
-    // A meta file being written, or a shape we don't know; the log alone still gives prompt and reply.
-  }
-  const run: SubagentRun = {};
-  if (meta && typeof meta === 'object') {
-    run.toolUseId = str(meta.toolUseId);
-    run.agentType = str(meta.agentType);
-    run.isBuiltIn = typeof meta.isBuiltIn === 'boolean' ? meta.isBuiltIn : undefined;
-    run.description = str(meta.description);
-    if (meta.requestShape === 'background' || meta.requestShape === 'foreground') {
-      run.background = meta.requestShape === 'background';
+export interface SubagentLog {
+  /** From the first record that says so, as is `sessionId`. */
+  agentId?: string;
+  sessionId?: string;
+  prompt?: string;
+  /** Its SubagentHandback message. */
+  handback?: string;
+  /** The text of its last message, when it did not hand back. */
+  lastText?: string;
+  /** When it handed back or, before that, wrote its last text. */
+  timestamp?: string;
+  /** The log's last word is Claude Code's stop row: nothing the run wrote came after it. */
+  stoppedRow: boolean;
+  requests: LoggedRequest[];
+  /** Its agent vault calls and their results, in order. */
+  vault: ({ call: VaultCall } | { result: string; ok: boolean })[];
+}
+
+const REPLY_TYPE = Buffer.from('"assistant"');
+const TYPE_KEY = Buffer.from('"type"');
+const NEWLINE = 0x0a;
+const COLON = 0x3a;
+
+/**
+ * Where the next `"type":"assistant"` is, from `from` on, or -1. Any spacing counts. Text a record holds cannot match,
+ * since a quote inside it is escaped.
+ */
+function nextReply(bytes: Buffer, from: number): number {
+  const skipSpace = (i: number) => {
+    while (bytes[i] === 0x20 || bytes[i] === 0x09) {
+      i--;
+    }
+    return i;
+  };
+  for (let at = bytes.indexOf(REPLY_TYPE, from); at >= 0; at = bytes.indexOf(REPLY_TYPE, at + REPLY_TYPE.length)) {
+    const colon = skipSpace(at - 1);
+    if (bytes[colon] === COLON) {
+      const key = skipSpace(colon - 1) + 1;
+      if (key >= TYPE_KEY.length && TYPE_KEY.equals(bytes.subarray(key - TYPE_KEY.length, key))) {
+        return at;
+      }
     }
   }
-  let handback: string | undefined;
+  return -1;
+}
+
+/** The record in one line of a log's bytes; undefined for a blank or unparseable one. */
+function recordAt(bytes: Buffer, start: number, end: number): any {
+  const line = bytes.toString('utf8', start, end).trim();
+  if (!line) {
+    return undefined;
+  }
+  try {
+    return JSON.parse(line);
+  } catch {
+    // A partially written last line (the run still going) or a corrupt one; skip it.
+    return undefined;
+  }
+}
+
+/** The text of a user record that is a prompt, not a tool's result; '' for none. */
+function promptText(content: unknown): string {
+  const raw =
+    typeof content === 'string'
+      ? content
+      : Array.isArray(content) && !content.some((p) => p?.type === 'tool_result')
+        ? content.filter((p) => p?.type === 'text' && typeof p.text === 'string').map((p) => p.text).join('\n')
+        : '';
+  return raw.replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, '').trim();
+}
+
+/**
+ * Reads one subagent log. Most of its bytes are tool results and copies of requests, which nothing here needs, so only
+ * these lines are decoded and parsed: every line until the ids and the prompt are known, the replies, the results of
+ * the calls it asks for (`awaitResult`: its agent vault calls), and what follows the last reply (for the stop row).
+ */
+export function readSubagentLog(bytes: Buffer): SubagentLog {
+  const log: SubagentLog = { stoppedRow: false, requests: [], vault: [] };
+  const usage = new UsageCollector();
+  /** Calls whose result is asked for and has not come: what a line holding it must contain, and what takes it. */
+  const waiting = new Map<string, { inLine: Buffer; take: (result: any) => void }>();
+  /** Has the line with the call's `tool_result` read too, and gives `take` that part of it. */
+  const awaitResult = (callId: string, take: (result: any) => void) => {
+    waiting.set(callId, { inLine: Buffer.from(JSON.stringify(callId)), take });
+  };
   let lastId: unknown;
   let lastText: string[] = [];
-  /** The log's last word is Claude Code's stop row: nothing the run wrote came after it. */
-  let stoppedRow = false;
-  for (const r of records(log)) {
-    if (!r || typeof r !== 'object') {
-      continue;
-    }
-    run.agentId ??= str(r.agentId);
-    run.sessionId ??= str(r.sessionId);
-    if (isUserInterrupt(r)) {
-      stoppedRow = true;
-      continue;
-    }
-    if (r.type === 'assistant') {
-      stoppedRow = false;
-    }
-    if (r.type === 'user' && run.prompt === undefined && !r.isMeta) {
-      const content = r.message?.content;
-      const raw =
-        typeof content === 'string'
-          ? content
-          : Array.isArray(content) && !content.some((p) => p?.type === 'tool_result')
-            ? content.filter((p) => p?.type === 'text' && typeof p.text === 'string').map((p) => p.text).join('\n')
-            : '';
-      const prompt = raw.replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, '').trim();
-      if (prompt) {
-        run.prompt = prompt;
-      }
-      continue;
-    }
-    if (r.type !== 'assistant' || !Array.isArray(r.message?.content)) {
-      continue;
+
+  const reply = (r: any) => {
+    usage.add(r, true);
+    if (!Array.isArray(r.message?.content)) {
+      return;
     }
     const texts: string[] = [];
     for (const p of r.message.content) {
       if (p?.type === 'text' && typeof p.text === 'string' && p.text.trim()) {
         texts.push(p.text);
-      } else if (p?.type === 'tool_use' && p.name === 'SubagentHandback' && typeof p.input?.message === 'string') {
-        handback = p.input.message;
-        run.timestamp = str(r.timestamp) ?? run.timestamp;
+      } else if (p?.type === 'tool_use') {
+        if (p.name === 'SubagentHandback' && typeof p.input?.message === 'string') {
+          log.handback = p.input.message;
+          log.timestamp = str(r.timestamp) ?? log.timestamp;
+        }
+        const call = vaultCall(p.id, vaultToolName(p.name), p.input, parseTime(r.timestamp));
+        if (call) {
+          log.vault.push({ call });
+          awaitResult(call.id, (result) => log.vault.push({ result: call.id, ok: !result.is_error }));
+        }
       }
     }
     if (texts.length) {
@@ -1608,22 +1638,152 @@ export function parseSubagentRun(log: string, metaText?: string): SubagentRun {
       const id = r.message.id ?? r.uuid;
       lastText = id !== undefined && id === lastId ? [...lastText, ...texts] : texts;
       lastId = id;
-      if (handback === undefined) {
-        run.timestamp = str(r.timestamp) ?? run.timestamp;
+      if (log.handback === undefined) {
+        log.timestamp = str(r.timestamp) ?? log.timestamp;
       }
     }
+  };
+  const user = (r: any) => {
+    const content = r.message?.content;
+    if (waiting.size && Array.isArray(content)) {
+      for (const p of content) {
+        const call = p?.type === 'tool_result' ? waiting.get(p.tool_use_id) : undefined;
+        if (call) {
+          waiting.delete(p.tool_use_id);
+          call.take(p);
+        }
+      }
+    }
+    if (log.prompt === undefined && !r.isMeta && !isUserInterrupt(r)) {
+      log.prompt = promptText(content) || undefined;
+    }
+  };
+
+  const lineEnd = (start: number) => {
+    const end = bytes.indexOf(NEWLINE, start);
+    return end < 0 ? bytes.length : end;
+  };
+  /** Where the lines after the last reply start. */
+  let tail = 0;
+  let next = nextReply(bytes, 0);
+  for (let start = 0, end: number; start < bytes.length; start = end + 1) {
+    end = lineEnd(start);
+    const isReply = next >= 0 && next < end;
+    if (isReply) {
+      next = nextReply(bytes, end);
+    }
+    const known = log.agentId !== undefined && log.sessionId !== undefined && log.prompt !== undefined;
+    if (known && !isReply && ![...waiting.values()].some((call) => bytes.subarray(start, end).includes(call.inLine))) {
+      continue;
+    }
+    const r = recordAt(bytes, start, end);
+    if (!r || typeof r !== 'object') {
+      continue;
+    }
+    log.agentId ??= str(r.agentId);
+    log.sessionId ??= str(r.sessionId);
+    if (r.type === 'assistant') {
+      tail = end + 1;
+      reply(r);
+    } else if (r.type === 'user') {
+      user(r);
+    }
   }
-  // Stopped before it handed back: what it last wrote was not a reply. A meta file that says it finished, written after
-  // a resumed run ended, outweighs a stop row from before.
-  const stopped = handback === undefined && ((meta?.stoppedByUser === true && meta?.finished !== true) || stoppedRow);
-  if (stopped) {
+  for (let start = tail, end: number; start < bytes.length && !log.stoppedRow; start = end + 1) {
+    end = lineEnd(start);
+    log.stoppedRow = isUserInterrupt(recordAt(bytes, start, end));
+  }
+  if (log.handback === undefined && lastText.length) {
+    log.lastText = lastText.join('\n\n');
+  }
+  log.requests = usage.added();
+  return log;
+}
+
+/** What a subagent's meta file (`agent-<id>.meta.json`) says of its run. */
+export interface SubagentMeta {
+  /** The agent id of the run that started it: '' for one the main session started, or when the file is not JSON. */
+  parent: string;
+  /** What it gives the run; none when the file is not JSON. */
+  run?: Pick<SubagentRun, 'toolUseId' | 'agentType' | 'isBuiltIn' | 'description' | 'background'>;
+  /** Stopped by the user, and not said to have finished since. */
+  stopped: boolean;
+}
+
+export function parseSubagentMeta(text: string): SubagentMeta {
+  let meta: any;
+  try {
+    meta = JSON.parse(text);
+  } catch {
+    // A meta file being written: the log alone still gives prompt and reply.
+  }
+  if (!meta || typeof meta !== 'object') {
+    return { parent: '', stopped: false };
+  }
+  return {
+    parent: typeof meta.parentAgentId === 'string' ? meta.parentAgentId : '',
+    run: {
+      toolUseId: str(meta.toolUseId),
+      agentType: str(meta.agentType),
+      isBuiltIn: typeof meta.isBuiltIn === 'boolean' ? meta.isBuiltIn : undefined,
+      description: str(meta.description),
+      ...(meta.requestShape === 'background' || meta.requestShape === 'foreground' ? { background: meta.requestShape === 'background' } : {}),
+    },
+    // A meta file that says it finished, written after a resumed run ended, outweighs a stop from before.
+    stopped: meta.stoppedByUser === true && meta.finished !== true,
+  };
+}
+
+/**
+ * One subagent's run, from its log and its meta file, if it has one: the prompt it was given and the reply it sent back.
+ * The reply is its SubagentHandback message, or else the text of its last message. A new object each time.
+ */
+export function subagentRun(log: SubagentLog, meta?: SubagentMeta): SubagentRun {
+  const run: SubagentRun = { ...meta?.run };
+  for (const key of ['agentId', 'sessionId', 'prompt', 'timestamp'] as const) {
+    if (log[key] !== undefined) {
+      run[key] = log[key];
+    }
+  }
+  // Stopped before it handed back: what it last wrote was not a reply.
+  if (log.handback === undefined && (meta?.stopped || log.stoppedRow)) {
     run.stopped = true;
   }
-  const reply = handback ?? (stopped ? '' : lastText.join('\n\n'));
-  if (reply.trim()) {
+  const reply = log.handback ?? (run.stopped ? undefined : log.lastText);
+  if (reply?.trim()) {
     run.reply = reply;
   }
   return run;
+}
+
+/** `subagentRun` from the text of a subagent's log and of its meta file, if any. */
+export function parseSubagentRun(log: string, metaText?: string): SubagentRun {
+  return subagentRun(readSubagentLog(Buffer.from(log)), metaText === undefined ? undefined : parseSubagentMeta(metaText));
+}
+
+/**
+ * Adds one of a session's subagent logs to its usage and vault work, as reading the log's lines after the main log's
+ * would. False, with nothing added, for a log whose records name another session: as in the transcript, it is not this
+ * session's. One whose records name no session is still counted.
+ */
+function addSubagentLog(log: SubagentLog, sessionId: string, usage: UsageCollector, vaultCalls: VaultCalls): boolean {
+  if (log.sessionId && log.sessionId !== sessionId) {
+    return false;
+  }
+  for (const req of log.requests) {
+    usage.addRequest(req, true);
+  }
+  // The run's own agent vault writes, under its agent id: a worker's claim is usually here, not in the main thread.
+  if (log.agentId) {
+    for (const v of log.vault) {
+      if ('call' in v) {
+        vaultCalls.wait(v.call, log.agentId);
+      } else {
+        vaultCalls.settle(v.result, v.ok);
+      }
+    }
+  }
+  return true;
 }
 
 const AGENT_ID = /\bagentId: ([\w-]+)/;

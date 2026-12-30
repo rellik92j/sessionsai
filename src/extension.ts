@@ -118,9 +118,9 @@ const LIVE_POLL_MS = 10_000;
 const LOG_RELOAD_DELAY_MS = 1500;
 /**
  * The longest a changed log waits for that quiet. One timer serves every session, so without a limit a single busy one
- * would keep all the others from being brought up to date. A pass checks every log and parses the changed ones again:
- * about 30 ms with 273 sessions and nothing changed, and 445 ms once to parse those that had. At most one every 5 s keeps
- * even that under a tenth of the time.
+ * would keep all the others from being brought up to date. A pass checks every log and parses the changed ones again, a
+ * session's main log and its subagents' each by itself (subagentLogs.ts). A main log takes up to about 0.8 s, so at most
+ * one pass every 5 s.
  */
 const LOG_RELOAD_MAX_WAIT_MS = 5000;
 /** Where the plan usage limits a chat last read are kept (globalState), so every window and the next start show them. */
