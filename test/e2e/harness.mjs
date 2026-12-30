@@ -264,7 +264,8 @@ export function vscodeEnv(s) {
   for (const [k, v] of Object.entries(process.env)) {
     // COPILOT_CUSTOM_INSTRUCTIONS_DIRS is the developer's own Copilot CLI instructions, which a scenario checks the
     // extension's go after (SA-523). The two folders are set below, and Windows would keep one in another letter case.
-    if (!/^(VSCODE_|ELECTRON_|(COPILOT_CUSTOM_INSTRUCTIONS_DIRS|COPILOT_HOME|XDG_STATE_HOME)$)/i.test(k)) env[k] = v;
+    // The last one Claude Code sets for the commands it runs, and a VS Code that a person starts doesn't have it.
+    if (!/^(VSCODE_|ELECTRON_|(COPILOT_CUSTOM_INSTRUCTIONS_DIRS|COPILOT_HOME|XDG_STATE_HOME|NoDefaultCurrentDirectoryInExePath)$)/i.test(k)) env[k] = v;
   }
   return {
     ...env,

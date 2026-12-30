@@ -60,7 +60,7 @@ export function copilotModeArgs(mode: CopilotMode): string[] {
 /**
  * Whether `v` can go on a command line as `--model=<v>`: letters, digits, `.`, `_` and `-`, starting with a letter or
  * digit, at most 100 characters. Copilot CLI's model ids (`gpt-6.2-sol`, `claude-sonnet-5.5`, `auto`) all fit. A turn
- * runs through cmd.exe when copilot is an npm .cmd shim, so anything else (a space, `&`, `"`, `%`, `^`) is never passed.
+ * runs through cmd.exe when copilot is a .cmd script that isn't npm's, so anything else (a space, `&`, `"`, `%`, `^`) is never passed.
  */
 export const isCopilotModel = (v: unknown): v is string => typeof v === 'string' && /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/.test(v);
 
@@ -166,7 +166,7 @@ export function copilotChatArgs(sessionId: string | undefined, mode: CopilotMode
 
 /**
  * The command line of Continue in terminal for a Copilot CLI session (SA-335): `--resume <id>`, then `--model <model>`
- * when the tab has one picked. An npm .cmd shim runs the terminal's process through cmd.exe too, so a model
+ * when the tab has one picked. A .cmd script runs the terminal's process through cmd.exe too, so a model
  * isCopilotModel refuses is left out and the terminal starts on Copilot CLI's own model; none (Default) passes none.
  */
 export function copilotTerminalArgs(sessionId: string, model?: string): string[] {
@@ -461,8 +461,9 @@ export const COPILOT_EXECUTABLE: ExecutableSpec = {
   tool: 'GitHub Copilot CLI',
   setting: 'claudeSessions.copilotCommand',
   extraDirs: [],
-  // npm installs Copilot CLI as a .cmd shim on Windows. The chat passes it only fixed flags and the session id, and
-  // the message on stdin, so cmd.exe has nothing to rewrite; Stop kills the whole process tree.
+  // npm installs Copilot CLI as a .cmd shim on Windows. The chat starts what npm's names itself (shimProgram). Any other
+  // runs through cmd.exe: it gets only fixed flags and the session id, and the message on stdin, so cmd.exe has nothing
+  // to rewrite, and Stop kills the whole process tree.
   shims: 'shell',
 };
 
@@ -847,13 +848,23 @@ export class CopilotLive extends LiveChat {
 
 /** What a process starting now gets besides the chat's own arguments (CopilotChatOptions.startWith). */
 export interface CopilotStart {
-  /** Arguments that go first. */
+  /** Arguments that go first, after the program's own (CopilotProgram). */
   args: string[];
   /** Variables for its environment, each in place of the one it would inherit. */
   env?: Readonly<Record<string, string>>;
 }
 
-/** One turn's process; `shell` when the executable is a Windows script shim, `env` as in CopilotStart. */
+/**
+ * Where copilot is: the program, the arguments that go before any other (the file node runs, for npm's shim), and `shell`
+ * when it is a Windows script that runs through cmd.exe.
+ */
+export interface CopilotProgram {
+  exe: string;
+  args?: string[];
+  shell?: boolean;
+}
+
+/** One turn's process; `shell` as in CopilotProgram, `env` as in CopilotStart. */
 export type CopilotSpawner = (
   exe: string,
   args: string[],
@@ -871,8 +882,8 @@ export interface CopilotChatOptions {
   sessionId?: string;
   /** A new session's first turn named the session it started, and the session took its message (SA-336). */
   onSessionId?: (sessionId: string) => void;
-  /** Where to start a turn's process: the executable, the session's folder, whether it is a shim; or why it cannot. */
-  launch: () => { exe: string; cwd?: string; shell?: boolean } | { error: string };
+  /** Where to start a turn's process: the program and the session's folder; or why it cannot. */
+  launch: () => (CopilotProgram & { cwd?: string }) | { error: string };
   mode: CopilotMode;
   /** The model each turn passes as `--model`; none leaves it to Copilot CLI. */
   model?: string;
@@ -1605,7 +1616,7 @@ export class CopilotChat implements SessionChat {
     const text = this.queue.shift()!;
     this.beginTurn(text);
     const lead = this.lead(!!where.shell);
-    const args = [...lead.args, ...copilotChatArgs(this.sessionId, this.mode, this.turnModel, this.turnEffort)];
+    const args = [...(where.args ?? []), ...lead.args, ...copilotChatArgs(this.sessionId, this.mode, this.turnModel, this.turnEffort)];
     this.opts.log(`Starting: ${where.exe} ${args.join(' ')}${where.cwd ? ` (in ${where.cwd})` : ''}${where.shell ? ' through cmd.exe' : ''}`);
     let child: ChatChild;
     try {
@@ -1972,7 +1983,7 @@ export class CopilotChat implements SessionChat {
       return;
     }
     const lead = this.lead(!!where.shell);
-    const args = [...lead.args, ...RUNTIME_ARGS];
+    const args = [...(where.args ?? []), ...lead.args, ...RUNTIME_ARGS];
     this.opts.log(`Starting the runtime: ${where.exe} ${args.join(' ')}${where.cwd ? ` (in ${where.cwd})` : ''}${where.shell ? ' through cmd.exe' : ''}`);
     let child: ChatChild;
     try {

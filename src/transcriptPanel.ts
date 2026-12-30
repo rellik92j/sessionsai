@@ -73,6 +73,7 @@ import { EditorTracker } from './editorTracker';
 import {
   COPILOT_EFFORTS,
   COPILOT_EXECUTABLE,
+  type CopilotProgram,
   CopilotChat,
   CopilotLive,
   DEFAULT_COPILOT_MODE,
@@ -149,7 +150,8 @@ import { renderStartHooks } from './loggedHooks';
 import { renderMarkdown, renderVaultMarkdown } from './markdown';
 import { projectName, projectPath, SessionModel } from './model';
 import { PermissionDiffs } from './permissionDiff';
-import { runGit } from './programs';
+import { runGit, thisComputer } from './programs';
+import { NPM_PACKAGES, SCRIPT_ENV, shimProgram } from './terminalCommand';
 import { diffFile } from './proposedEdit';
 import { type MenuView, showFrom } from './rowPickers';
 import { AutoOnlyState, autoOnlyHolds, imagesLabel, LoggedImage, LOGGED_IMAGE_TYPES, parseTranscript, SessionInfo, SubagentRun, TranscriptEntry, TranscriptPart, TurnStats } from './sessionParser';
@@ -5884,12 +5886,13 @@ function usageCheckLaunch(): { exe: string } | { error: string } {
 }
 
 function resolveEnv() {
-  return {
-    platform: process.platform,
-    pathEnv: process.env.PATH ?? process.env.Path ?? '',
-    home: os.homedir(),
-    isFile: (p: string) => !!statSync(p, { throwIfNoEntry: false })?.isFile(),
-  };
+  return { ...thisComputer(), home: os.homedir() };
+}
+
+/** `found` (resolveExecutable) as it is started: npm's shim for Copilot CLI is left out, and node runs the file it names. */
+function copilotProgram(found: { exe: string; shell?: boolean }): CopilotProgram {
+  const program = found.shell ? shimProgram(found.exe, thisComputer(), NPM_PACKAGES.copilot) : undefined;
+  return program ? { exe: program[0], args: program.slice(1) } : { exe: found.exe, shell: found.shell };
 }
 
 /**
@@ -5922,15 +5925,16 @@ function e2eSkillsClock(): (() => number) | undefined {
 }
 
 /**
- * Starts one Copilot CLI turn: copilot.exe without a shell, or an npm .cmd shim through cmd.exe (its arguments are
- * fixed flags and the session id; the message goes on stdin). Stop kills the whole process tree (taskkill /T on
+ * Starts one Copilot CLI turn: copilot.exe, or node for npm's shim, without a shell, or another script through cmd.exe
+ * with SCRIPT_ENV (its arguments are fixed flags and the session id; the message goes on stdin). Stop kills the whole
+ * process tree (taskkill /T on
  * Windows, the turn's own process group on macOS and Linux), so a shim's copilot and the commands it runs go with it.
  * The folder goes through launchFolder here, as in spawnChat. `extra` holds variables to set in the environment it
  * inherits, whatever they were there (SA-523); without it the environment is inherited unchanged.
  */
 function spawnCopilot(exe: string, args: string[], cwd: string | undefined, shell: boolean, extra?: Readonly<Record<string, string>>): ChatChild {
   cwd = cwd && launchFolder(cwd);
-  const env = extra && withEnv(process.env, extra);
+  const env = extra || shell ? withEnv(process.env, { ...extra, ...(shell ? SCRIPT_ENV : {}) }) : undefined;
   const standIn = e2eEnv(COPILOT_STAND_IN_ENV);
   const child =
     standIn && exe === standIn
@@ -5954,28 +5958,28 @@ function spawnCopilot(exe: string, args: string[], cwd: string | undefined, shel
  * SA-334: where `copilot help config` runs, which lists the models the picker offers: the copilot a turn would run (the
  * stand-in under the e2e tests), without a folder of its own. Or why there is none.
  */
-function copilotModelsLaunch(): { exe: string; shell?: boolean } | { error: string } {
+function copilotModelsLaunch(): CopilotProgram | { error: string } {
   const standIn = e2eEnv(COPILOT_STAND_IN_ENV);
   if (standIn) {
     return { exe: standIn };
   }
   const command = vscode.workspace.getConfiguration('claudeSessions').get<string>('copilotCommand', 'copilot') || 'copilot';
   const found = resolveExecutable(command, resolveEnv(), COPILOT_EXECUTABLE);
-  return 'error' in found ? found : { exe: found.exe, shell: found.shell };
+  return 'error' in found ? found : copilotProgram(found);
 }
 
 /** Runs `copilot help config` (readCopilotOutput), outside any folder. */
-function readCopilotHelpConfig(where: { exe: string; shell?: boolean }): Promise<string> {
+function readCopilotHelpConfig(where: CopilotProgram): Promise<string> {
   return readCopilotOutput(where, ['help', 'config'], os.tmpdir(), COPILOT_MODELS_TIMEOUT_MS, COPILOT_MODELS_MAX_BYTES);
 }
 
 /**
  * Runs copilot with `args` in `cwd` and resolves to what it printed, or rejects when it fails, exits other than 0 or
  * takes longer than `timeoutMs` (killed then, its whole tree as a turn's is). Output past `maxBytes` is not kept. Its
- * arguments are fixed ones of ours, so an npm .cmd shim runs through cmd.exe as a turn does. The commands it runs
+ * arguments are fixed ones of ours, so a script runs through cmd.exe as a turn does. The commands it runs
  * (`help config`, `skill list --json`) read no session and call no model.
  */
-function readCopilotOutput(where: { exe: string; shell?: boolean }, args: string[], cwd: string, timeoutMs: number, maxBytes: number): Promise<string> {
+function readCopilotOutput(where: CopilotProgram, args: string[], cwd: string, timeoutMs: number, maxBytes: number): Promise<string> {
   return new Promise((resolve, reject) => {
     const standIn = e2eEnv(COPILOT_STAND_IN_ENV);
     // stderr is not read, so it is not piped: a chatty one could fill the pipe and stall the read until the timeout.
@@ -5985,7 +5989,11 @@ function readCopilotOutput(where: { exe: string; shell?: boolean }, args: string
       child =
         standIn && where.exe === standIn
           ? spawn(process.execPath, [standIn, ...args], turnSpawnOptions({ ...options, shell: false, env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' } }))
-          : spawn(where.shell ? `"${where.exe}"` : where.exe, args, turnSpawnOptions({ ...options, shell: !!where.shell }));
+          : spawn(
+              where.shell ? `"${where.exe}"` : where.exe,
+              [...(where.args ?? []), ...args],
+              turnSpawnOptions({ ...options, shell: !!where.shell, ...(where.shell ? { env: withEnv(process.env, SCRIPT_ENV) } : {}) }),
+            );
     } catch (err) {
       reject(err as Error);
       return;
@@ -6017,8 +6025,8 @@ function readCopilotOutput(where: { exe: string; shell?: boolean }, args: string
   });
 }
 
-/** Where a Copilot CLI turn starts: copilot (an executable, or a .cmd shim) in the session's own folder, or why not. */
-function copilotLaunch(session: SessionInfo): { exe: string; cwd?: string; shell?: boolean } | { error: string } {
+/** Where a Copilot CLI turn starts: copilot in the session's own folder, or why not. */
+function copilotLaunch(session: SessionInfo): (CopilotProgram & { cwd?: string }) | { error: string } {
   const cwd = launchFolder(projectPath(session));
   if (!cwd || !existsSync(cwd)) {
     return {
@@ -6031,7 +6039,7 @@ function copilotLaunch(session: SessionInfo): { exe: string; cwd?: string; shell
   }
   const command = vscode.workspace.getConfiguration('claudeSessions').get<string>('copilotCommand', 'copilot') || 'copilot';
   const found = resolveExecutable(command, resolveEnv(), COPILOT_EXECUTABLE);
-  return 'error' in found ? found : { exe: found.exe, cwd, shell: found.shell };
+  return 'error' in found ? found : { ...copilotProgram(found), cwd };
 }
 
 /** The message that brings an open page from `blocks` to `parts` in place (see transcript.js; `fromLive`: tookLivePlace). */

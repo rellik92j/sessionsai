@@ -524,6 +524,8 @@ Which levels a model takes depends on the model, and **Auto** takes none. While 
 
 ### What it needs
 
-Chat here runs `copilot` (`copilot.exe` on Windows) from the PATH, or `claudeSessions.copilotCommand`. An npm `.cmd` shim is run through cmd.exe, which is safe here because the message is not on its command line.
+Chat here runs `copilot` (`copilot.exe` on Windows) from the PATH, or `claudeSessions.copilotCommand`. When npm installed Copilot CLI on Windows, `copilot` is a script, `copilot.cmd`: SessionsAI starts the program it names directly, here and in **Continue in terminal**. If your `terminal.integrated.env.windows` setting has a `PATH`, **Continue in terminal** runs the script instead, so that it finds the Node.js your terminals use. Any other `.cmd` or `.bat`, such as pnpm's, Volta's or one of your own, runs through cmd.exe. That is safe here because your message is not on its command line.
+
+Through a script that runs in cmd.exe, a command that Copilot runs in cmd.exe needs `.\` before the name of a script in the current folder: `.\build` rather than `build`. To avoid that, set `claudeSessions.copilotCommand` to the full path of `copilot.exe`.
 
 The same guards as for Claude Code apply: Chat here refuses while the session is open in one of SessionsAI's terminals, and asks first when something else wrote its log in the last few seconds.
