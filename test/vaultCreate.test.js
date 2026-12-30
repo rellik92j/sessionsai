@@ -7,6 +7,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const Module = require('module');
+require('./helpers/gitAnswers');
 const { connect } = require('./helpers/mcpClient');
 const { checkFolder, createVault, CreateError, emailProblem, gitSetup, keyProblem, nameProblem, PROTOCOL_TEMPLATE_PATH, startHistory, suggestKey } = require('../out/vaultCreate');
 const { requireOnOwnRepo } = require('../out/vaultGitEnv');

@@ -157,12 +157,19 @@ result. Resumed at turn 1's reply, Claude knew only turn 1.
   follows the new branch: Claude did not see the cut turns.
 - **With `--fork-session`** it writes a new session file with a new id. The kept records are copied in with their
   `uuid`s but the new `sessionId`, and the file's `derived-from` record names the original with `"via":"fork"`. The
-  `file-history-*` records were not copied, so a file rewind in the fork is not expected to work (not tried). The
+  `file-history-*` records were not copied here; `2.1.357` copies them, and a file rewind in the fork works. The
   original file is untouched. Copied assistant records keep their message ids and times too, so `repeatedRequests.ts`
   counts each request once when sessions are added together (SA-714). In 8 forks on this machine (2.1.296 to 2.1.337):
   the oldest had no `derived-from` record; one fork's copied records, `derived-from` ones included, still had the
   original's `sessionId`; and the fork's file was always the one made later. An `api-request` record is not always
   copied, so the send time worked out for a copied request can be later in the fork.
+- **The order in a fork's `derived-from` record** (confirmed on `2.1.357`, SA-734): the entries of the original's own
+  record, then the new `"via":"fork"` one, then others the new process adds. A fork C of B, itself a fork of A, lists A
+  and then B, so `sessionParser.ts` takes the last `fork` entry. A session made by `/clear` in a resumed fork is the
+  other way round, its own `clear` entry first and then the fork's, and is taken for a fork (SA-764).
+- **A log can hold more than one `derived-from` record of its own.** In all 20 such logs here a later one repeats the
+  earlier list, sometimes with more after it (`compact`), and one fork's second record names the same original as its
+  first. So the last record that names a fork counts; one that names none takes nothing away.
 
 **It only takes an entry on the live chain, so no branch can start inside a rewound cut** (SA-328, `2.1.340`,
 2026-12-09, set up as above). `RewindIndex` cuts a marker's whole `cutUuid` subtree without asking when each record was written, so
@@ -185,6 +192,9 @@ terminal's `/resume` picker was not driven.
 
 `--resume-drops-turn <user-uuid>` exists alongside it, to refuse the resume if the cut holds anything not from that
 turn (queued messages, task notifications). Not tried.
+
+How a fork behaves with Chat here's flags, which point to fork at, and what Rewind does in one:
+[`claude-fork.md`](claude-fork.md) (SA-734).
 
 ### `fork_conversation`
 
@@ -231,7 +241,7 @@ so every day it stays off is edits lost to rewind for good. It is worth doing be
 
 - `/rewind` in an interactive terminal on a session Chat here made (section 2).
 - Either request while a turn is running or messages are queued; the build should refuse both rather than find out.
-- A file rewind in a `--fork-session` fork, and `--resume-drops-turn`.
+- `--resume-drops-turn`. (A file rewind in a fork has been tried since: [`claude-fork.md`](claude-fork.md) section 7.)
 - The terminal's `/resume` picker on a rewound session: whether it can start a branch inside the cut (section 3).
 - How long `~/.claude/file-history/` copies are kept, and whether Claude Code's session cleanup removes them.
 - Large files, binary files, and files outside the project folder.

@@ -1430,6 +1430,189 @@ Not checked: Stop (`session/cancel` over ACP, `session.abort` in the SDK), how e
 runtime's Stop and declined permissions; see "Long-lived chat" above. Its kill path on macOS and Linux is the same
 process-tree kill as a per-message turn's, not checked with the real CLI there.)
 
+## Forking a session (SA-735)
+
+What the SDK runtime's `sessions.fork` does, for **Fork session** and **Fork from here** on Copilot CLI sessions
+(SA-738). Checked 2026-12-29 with Copilot CLI 1.0.123 on Windows 11, through `src/copilotRuntime.ts`. **No message was
+sent, so no model ran.** The sessions were made-up `events.jsonl` folders with two typed prompts, a steering message, a
+subagent, usage records, a shutdown, a resume and a third prompt, and sessions from `session.create` that were never
+sent to. `COPILOT_HOME` and `COPILOT_CACHE_HOME` were in a temp folder, with `remoteExport: false` so that nothing was
+synced. Each answer says how it is known: **run**, **read** (the CLI's types, help and changelog) or **inferred**.
+
+### In short
+
+- **It works with no model call and without the original being open.** It writes the new session at once, in under a
+  second, and answers `{ sessionId, name }` (run).
+- **To fork just before a message, `toEventId` is that `user.message` record's own `id`.** Everything before it is kept
+  (run).
+- **Usage records are copied with the original's accounting ids**, so the Overview already counts them once. The one
+  exception is a stretch of a log with no usage records (run).
+- **The origin is in the log**, in words: a `session.info` record with `infoType: "fork"` (run).
+- **The original's `events.jsonl` stays the same only when the original is not open in the runtime that forks it**
+  (run).
+
+### The call
+
+`sessions.fork { sessionId, toEventId?, name? }`, marked experimental. The types of 1.0.116, 1.0.117, 1.0.122 and
+1.0.123 all have it (read), so the versions Chat here's runtime accepts should too. `/fork` in the terminal makes the
+same call (read).
+
+| The original | Result | How known |
+|---|---|---|
+| Not open anywhere | works | run |
+| Resumed in the same runtime, idle | works, and **writes to the original's log**: its pending `session.resume`, then a `session.info` "Forked this session into …". Closing the session then adds a `session.shutdown` | run |
+| Resumed in another process, idle | works, and leaves the original's log alone | run |
+| Created and never sent to, same runtime | works: a fork with `session.start` and the fork record only | run |
+| Created and never sent to, another process | refused: it has no log yet | run |
+| In the middle of a turn | `/fork` does it since 1.0.88 (read). The call was not run on a live turn. A log that stops at a running tool call forks as it is: no result is made up for the call, not even when the fork is resumed | see "Needs a real turn" |
+
+A 30 MB log took 0.7 s, a small one 0.2 to 0.5 s (run). Two calls at once make two forks, so a double click has to be
+stopped by the caller (run).
+
+### Where to cut
+
+`toEventId` is exclusive, and it is a record's `id`, not the `messageId` in its `data` (run):
+
+| `toEventId` | The fork ends with |
+|---|---|
+| A typed prompt's `user.message` | the turn before it, with its usage records and checkpoint |
+| The first prompt after a resume | the `session.shutdown` and `session.resume` before the prompt |
+| A steering message | the running turn up to there: the tool call before it with its result, without the message |
+| The first prompt | `session.start` alone: an empty session, and no error |
+| A subagent's record, or one between a tool call and its result | cut there too, with the subagent or the call left open. No typed prompt or steering message in the made-up log falls there |
+| A prompt before a compaction | the turns before it, without the compaction record and its checkpoint file |
+| The first record | refused |
+
+`null` counts as no point: **the whole session is forked.** So a message whose id is not known has to be refused, never
+sent without a point. Our transcript entries do not carry the record's `id` for a Copilot CLI prompt today; the parser
+has to hand it out.
+
+What is refused (run). Nothing is left behind, and every error but the last has code -32603, with `Request sessions.fork
+failed with message: ` before the text:
+
+| Case | Error |
+|---|---|
+| No such session, one with no log yet, or an older flat `<id>.jsonl` | `Cannot fork session <id>: no persisted or in-memory events found` |
+| No such event, or an empty string | `Event <id> not found in session <id>` |
+| The first record | `Cannot fork: truncation to the specified event would result in an empty session` |
+| A broken line anywhere in the log, half a last line included | `Failed to load session events: …` |
+| A name with `"`, a control character, a space at either end, over 100 characters, or empty | `Session name must not contain double quotes.` and the like |
+| **A method the CLI does not have** | `Unhandled method <name>`, code **-32601** |
+
+The last was run with a made-up method name on 1.0.123; that an older CLI answers a missing `sessions.fork` the same way
+is inferred. Half a last line is what a reader can meet while another process writes the log, so that error is worth one
+retry (inferred). A record of a type the CLI does not know is copied, not refused. The call also takes logs that
+`session.resume` then refuses as corrupted, such as one whose record ids are not UUIDs (run), so a fork that was made
+can still fail to open.
+
+### What the fork holds
+
+All run, on the made-up sessions:
+
+- **`events.jsonl`:** the records up to the cut with their own `id`, `parentId` and `timestamp`. Only `session.start`
+  changes (the new `sessionId`, and the fork's own `startTime` and `timestamp`), and the `checkpointPath` of a
+  `session.compaction_complete`, which then names the fork's own folder. One `session.info` is added at the end.
+- **Usage records, checkpoints and shutdowns** are copied as they are, `accounting.sourceSessionId` still the
+  original's. `session.usage.getMetrics` on a resumed fork gives the totals of the copied records, also for a cut one.
+- **`workspace.yaml`:** a new `id`, `created_at` and `updated_at`, and `fork_count: 0`. The folder, branch and
+  repository are kept. The `mc_*` keys (GitHub sync) are not copied. Nothing in it names the original.
+- **Name:** the one given, with `user_named: true`. With none, `<original's name> (fork)`, then `(fork 2)` and so on,
+  with `user_named: false`, cut to 100 characters. The number comes from the original's `fork_count`, which goes up.
+- **Model and effort:** those the session was on at the cut.
+- **`session.db` (the to-do list), `plan.md` and `files/`:** copied as they are now, **not as they were at the cut**.
+- **Rewind:** tracking stays on, but the snapshots are not copied. The copied prompts are rewind points for the
+  conversation only (`canRestoreFiles: false`).
+- **Not copied:** `inuse.*` locks, `vscode.metadata.json` and files Copilot CLI does not know.
+
+**The original** keeps its log byte for byte, unless it is open in the forking runtime (above). In `workspace.yaml` only
+`fork_count` changes, and with a `name` in the call not even that.
+
+### Where the origin is
+
+The added `session.info` is the only place in the fork's folder that says so, and it is text, not fields:
+
+```
+Forked from "<name>" (<original id>) as "<fork's name>" (<fork id>).
+Forked from "<name>" (<original id>) before event <event id> as "<fork's name>" (<fork id>).
+Forked from <original id> as "<fork's name>" (<fork id>).          (an original with no name)
+```
+
+`SessionInfo.forkedFrom` can be filled from it. This matched all 43 forks made here, forks of forks and names with
+quotes and brackets included:
+
+```js
+/^Forked from (?:"(?:[^"\\]|\\.)*" \()?([0-9a-f-]{36})\)?(?: before event \S+)? as "(?:[^"\\]|\\.)*" \(([0-9a-f-]{36})\)\.$/
+```
+
+- Take the last such record **whose second id is the session's own**. A fork of a fork also holds the first fork's
+  record.
+- `Forked this session into …` has the same `infoType` and is in the **original's** log. It does not make that a fork.
+- With `forkedFrom` set, `src/forks.ts` works as it is: it looks an original up among sessions of the same tool.
+- **A rewind can lose it.** Rewinding a fork to a copied prompt cuts the log there, and the fork record goes too. Then
+  nothing says it is a fork.
+- The wording is Copilot CLI's own and may change. A text that does not match has to mean "no fork", not an error.
+
+### What our readers make of it
+
+Run with `parseCopilotSession`, `countedOnce` and `buildOverview` on an original, its fork and a fork of that:
+
+| | Today |
+|---|---|
+| Cost in the Overview | **counted once**, in the original, also with no `forkedFrom`: the key is `sourceSessionId` and `sequence`, and the original's `session.start` is the older |
+| Cost of a stretch with no usage records (1.0.92, or a first 1.0.93 segment) | **counted twice**: that gap has no id to match on |
+| Prompts in the Overview | the fork's copied prompts count again, as a Claude Code fork's do |
+| The fork's own cost, AI credits, premium requests and tokens (card, details, transcript) | include what it inherited, as for Claude Code |
+| Sidebar | a card of its own. It starts at the first copied prompt and was last active when it was forked |
+| Transcript | the copied messages; the fork record is not shown |
+
+The gap can be fixed by giving it an id from the checkpoint or shutdown record it came from, whose `id` a fork keeps,
+and the model.
+
+### Recommendation for SA-738
+
+**Fork when the first message is sent, not when the tab opens.** The call writes a session at once, so a tab opened and
+closed would leave a card behind. Until then the tab can show the original up to the cut.
+
+1. Start the tab's own runtime and call `sessions.fork` there. Do not resume the original in it, and do not use the
+   runtime of a tab that has the original open: that would write to its log.
+2. Always pass a `name`, such as `Fork: <title>`, with quotes and control characters taken out, trimmed, and at most 100
+   characters.
+3. Remember the new id at once, then `session.resume` it with what Chat here always passes, set the model, and send. If
+   that turn fails, the next try goes to the same fork and does not make a second one.
+
+**Refuse,** before anything is made:
+
+- a chat that runs one process per message (it has no runtime), and a CLI that answers -32601. Both get a plain message;
+- a message whose record `id` is not known, since leaving the point out forks everything;
+- **Fork from here** on the first prompt: the fork would be an empty session, so New Session is the better offer;
+- an older flat session, and one that was never sent to.
+
+A `Failed to load session events` error is worth one retry, then a message that the original's log cannot be read. Say
+that the to-do list and the plan are today's, not those of the chosen message.
+
+**To undo a fork nobody used,** `session.delete { sessionId }` in the same runtime removes its folder, also while it is
+open there (run). It is needed only when the first message was never taken, and only if the tab is then closed. Two
+guards:
+
+- Delete only an id that this tab's own `sessions.fork` returned, and only while its log has no `user.message` after the
+  fork record. **The call deletes any session, for good.**
+- Do not count on Copilot CLI to protect a session in use. It refuses one with a live `inuse.<pid>.lock`, but a session
+  that was resumed and not sent to had no lock, and `sessions.bulkDelete` from another process deleted it.
+
+### Needs a real turn
+
+Two typed prompts and one steering message, on a cheap model, would answer all of these:
+
+1. In a scratch session, a prompt that runs a slow command, with a steering message sent meanwhile. Fork it during the
+   command, from the same runtime and from another, whole and before the prompt. After the turn, fork before the
+   steering message. This shows whether a live turn can be forked, what the fork holds of it, whether the original's
+   turn goes on undisturbed, and where a real steering record sits.
+2. One prompt in the whole fork from step 1. This shows what the model makes of the tool call left open, whether the
+   fork's own usage records carry its own id, whether its next checkpoint includes the inherited total, and how much of
+   the first request comes from the prompt cache.
+
+Not checked: macOS and Linux, a fork of a synced session, and a real log with tracked file edits.
+
 ## Rename (SA-342)
 
 **Checked 2026-12-08 with Copilot CLI 1.0.123 on Windows**, with `--model auto`: one throwaway session in a temp

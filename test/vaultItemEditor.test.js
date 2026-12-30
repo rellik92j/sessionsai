@@ -7,6 +7,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+require('./helpers/gitAnswers');
 const { AgentVaultHost, BUNDLED_HOST_PATH, BUNDLED_RULES_PATH } = require('../out/vaultHost');
 const { makeBigVault } = require('./helpers/bigVault');
 const { withFakeVscode } = require('./helpers/vaultVscode');
@@ -14,7 +15,7 @@ const { withFakeVscode } = require('./helpers/vaultVscode');
 const EXT = path.join(__dirname, '..');
 const HOST = path.join(EXT, BUNDLED_HOST_PATH);
 const RULES = path.join(EXT, BUNDLED_RULES_PATH);
-const { VaultService } = require(HOST);
+const { BriefVaultService } = require('./helpers/briefVault');
 const rules = require(RULES);
 
 const ui = { panels: [], warnings: [], ran: [], pick: undefined, input: undefined, confirm: undefined };
@@ -36,7 +37,7 @@ test.after(() => {
 
 /** Runs `change(svc)` on a vault as another program would. */
 async function byAnotherWriter(root, change) {
-  const svc = new VaultService({ log: () => undefined });
+  const svc = new BriefVaultService({ log: () => undefined });
   try {
     await svc.open(root);
     return await change(svc);
@@ -49,7 +50,7 @@ async function byAnotherWriter(root, change) {
 async function makeVault() {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'sessionsai-vault-edit-'));
   temps.push(root);
-  const svc = new VaultService({ log: () => undefined });
+  const svc = new BriefVaultService({ log: () => undefined });
   await svc.init(root);
   await svc.createProject({ key: 'SA', name: 'Synthetic' });
   await svc.createItem({ project: 'SA', summary: 'Synthetic item', labels: ['old'] });

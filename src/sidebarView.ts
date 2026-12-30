@@ -1,6 +1,7 @@
 import { randomBytes } from 'crypto';
 import * as path from 'path';
 import * as vscode from 'vscode';
+import { forkLabel, ForkOrigin, forkOrigin } from './forks';
 import { hueFor } from './format';
 import { GroupBy, projectName, projectPath, SessionModel } from './model';
 import { parseQuery } from './query';
@@ -60,6 +61,8 @@ export interface CardData {
   vault?: CardVault;
   /** With no `vault`: how many items its subagent runs worked on, shown as an "N items" tag that opens a picker. */
   vaultRuns?: number;
+  /** A fork's label (SA-733): "Forked from <title>" and its tooltip, and whether the original is here to open. */
+  fork?: ReturnType<typeof forkLabel>;
 }
 
 export interface LiveCard {
@@ -67,7 +70,7 @@ export interface LiveCard {
   busy: boolean;
 }
 
-export function toCard(s: SessionInfo, live?: LiveCard, cache?: KeepWarmCard, vault?: SessionChip): CardData {
+export function toCard(s: SessionInfo, live?: LiveCard, cache?: KeepWarmCard, vault?: SessionChip, from?: ForkOrigin): CardData {
   const p = projectPath(s);
   // The title is shown whole: the agent chip is the `--agent` definition, not the session's name.
   const title = s.title;
@@ -100,6 +103,7 @@ export function toCard(s: SessionInfo, live?: LiveCard, cache?: KeepWarmCard, va
     ...(cache?.canKeepWarm ? { canKeepWarm: true } : {}),
     ...(cache?.offerUntil !== undefined ? { keepWarmOfferUntil: cache.offerUntil } : {}),
     ...cardVault(vault),
+    ...(from ? { fork: forkLabel(from) } : {}),
   };
 }
 
@@ -216,7 +220,7 @@ export class SidebarView implements vscode.WebviewViewProvider {
       path: g.path,
       hue: g.path ? hueFor(g.path) : 0,
       expanded: g.expanded,
-      sessions: g.sessions.map((s) => toCard(s, this.liveFor(s), this.keepWarmFor(s), this.vault?.chip(s))),
+      sessions: g.sessions.map((s) => toCard(s, this.liveFor(s), this.keepWarmFor(s), this.vault?.chip(s), forkOrigin(s, this.model.allSessions))),
     }));
     const total = groups.reduce((n, g) => n + g.sessions.length, 0);
     this.view.description = total ? String(total) : undefined;
@@ -266,6 +270,13 @@ export class SidebarView implements vscode.WebviewViewProvider {
         if (session && (msg.command === 'openVaultItem' || msg.command === 'pickVaultItem')) {
           // The row's item tag opens its item; the "N items" tag, a picker of them. The key is the host's, not the page's.
           vscode.commands.executeCommand(SESSION_VAULT_ITEM_COMMAND, fromCard, msg.command === 'openVaultItem' ? 'primary' : 'pick');
+        } else if (session && msg.command === 'openForkOrigin') {
+          // A fork's label opens the original, which is looked up here: the page only names the card.
+          const key = forkOrigin(session, this.model.allSessions)?.key;
+          const original = key === undefined ? undefined : this.model.find(key);
+          if (original) {
+            vscode.commands.executeCommand('claudeSessions.openTranscript', original);
+          }
         } else if (command && session) {
           // openTranscript also gets the current search words to highlight, and whether to keep it in its own tab.
           vscode.commands.executeCommand(

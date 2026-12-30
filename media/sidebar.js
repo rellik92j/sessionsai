@@ -205,6 +205,15 @@
     return '';
   }
 
+  /** For a fork (SA-733): which session it came from. It opens that one, unless that one's log is gone. */
+  function forkTag(s) {
+    if (!s.fork) return '';
+    const inside = `<i class="codicon codicon-repo-forked"></i><span>${esc(s.fork.text)}</span>`;
+    return s.fork.opens
+      ? `<button class="tag fork" data-action="openForkOrigin" title="${esc(s.fork.tip)}">${inside}</button>`
+      : `<span class="tag fork" title="${esc(s.fork.tip)}">${inside}</span>`;
+  }
+
   /**
    * While a vault:KEY search shows the row (SA-456): whether the session worked on the item or only touched it. A row
    * whose own item tag already names the key needs no second one for working on it.
@@ -252,6 +261,7 @@
       s.prNumber
         ? `<button class="tag pr" data-action="openPr" title="Open pull request ${esc(s.prRepository || '')}#${s.prNumber}"><i class="codicon codicon-git-pull-request"></i>#${s.prNumber}</button>`
         : '',
+      forkTag(s),
       vaultTag(s),
       vaultMatchTags(s),
       ...statTags(s, now),

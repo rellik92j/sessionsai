@@ -28,10 +28,13 @@ const COPILOT = sid(5); // beta-web, two days ago: a Copilot CLI session
 // The sandbox's own folder, three minutes ago, with a 1-hour prompt cache still warm: the second session the keep-warm
 // scenarios keep warm. Not one of the seeds the list scenarios count.
 const WARM2 = sid(6);
+// The sandbox's own folder, days ago: the session `sidebar-fork-label` was forked from, and a fork whose original is gone.
+const FORK_ORIGINAL = sid(7);
+const FORK_ORPHAN = sid(8);
 const CLAUDE_SEEDS = [AUTH, FLAKY, ORDERS, OLD];
 const ALL_SEEDS = [...CLAUDE_SEEDS, COPILOT];
 
-const AGES = { [AUTH]: 10 * MIN, [FLAKY]: 20 * MIN, [ORDERS]: 3 * DAY, [OLD]: 40 * DAY, [COPILOT]: 2 * DAY, [WARM2]: 3 * MIN };
+const AGES = { [AUTH]: 10 * MIN, [FLAKY]: 20 * MIN, [ORDERS]: 3 * DAY, [OLD]: 40 * DAY, [COPILOT]: 2 * DAY, [WARM2]: 3 * MIN, [FORK_ORIGINAL]: 5 * DAY, [FORK_ORPHAN]: 6 * DAY };
 // Taken once, when the module loads, so what the seeds wrote and what the scenarios expect agree.
 const NOW = Date.now();
 const timeOf = (id) => NOW - AGES[id];
@@ -55,6 +58,9 @@ const TITLES = {
   [OLD]: 'Sidebar redis session store',
   [COPILOT]: 'Sidebar copilot router fix',
   [WARM2]: 'Sidebar keep-warm, the second warm session',
+  // Both start with TAB_PREFIX, so closeMyTabs closes their tabs.
+  [FORK_ORIGINAL]: 'E2E sidebar tab fork original <b>with</b> a title far too long to show whole on a card',
+  [FORK_ORPHAN]: 'E2E sidebar tab fork of a session deleted since',
 };
 
 /** A request's usage that wrote a 1-hour prompt cache of 120 000 tokens. */
@@ -97,6 +103,9 @@ function claudeLog(id, cwd, branch, steps, extra = []) {
   });
   return records;
 }
+
+/** The record `claude --fork-session` writes in a fork's log, naming the session it copied. */
+const forkRecord = (id, from) => ({ type: 'derived-from', v: 1, sessionId: id, sessions: [{ type: 'claude_code_session', id: from, via: 'fork' }] });
 
 const text = (t) => ({ type: 'text', text: t });
 const tool = (toolId, name, input) => ({ type: 'tool_use', id: toolId, name, input });
@@ -158,6 +167,9 @@ function seed(s) {
   writeClaude(s, ORDERS, beta, claudeLog(ORDERS, beta, 'main', [{ user: TITLES[ORDERS] }, { assistant: [text('The migration adds an index on the status column.')] }]));
   writeClaude(s, OLD, beta, claudeLog(OLD, beta, 'main', [{ user: TITLES[OLD] }, { assistant: [text('Give every key a TTL.')] }]));
   writeClaude(s, WARM2, s.work, claudeLog(WARM2, s.work, 'main', [{ user: TITLES[WARM2] }, { assistant: [text('Ready.')], usage: WARM_USAGE }]));
+
+  writeClaude(s, FORK_ORIGINAL, s.work, claudeLog(FORK_ORIGINAL, s.work, 'main', [{ user: TITLES[FORK_ORIGINAL] }, { assistant: [text('Ready.')] }]));
+  writeClaude(s, FORK_ORPHAN, s.work, claudeLog(FORK_ORPHAN, s.work, 'main', [{ user: TITLES[FORK_ORPHAN] }, { assistant: [text('Ready.')] }], [forkRecord(FORK_ORPHAN, sid(999))]));
 
   // A GitHub Copilot CLI session: session-state/<id>/workspace.yaml and events.jsonl.
   const dir = path.join(s.copilot, 'session-state', COPILOT);
@@ -698,6 +710,61 @@ const scenarios = [
         await card.hover();
         for (const a of ['resume', 'continueInNewSession', 'openTranscript', 'copyId']) {
           assert(await card.locator(`[data-action="${a}"]`).isVisible(), `hovering the card does not show its ${a} action`);
+        }
+      },
+    },
+    {
+      // SA-733: a fork's card and header say where it came from and open it; the original lists its forks.
+      name: 'sidebar-fork-label',
+      prompt: `${TAB_PREFIX} fork`,
+      log: ({ id, cwd }) => {
+        const at = new Date(Date.now() - 2 * MIN).toISOString();
+        const said = { parentUuid: null, isSidechain: false, userType: 'external', entrypoint: 'cli', cwd, sessionId: id, version: '2.1.332', gitBranch: 'main', type: 'user', message: { role: 'user', content: `${TAB_PREFIX} fork` }, uuid: `${id.slice(0, 8)}-0000-4000-8000-000000000001`, timestamp: at };
+        return [forkRecord(id, FORK_ORIGINAL), said].map((r) => JSON.stringify(r)).join('\n') + '\n';
+      },
+      async run(ctx) {
+        const side = await sidebar(ctx);
+        const label = `Forked from ${TITLES[FORK_ORIGINAL]}`;
+        /** The label's text, tooltip and size, and whether it is cut with "…" inside `box`. */
+        const look = (frame, sel, box) =>
+          frame.$eval(
+            sel,
+            (el, boxSel) => {
+              const r = el.getBoundingClientRect();
+              const words = el.querySelector('span');
+              return { tag: el.tagName, text: words.textContent, tip: el.dataset.tip || el.title, width: r.width, height: r.height, cut: words.scrollWidth > words.clientWidth, inside: r.right <= el.closest(boxSel).getBoundingClientRect().right };
+            },
+            box,
+          );
+        try {
+          const tag = `${cardSel(ctx.id)} .tag.fork`;
+          await side.waitForSelector(tag, { timeout: 10_000 });
+          const onCard = await look(side, tag, '.card');
+          assert(onCard.tag === 'BUTTON' && onCard.text === label && onCard.tip.includes(TITLES[FORK_ORIGINAL]), `the card's label: ${JSON.stringify(onCard)}`);
+          assert(onCard.width <= 201 && onCard.height <= 20 && onCard.cut && onCard.inside, `the card's label crowds the card: ${JSON.stringify(onCard)}`);
+          const orphan = await look(side, `${cardSel(FORK_ORPHAN)} .tag.fork`, '.card');
+          assert(orphan.tag === 'SPAN' && orphan.text === 'Forked, original gone' && !orphan.cut, `the label with the original gone: ${JSON.stringify(orphan)}`);
+          assert(!(await side.$(`${cardSel(FORK_ORIGINAL)} .tag.fork, ${cardSel(WARM2)} .tag.fork`)), 'a session that is no fork has a label');
+
+          // The card's label opens the original, not the fork, and its Session details lists the fork.
+          await side.click(tag);
+          const row = `body[data-session*="${FORK_ORIGINAL}"] [data-section="forks"] .side-row`;
+          const original = await frameWith(ctx.page, row, 'the original with its forks listed');
+          assert((await original.locator('[data-section="forks"] .side-row').count()) === 1, 'the original lists more than its one fork');
+          assert(!(await original.$('.chip.fork')), 'the original has a fork label');
+          if (!(await original.$eval('body', (b) => b.classList.contains('side-open')))) await original.click('#side-toggle');
+          await original.click('[data-section="forks"] .side-row');
+
+          // The fork's header: the same label, back to the original.
+          const chip = `body[data-session*="${ctx.id}"] .hero .chip.fork`;
+          const fork = await frameWith(ctx.page, chip, "the fork's header label");
+          const inHeader = await look(fork, chip, '.hero');
+          assert(inHeader.tag === 'BUTTON' && inHeader.text === label && inHeader.height <= 28 && inHeader.inside, `the header's label: ${JSON.stringify(inHeader)}`);
+          assert(!(await fork.$('[data-section="forks"]')), 'the fork lists forks of its own');
+          await fork.click(chip);
+          await frameWith(ctx.page, row, 'the original again');
+        } finally {
+          await closeMyTabs(ctx.page);
         }
       },
     },

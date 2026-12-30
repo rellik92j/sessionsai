@@ -4,7 +4,7 @@
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { VaultService } = require(path.join(__dirname, '..', '..', 'vendor', 'vault', 'host.cjs'));
+const { BriefVaultService } = require('./briefVault');
 
 const AT = '2026-01-02T03:04:05.000Z';
 
@@ -38,7 +38,7 @@ function itemFile({ n, summary, status, type = 'task', parent, rank, priority = 
 /** Makes the vault in a new folder in `under` and returns its path: project SA, with `items[i]` as SA-(i+1). */
 async function makeBigVault(items, under = os.tmpdir()) {
   const root = fs.mkdtempSync(path.join(under, 'sessionsai-big-vault-'));
-  const svc = new VaultService({ log: () => undefined });
+  const svc = new BriefVaultService({ log: () => undefined });
   try {
     await svc.init(root);
     await svc.createProject({ key: 'SA', name: 'Synthetic' });
