@@ -552,3 +552,95 @@ test('SA-713: at every point of every Claude Code fixture, the handoff quotes wh
   }
   assert.ok(compared > 100, String(compared));
 });
+
+// SA-768: "Read first" takes quoted paths whole, and only what was written or published.
+test('shellWrites: a quoted path with a space is taken whole', () => {
+  const file = path.join('C:\\repo', 'Project Notes', 'handoff.md');
+  for (const command of [
+    "cat > \"Project Notes/handoff.md\" <<'EOF'\nx > y.md\nEOF",
+    "cat <<'EOF' >'Project Notes/handoff.md'\nx > y.md\nEOF",
+    'echo x | tee -a "Project Notes/handoff.md"',
+    'Set-Content -Path "Project Notes\\handoff.md" -Value $x',
+    "$x | Out-File 'Project Notes\\handoff.md' -Encoding utf8",
+    'cp "old notes/handoff.md" "Project Notes/"',
+    'cp handoff.md "Project Notes/handoff.md"',
+    'Copy-Item -Path "old notes\\handoff.md" -Destination "Project Notes\\handoff.md"',
+  ]) {
+    assert.deepEqual(shellWrites(command, 'C:\\repo').map((f) => path.normalize(f)), [path.normalize(file)], command);
+  }
+  assert.deepEqual(shellWrites('echo x > "$HOME/My Notes/h.md"'), []);
+});
+
+test('handoff notes, Claude Code: not a refused write or a failed publish, but a file written before a command failed', () => {
+  const call = (id, name, input) => ({ ...asst([{ type: 'tool_use', id, name, input }]), cwd: 'C:\\repo' });
+  const result = (id, content, is_error) => user([{ type: 'tool_result', tool_use_id: id, content, is_error }]);
+  const notes = (...recs) => collectHandoffFacts(jsonl(user('write a handoff.md for this session'), ...recs)).handoffNotes;
+  const file = 'C:\\repo\\My Notes\\handoff.md';
+  const write = call('w', 'Write', { file_path: file });
+  const refused = result('w', "The user doesn't want to proceed with this tool use.", true);
+  assert.deepEqual(notes(write, refused), []);
+  assert.deepEqual(notes(write), [file], 'no result yet');
+  assert.deepEqual(notes(write, refused, call('c', 'Write', { file_path: 'D:\\x\\handoff.md' }), result('c', 'ok')), ['D:\\x\\handoff.md']);
+  // A refused write gives no name that a later turn's file could be a copy of.
+  assert.deepEqual(notes(write, refused, user('fix the login bug'), call('c', 'Write', { file_path: 'D:\\x\\handoff.md' }), result('c', 'ok')), []);
+
+  const shell = call('s', 'Bash', { command: 'cat > "My Notes/handoff.md" <<EOF\nx\nEOF\nnpm test' });
+  assert.deepEqual(notes(shell, result('s', 'Exit code 1\n1 test failed', true)), [path.join('C:\\repo', 'My Notes', 'handoff.md')]);
+  assert.deepEqual(notes(shell, result('s', 'Permission to use Bash has been denied.', true)), []);
+
+  const publish = call('p', 'Artifact', { file_path: 'C:\\repo\\page.html' });
+  assert.deepEqual(notes(publish, result('p', 'Upload failed. See https://example.com/help', true)), []);
+  assert.deepEqual(notes(publish, result('p', 'Published to https://example.com/page', false)), ['https://example.com/page']);
+});
+
+test('handoff notes, Copilot CLI and VS Code Chat: quoted paths, long commands, and only what succeeded', () => {
+  const ev = (type, data) => ({ type, data });
+  const cli = (name, args, more = {}) =>
+    collectTranscriptFacts(
+      parseCopilotTranscript(
+        jsonl(
+          ev('user.message', { content: 'Write a handoff.md for this session' }),
+          ev('assistant.message', { content: '', toolRequests: [{ toolCallId: 'a', name, arguments: args }] }),
+          ev('tool.execution_complete', { toolCallId: 'a', success: true, result: { content: 'See https://example.com/page' }, ...more }),
+        ),
+      ),
+      'C:\\repo',
+    ).handoffNotes;
+  const file = path.join('C:\\repo', 'My Notes', 'handoff.md');
+  const failed = { success: false, error: { message: 'Failed. See https://example.com/help' } };
+  const body = 'A line of "notes" > other.md\n'.repeat(400);
+  const long = [
+    ['bash', "cat > 'My Notes/handoff.md' <<'EOF'\n" + body + 'EOF'],
+    ['bash', "cat <<'EOF' > \"My Notes/handoff.md\"\n" + body + 'EOF\necho done > done.log'],
+    ['powershell', "@'\n" + body + "'@ | Set-Content -Path \"My Notes/handoff.md\""],
+  ];
+  for (const [name, command] of [['bash', 'cp handoff.md "My Notes/"'], ...long]) {
+    assert.deepEqual(cli(name, { command }), [file], command.slice(0, 40));
+    assert.deepEqual(cli(name, { command }, failed), [], 'it failed');
+  }
+  assert.deepEqual(cli('create', { path: file }, failed), []);
+  assert.deepEqual(cli('mcp__docs__create_page', {}, failed), []);
+  assert.deepEqual(cli('mcp__docs__create_page', {}), ['https://example.com/page']);
+
+  const chat = (commandLine, more = {}) =>
+    collectTranscriptFacts(
+      parseChatTranscript(
+        JSON.stringify({
+          kind: 0,
+          v: {
+            requests: [
+              {
+                message: { text: 'Write a handoff.md for this session' },
+                response: [{ kind: 'toolInvocationSerialized', toolId: 'run_in_terminal', isConfirmed: { type: 4 }, isComplete: true, toolSpecificData: { kind: 'terminal', language: 'pwsh', commandLine }, ...more }],
+              },
+            ],
+          },
+        }),
+      ),
+      'C:\\repo',
+    ).handoffNotes;
+  assert.deepEqual(chat({ original: 'cp handoff.md "My Notes/"' }), [file]);
+  assert.deepEqual(chat({ original: 'cp handoff.md elsewhere/', userEdited: 'cp handoff.md "My Notes/"' }), [file], 'what ran');
+  assert.deepEqual(chat({ original: long[2][1] }), [file]);
+  assert.deepEqual(chat({ original: 'cp handoff.md "My Notes/"' }, { isConfirmed: { type: 0 } }), []);
+});

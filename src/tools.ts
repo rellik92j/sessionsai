@@ -11,13 +11,18 @@ const EDIT_TOOLS = new Set([
   'str_replace',
   'apply_patch',
   'insert',
+  'insert_edit_into_file',
+  'replace_string_in_file',
+  'multi_replace_string_in_file',
+  'edit_notebook_file',
   'copilot_editfile',
+  'copilot_editnotebook',
   'copilot_replacestring',
   'copilot_multireplacestring',
   'copilot_insertedit',
   'copilot_applypatch',
 ]);
-const READ_TOOLS = new Set(['read', 'view', 'read_file', 'copilot_readfile']);
+const READ_TOOLS = new Set(['read', 'view', 'read_file', 'view_image', 'copilot_readfile', 'copilot_viewimage', 'copilot_readnotebookcelloutput']);
 const SHELL_TOOLS = new Set(['bash', 'powershell', 'shell', 'run_in_terminal', 'copilot_runinterminal']);
 
 export type FileAccess = 'write' | 'edit' | 'read';
@@ -41,18 +46,45 @@ export function fileAccess(name: string, input: Record<string, unknown> | undefi
   return undefined;
 }
 
-/** The file a tool call names. */
+/** The file a tool call names. A drive path with a slash before it (`/c:/repo/a.ts`, a URI's path) is given without. */
 export function filePathOf(input: Record<string, unknown> | undefined): string | undefined {
   for (const key of ['file_path', 'notebook_path', 'filePath', 'path']) {
     const v = input?.[key];
     if (typeof v === 'string' && v.trim()) {
-      return v.trim();
+      return v.trim().replace(/^\/([A-Za-z]:[\\/])/, '$1');
     }
   }
   return undefined;
 }
 
+/** What the rules below read of a parsed tool call. */
+interface ToolCall {
+  name: string;
+  args?: Record<string, string>;
+  files?: string[];
+  linkedFiles?: string[];
+  result?: { isError?: boolean };
+}
+
 export const isShellTool = (name: string) => SHELL_TOOLS.has(name.toLowerCase());
+
+/** A command without its heredocs and the text of its here-strings: that is what it writes, not commands. */
+export const withoutHeredocs = (command: string) =>
+  command
+    .replace(/<<-?\s*(["']?)(\w+)\1([^\n]*)\n[\s\S]*?(?:\n\s*\2\s*(?=\n|$)|$)/g, '$3')
+    .replace(/@(["'])\r?\n[\s\S]*?(?:\r?\n\1@|$)/g, '@$1$1@');
+
+/** The command line in a shell call's input. VS Code Chat keeps it as `commandLine`, with what the user made of it. */
+export function shellCommandOf(input: unknown): string | undefined {
+  const { command, commandLine: line } = (input && typeof input === 'object' ? input : {}) as Record<string, any>;
+  return [command, line?.userEdited, line?.toolEdited, line?.original].find((c) => typeof c === 'string');
+}
+
+/** A shell call's `command` for its transcript part, when it is long enough that the shown input may be cut. */
+export function longCommand(name: string, input: unknown): { command?: string } {
+  const command = isShellTool(name) ? shellCommandOf(input) : undefined;
+  return command && command.length > 1000 ? { command: withoutHeredocs(command) } : {};
+}
 
 /** A shell command that runs `git commit`. */
 export const isCommitCommand = (command: string) => /\bgit\b[^|;&\n]*\bcommit\b/.test(command);
@@ -88,9 +120,10 @@ export const fileKey = (file: string) => {
  * The files one tool call changed: the rule Session details and the handoff share. None for a call that failed or was
  * declined. One with no result yet counts, as in the `file:` filter. `part.files` is what the parser found where the
  * arguments name no file of their own (a Copilot CLI `apply_patch`); otherwise it is the file they name, for a tool
- * that writes or edits.
+ * that writes or edits, or without one those its message links to (VS Code Chat). A tool fileAccess doesn't know, such
+ * as a connector's that changes a file on GitHub, changes none.
  */
-export function changedFilesOf(part: { name: string; args?: Record<string, string>; files?: string[]; result?: { isError?: boolean } }): string[] {
+export function changedFilesOf(part: ToolCall): string[] {
   if (part.result?.isError) {
     return [];
   }
@@ -98,8 +131,16 @@ export function changedFilesOf(part: { name: string; args?: Record<string, strin
     return part.files;
   }
   const access = fileAccess(part.name, part.args);
-  const file = access && access !== 'read' ? filePathOf(part.args) : undefined;
-  return file ? [file] : [];
+  if (!access || access === 'read') {
+    return [];
+  }
+  const file = filePathOf(part.args);
+  return file ? [file] : (part.linkedFiles ?? []);
+}
+
+/** The file one tool call read, for Session details and the handoff: none for a call that failed or was declined. */
+export function readFileOf(part: ToolCall): string | undefined {
+  return fileAccess(part.name, part.args) === 'read' && !part.result?.isError ? (filePathOf(part.args) ?? part.linkedFiles?.[0]) : undefined;
 }
 
 // When a skill tool call counts as used: it has an id, its result came back, and that result is not an error. A call
