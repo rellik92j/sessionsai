@@ -1159,3 +1159,165 @@ test('a picker asked for on an item already gone does not open, and says so (SA-
     await s.host.dispose();
   }
 });
+
+// ---- unsent text (SA-794) ----
+
+const newStore = () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sessionsai-unsent-'));
+  temps.push(dir);
+  return dir;
+};
+const stored = (dir) => fs.readdirSync(dir).map((f) => fs.readFileSync(path.join(dir, f), 'utf8')).join('\n');
+const typed = (p, field, draft, root) => p.send({ type: 'unsent', field, draft, ...(root ? { root } : {}) });
+/** What a page that has just loaded is given: the unsent texts, or undefined. */
+async function given(s, p) {
+  p.posts.length = 0;
+  assert.equal((await s.host.whenSettled()).kind, 'open');
+  p.send({ type: 'ready' });
+  await waitFor(() => p.posts.some((m) => m.type === 'state'), 'the page to be drawn');
+  await new Promise((r) => setTimeout(r, 20));
+  return p.posts.find((m) => m.type === 'unsent')?.texts;
+}
+
+test('unsent text comes back in a tab opened again and in a new window, until it is cleared or saved (SA-794)', async () => {
+  const unsentDir = newStore();
+  let s = await setup(undefined, 'SA-1', { unsentDir });
+  const { root } = s;
+  try {
+    let p = await s.open();
+    assert.equal(await given(s, p), undefined);
+    typed(p, 'comment', { text: 'A comment' });
+    typed(p, 'summary', { text: 'Renamed', base: 'Synthetic item' });
+    typed(p, 'description', { text: 'New text', base: '', mode: 'markdown' });
+    p.close();
+    p = await s.open();
+    const all = { summary: { text: 'Renamed', base: 'Synthetic item' }, description: { text: 'New text', base: '', mode: 'markdown' }, comment: { text: 'A comment' } };
+    assert.deepEqual(await given(s, p), all);
+
+    // Another window, on the same storage.
+    await s.host.dispose();
+    s = await setup(root, 'SA-1', { unsentDir });
+    p = await s.open();
+    assert.deepEqual(await given(s, p), all);
+    for (const [field, draft] of Object.entries(all)) typed(p, field, draft);
+
+    typed(p, 'description', null);
+    assert.equal(await edited(p, { type: 'saveSummary', text: 'Renamed', base: 'Synthetic item' }), 'saved');
+    p.close();
+    p = await s.open();
+    assert.deepEqual(await given(s, p), { comment: { text: 'A comment' } });
+    typed(p, 'comment', all.comment);
+    typed(p, 'comment', null);
+    assert.deepEqual(fs.readdirSync(unsentDir), []);
+    assert.doesNotMatch(itemFile(root), /A comment|New text/);
+  } finally {
+    await s.host.dispose();
+  }
+});
+
+test('unsent text shows only in its own vault, and waits there while the page has another vault\'s (SA-794)', async () => {
+  const unsentDir = newStore();
+  const [a, b] = [await makeVault(), await makeVault()];
+  const s = await setup(a, 'SA-1', { unsentDir });
+  try {
+    let p = await s.open();
+    await given(s, p);
+    typed(p, 'comment', { text: 'For a' }, a);
+    p.close();
+    p = await s.open();
+    await s.switchTo(b);
+    assert.equal(await given(s, p), undefined, "b's item is given a's text");
+    typed(p, 'comment', { text: 'For b' }, b);
+
+    // Back in a, the page still has b's text: a's is given too, and again once b's is gone from the box.
+    p.posts.length = 0;
+    await s.switchTo(a);
+    const gave = () => p.posts.filter((m) => m.type === 'unsent');
+    await waitFor(() => gave().length === 1, "a's text");
+    assert.deepEqual([gave()[0].root, gave()[0].texts], [a, { comment: { text: 'For a' } }]);
+    typed(p, 'comment', null, b);
+    assert.deepEqual(gave()[1]?.texts, { comment: { text: 'For a' } });
+    assert.doesNotMatch(stored(unsentDir), /For b/);
+  } finally {
+    await s.host.dispose();
+  }
+});
+
+test('a comment being added when its tab closed is still on its way in the next one, and is added once (SA-794)', async () => {
+  const unsentDir = newStore();
+  const s = await setup(undefined, 'SA-1', { unsentDir });
+  const lock = path.join(s.root, '.write-lock');
+  const answers = (p) => p.posts.filter((m) => m.type === 'editResult');
+  const send = (p, body, n) => {
+    const sent = { n, author: 'user', from: 0 };
+    typed(p, 'comment', { text: body, sent });
+    p.send({ type: 'addComment', body, n });
+    return { comment: { text: body, sent } };
+  };
+  try {
+    let p = await s.open();
+    await given(s, p);
+    fs.mkdirSync(lock);
+    const first = send(p, 'A synthetic comment', 1);
+    assert.match(stored(unsentDir), /"n":1/, 'that it was sent is on disk before the vault has it');
+    p.close();
+    p = await s.open();
+    assert.deepEqual(await given(s, p), first);
+    assert.deepEqual(answers(p), [], 'one still being saved is not answered');
+    fs.rmdirSync(lock);
+    await waitFor(() => answers(p).length, 'the answer in the new tab');
+    assert.deepEqual(answers(p), [{ type: 'editResult', op: 'comment', n: 1, outcome: 'saved' }]);
+    assert.ok(p.posts.findLastIndex((m) => m.type === 'state') < p.posts.indexOf(answers(p)[0]), 'the comment is drawn before the answer');
+    assert.equal(itemFile(s.root).split('A synthetic comment').length, 2, 'it is there once');
+
+    // Added while no tab is open: nothing is left to send.
+    fs.mkdirSync(lock);
+    send(p, 'A second comment', 2);
+    p.close();
+    fs.rmdirSync(lock);
+    await waitFor(() => /A second comment/.test(itemFile(s.root)) && !fs.readdirSync(unsentDir).length, 'the second comment');
+    p = await s.open();
+    assert.equal(await given(s, p), undefined);
+
+    // Refused while no tab is open: the text is back, with the reason.
+    const good = itemFile(s.root);
+    fs.mkdirSync(lock);
+    const third = send(p, 'A third comment', 3);
+    p.close();
+    fs.writeFileSync(path.join(s.root, 'items', 'SA-1.md'), '---\nthis: [is not: valid\n---\n');
+    fs.rmdirSync(lock);
+    await waitFor(() => ui.warnings.length, 'the refusal');
+    fs.writeFileSync(path.join(s.root, 'items', 'SA-1.md'), good);
+    p = await s.open();
+    await waitFor(() => s.host.item('SA-1'), 'the item to be read again');
+    assert.deepEqual(await given(s, p), third);
+    assert.deepEqual(answers(p).map((m) => [m.n, m.outcome]), [[3, 'failed']]);
+    assert.doesNotMatch(answers(p)[0].error, /may not have been added/);
+  } finally {
+    fs.rmSync(lock, { recursive: true, force: true });
+    await s.host.dispose();
+  }
+});
+
+test('text that was saved after all is not given back, and a comment sent before a reload is not said to be on its way (SA-794)', async () => {
+  const unsentDir = newStore();
+  let s = await setup(undefined, 'SA-1', { unsentDir });
+  const { root } = s;
+  try {
+    const p = await s.open();
+    await given(s, p);
+    typed(p, 'summary', { text: 'Synthetic item', base: 'An older one' });
+    typed(p, 'comment', { text: 'Sent', sent: { n: 7, author: 'user', from: 0 } });
+    p.close();
+    await s.host.dispose();
+    s = await setup(root, 'SA-1', { unsentDir });
+    const next = await s.open();
+    assert.deepEqual(Object.keys(await given(s, next)), ['comment']);
+    const [answer] = next.posts.filter((m) => m.type === 'editResult');
+    assert.deepEqual([answer.n, answer.outcome], [7, 'failed']);
+    assert.match(answer.error, /may not have been added/);
+    assert.doesNotMatch(stored(unsentDir), /An older one/);
+  } finally {
+    await s.host.dispose();
+  }
+});

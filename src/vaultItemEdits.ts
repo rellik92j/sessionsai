@@ -1,5 +1,8 @@
 import type { Item, Priority, Status } from '../vendor/vault/host.cjs';
+import { normalizePath } from './format';
 import type { VaultRules } from './vaultHost';
+import { realFolder } from './vaultServer';
+import { recordedVault } from './workerWorktrees';
 
 /**
  * The edits the agent vault's item panel makes (SA-436), checked in the extension host before anything reaches the
@@ -13,6 +16,14 @@ export type Checked<T> = { ok: true; value: T } | { ok: false; reason: string };
 
 const ok = <T>(value: T): Checked<T> => ({ ok: true, value });
 const no = <T>(reason: string): Checked<T> => ({ ok: false, reason });
+
+/**
+ * An item across vaults (SA-644): another vault can have an item with the same key. A vault goes by its real folder, as for
+ * a worker's start (SA-556).
+ */
+export function vaultItemId(root: string | undefined, key: string): string {
+  return `${normalizePath(recordedVault(root, realFolder).vault)}\0${key}`;
+}
 
 /** The longest summary the vault's MCP server accepts. */
 export const SUMMARY_MAX = 255;
