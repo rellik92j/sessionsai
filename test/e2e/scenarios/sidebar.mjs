@@ -225,20 +225,27 @@ async function clearSearch(frame) {
 /**
  * Keeps the extension's search results from the sidebar's page until `release`, as a busy extension host does. `waiting`
  * waits until a query's results are held. `release` hands the results over in order; `stop` does too, and ends the holding.
+ * It changes what `event.data` gives: a listener added here, capturing or not, runs after the page's own on `window`.
  */
 async function holdSearchResults(frame) {
   await frame.evaluate(() => {
     const held = [];
-    const hold = (e) => {
-      if (e.data?.type !== 'searchResults' || e.data.e2eReleased) return;
-      e.stopImmediatePropagation();
-      held.push(e.data);
-    };
-    window.addEventListener('message', hold, true);
+    const seen = new WeakSet();
+    const own = Object.getOwnPropertyDescriptor(MessageEvent.prototype, 'data');
+    Object.defineProperty(MessageEvent.prototype, 'data', {
+      ...own,
+      get() {
+        const data = own.get.call(this);
+        if (data?.type !== 'searchResults' || data.e2eReleased) return data;
+        if (!seen.has(this)) held.push(data);
+        seen.add(this);
+        return undefined;
+      },
+    });
     window.__e2eHeld = {
       queries: () => held.map((m) => m.query),
       release: () => held.splice(0).forEach((m) => window.dispatchEvent(new MessageEvent('message', { data: { ...m, e2eReleased: true } }))),
-      stop: () => window.removeEventListener('message', hold, true),
+      stop: () => Object.defineProperty(MessageEvent.prototype, 'data', own),
     };
   });
   return {
