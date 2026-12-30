@@ -349,6 +349,8 @@ interface TranscriptTab {
    * is sent, as they would in the chat; a new chat takes them over (tabChat).
    */
   keptErrors?: NoticePiece[];
+  /** The reading of the session, or of a fork's original, that the tab's last chat was made from (dropLeftBehind). */
+  chatMadeFrom?: SessionInfo;
   /** Streamed text arrives many times a second; the page is redrawn at most this often. */
   liveTimer?: NodeJS.Timeout;
   /** The background subagents and shells the log has no end for, as last read. */
@@ -990,6 +992,23 @@ function resetMode(tab: ModeFields, session: SessionInfo): void {
     tab.chatBeforePlan = last.beforePlan;
   }
 }
+
+/**
+ * With no mode picked and no chat in the tab, its mode is the one its session last ran in, wherever that was (SA-312).
+ * A subagent run's tab has none, and a Copilot CLI tab keeps its own.
+ */
+function followMode(tab: TranscriptTab): void {
+  if (!tab.chatModePicked && !tab.chat && !tab.ending && !tab.run && isClaude(tab.session)) {
+    resetMode(tab, pickerSession(tab));
+  }
+}
+
+/**
+ * The chat has no process and none of its processes got as far as its `init`, so the session never ran in the chat's mode;
+ * and the mode it last ran in is another than when the chat was made. The log dates no mode, so leftBehind can't tell.
+ */
+const modeMovedOn = (tab: TranscriptTab, chat: ClaudeChat): boolean =>
+  !chat.active && chat.status.modelId === undefined && !!tab.chatMadeFrom && tab.session.permissionMode !== tab.chatMadeFrom.permissionMode;
 
 /**
  * The to-do panel's contents (Chat here): the list the log leaves, carried on through the calls of the running chat
@@ -2600,6 +2619,8 @@ export class TranscriptPanels {
     if (tab) {
       const switched = sessionKey(tab.session) !== sessionKey(session);
       tab.session = session;
+      // Before the mode is worked out: a subagent run's tab has none, so after a run the session's own would be missed.
+      tab.run = run;
       // The preview tab may switch to a session of another tool, whose chat has other modes. A mode it only started in
       // is the setting's, read again for the new session; one the user picked stays. A chat's own tab never switches.
       const kept = switched && !tab.chatModePicked ? undefined : tab.chatFollows && !tab.chatModePicked ? tab.chatMode : chatModeFor(session, tab.chatMode);
@@ -2634,7 +2655,6 @@ export class TranscriptPanels {
       if (switched || run) {
         tab.ended = undefined;
       }
-      tab.run = run;
       tab.highlight = highlight;
       this.showEnding(tab);
       // Asked for again (the second click of a double-click, say): what came before this no longer counts as elsewhere.
@@ -2732,6 +2752,8 @@ export class TranscriptPanels {
       }
     }
     tab.session = session.cwd ? session : { ...session, cwd };
+    // Its chat may have ended before the tab took it: the mode is the one that left the session in.
+    followMode(tab);
     void this.render(tab);
   }
 
@@ -2781,13 +2803,47 @@ export class TranscriptPanels {
 
   /** The tab's fork has not started, and nothing is starting it. */
   private forkWaits(tab: TranscriptTab): boolean {
-    const fork = tab.run ? undefined : tab.draft?.fork;
     const chat = tab.chat ?? tab.ending;
-    return !!fork && !tab.waiting && !chat?.active && !chat?.status.busy && fork.fork.known === undefined && fork.source.look() === 'none';
+    return !tab.waiting && !chat?.active && !chat?.status.busy && this.forkUnmade(tab);
+  }
+
+  /** The tab is a fork's, and no fork was made yet, though a process may be about to. */
+  private forkUnmade(tab: TranscriptTab): boolean {
+    const fork = tab.run ? undefined : tab.draft?.fork;
+    return !!fork && fork.fork.known === undefined && fork.source.look() === 'none';
+  }
+
+  /**
+   * An open tab takes the model's newest reading of its session, or of the original for a fork not made yet, and the
+   * mode with it (followMode). Every place that takes a newer reading does it here, so that none leaves the tab in an
+   * older mode. Returns whether there was a newer one.
+   */
+  private takeNewest(tab: TranscriptTab): boolean {
+    const before = pickerSession(tab);
+    const newest = this.model.find(sessionKey(before)) ?? before;
+    if (newest === before) {
+      return false;
+    }
+    const fork = tab.draft?.fork;
+    if (!fork) {
+      tab.session = newest;
+    } else if (this.forkUnmade(tab)) {
+      fork.from = newest;
+    } else {
+      // The fork was made from the older reading: what the original does since is not the fork's.
+      return false;
+    }
+    followMode(tab);
+    return true;
   }
 
   /** Draws a fork's tab again when the original has changed, not more often than ForkTab.readAfter allows. */
   private followOriginal(tab: TranscriptTab): void {
+    if (this.forkWaits(tab) && this.takeNewest(tab)) {
+      // The pickers don't wait for the pause: a message sent in it starts the fork with what they show.
+      this.dropLeftBehind(tab);
+      this.postChatState(tab);
+    }
     const fork = tab.draft?.fork;
     if (!fork || fork.fork.point || fork.timer || tab.disposed) {
       return;
@@ -3311,7 +3367,7 @@ export class TranscriptPanels {
           break;
         case 'rename':
           if (await vscode.commands.executeCommand<boolean>('claudeSessions.rename', tab.session)) {
-            tab.session = this.model.find(sessionKey(tab.session)) ?? tab.session;
+            this.takeNewest(tab);
             this.render(tab);
           }
           break;
@@ -3363,7 +3419,7 @@ export class TranscriptPanels {
         case 'refresh':
           // Re-read the log first so the stats are current too.
           await this.model.reload();
-          tab.session = this.model.find(sessionKey(tab.session)) ?? tab.session;
+          this.takeNewest(tab);
           this.render(tab);
           break;
         case 'pinHeader':
@@ -3558,6 +3614,7 @@ export class TranscriptPanels {
         tab.chatMode = settingsShownMode(tab.chatDefaults);
       }
       const mode = tab.chatMode;
+      tab.chatMadeFrom = pickerSession(tab);
       // With nothing picked, the model and level the session last ran on (SA-312), as the pickers show them.
       const probed: Probed = (m) => this.defaultsProber.answer(m);
       const effortSeed = seedEffort(tab, shownDefaults(tab, probed));
@@ -4515,8 +4572,9 @@ export class TranscriptPanels {
           }
           // With no mode picked, the next chat starts in the mode the ended one left the session in (SA-312).
           if (!t.disposed && !t.chat && !t.chatModePicked && !t.run && isClaude(t.session)) {
-            t.session = this.model.find(sessionKey(t.session)) ?? t.session;
-            resetMode(t, pickerSession(t));
+            this.takeNewest(t);
+            // Also with nothing newer now: what was taken while the chat ran left the mode alone.
+            followMode(t);
           }
           this.postChat(t);
         }
@@ -4567,14 +4625,24 @@ export class TranscriptPanels {
    * or another window: the pickers and the next chat then start on what the session last ran with, for anything not
    * picked in the tab (SA-312), and not on what the old chat held. Nothing waits in such a chat: what it could not send
    * went back to the box as its process exited. Its errors stay on the tab, since they may not have been read yet. One
-   * whose session did not move on stays, and its next process goes on as the last one did.
+   * whose session did not move on stays, and its next process goes on as the last one did. A chat that never ran goes
+   * too once only the session's mode changed, and a fork's that made no fork once the original moved on (SA-821).
    */
   private dropLeftBehind(tab: TranscriptTab): void {
-    if (!tab.draft && !tab.run && tab.chat instanceof ClaudeChat && tab.chat.leftBehind(tab.session)) {
+    if (tab.chat instanceof ClaudeChat && !tab.run && (tab.draft ? this.forkLeftBehind(tab, tab.chat) : tab.chat.leftBehind(tab.session) || modeMovedOn(tab, tab.chat))) {
       const errors = tab.chat.live.takeErrors();
       tab.keptErrors = errors.length ? errors : undefined;
       void this.retire(tab);
     }
+  }
+
+  /** The fork's chat has no process, none it let go of may still make the fork, and the original is not as it started from. */
+  private forkLeftBehind(tab: TranscriptTab, chat: ClaudeChat): boolean {
+    if (chat.active || tab.draft?.fork?.fork.left.size || !this.forkUnmade(tab)) {
+      return false;
+    }
+    this.takeNewest(tab);
+    return pickerSession(tab) !== tab.chatMadeFrom;
   }
 
   /**
@@ -5376,10 +5444,7 @@ export class TranscriptPanels {
     if (draft && !full && !(fork && this.forkWaits(tab))) {
       return;
     }
-    const knew = fork?.from;
-    if (fork) {
-      fork.from = this.model.find(sessionKey(fork.from)) ?? fork.from;
-    }
+    let moved = !!fork && this.takeNewest(tab);
     const working = !!fork && this.atWork(fork.from);
     const file = run?.file ?? pickerSession(tab).filePath;
     const sig = draft && !fork ? '' : `${logSignature(await fs.stat(file).catch(() => undefined))}${working ? ' at work' : ''}`;
@@ -5389,20 +5454,12 @@ export class TranscriptPanels {
         return;
       }
       if (tab.shown.sig === sig) {
-        if (fork && fork.from !== knew) {
-          // Drawn after its pause, the tab had read the original before the model did: the pickers go by the model.
-          if (!tab.chatModePicked && !tab.chat && !tab.ending) {
-            resetMode(tab, fork.from);
-          }
-          this.postChatState(tab);
-        }
         // The log is as this tab drew it, but the model may have read it later than the tab did: a new session's
-        // name appended between the model's read and the tab's adopt draw (SA-405). The tab's title follows the model.
-        const fresh = run ? undefined : this.model.find(sessionKey(tab.session));
-        if (fresh) {
-          const moved = fresh !== tab.session;
-          tab.session = fresh;
-          panel.title = fresh.title;
+        // name appended between the model's read and the tab's adopt draw (SA-405), or a turn in another mode
+        // (SA-816). The tab's title and pickers follow the model.
+        if (!run) {
+          moved = this.takeNewest(tab) || moved;
+          panel.title = tab.session.title;
           this.dropLeftBehind(tab);
           if (moved) {
             this.postChatState(tab);
@@ -5412,11 +5469,7 @@ export class TranscriptPanels {
       }
       // The session's stats come from the model, which has re-read the log by the time it fires.
       if (!run) {
-        tab.session = this.model.find(sessionKey(tab.session)) ?? tab.session;
-        // With no mode picked and no chat, the mode follows the one the session last ran in, wherever it ran (SA-312).
-        if (!tab.chatModePicked && !tab.chat && !tab.ending && isClaude(tab.session)) {
-          resetMode(tab, pickerSession(tab));
-        }
+        this.takeNewest(tab);
       }
     }
     this.dropLeftBehind(tab);
