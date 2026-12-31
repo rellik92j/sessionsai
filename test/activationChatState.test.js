@@ -557,6 +557,94 @@ test("SA-266: with no settings level for the model, the effort chip names the mo
   }
 });
 
+test("closing the window ends the chips' and the / menu's short checks with everything they started (SA-842)", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-check-tree-'));
+  const projectsDir = path.join(root, 'claude');
+  const repo = path.join(root, 'repo');
+  const id = '8a8a8a8a-1111-4222-8333-944455556673';
+  const cp = require('child_process');
+  const realSpawn = cp.spawn;
+  const realExecFile = cp.execFile;
+  const realKill = process.kill;
+  // Ids of no real process: a kill that takes the whole tree goes by the id, and is caught here instead.
+  const CHIPS = 2 ** 30;
+  const MENU = CHIPS + 1;
+  const children = new Map();
+  const treeKills = [];
+  const caught = (pid) => {
+    treeKills.push(pid);
+    children.get(pid).kill();
+  };
+  let menu;
+  cp.execFile = (file, args, ...rest) => {
+    if (file !== 'taskkill' || !children.has(Number(args[1]))) return realExecFile(file, args, ...rest);
+    assert.deepEqual(args, ['/pid', args[1], '/T', '/F']);
+    caught(Number(args[1]));
+  };
+  process.kill = (pid, signal) => (children.has(-pid) ? caught(-pid) : realKill.call(process, pid, signal));
+  cp.spawn = (exe, args, opts) => {
+    if (exe !== process.execPath || !args.includes('--input-format')) return realSpawn(exe, args, opts);
+    // The `/` menu's check, which never answers.
+    const child = Object.assign(new EventEmitter(), { pid: MENU, exitCode: null, signalCode: null, stdout: new EventEmitter(), stderr: new EventEmitter() });
+    child.stdin = Object.assign(new EventEmitter(), { write: () => true, end: () => undefined });
+    child.kill = () => {
+      child.signalCode = 'SIGTERM';
+      setImmediate(() => child.emit('exit', null, 'SIGTERM'));
+    };
+    menu = { args, cwd: opts.cwd, detached: opts.detached, env: opts.env };
+    children.set(MENU, child);
+    return child;
+  };
+  const probesBefore = defaultsProbes.length;
+  try {
+    const old = new Date(Date.now() - 60_000);
+    fs.mkdirSync(repo, { recursive: true });
+    const log = path.join(projectsDir, 'C--repo', `${id}.jsonl`);
+    writeSession(path.dirname(log), id, [
+      { type: 'user', message: { content: 'Check tree test' }, cwd: repo, uuid: 'ct-1', timestamp: old.toISOString() },
+      { type: 'assistant', message: { id: 'm1', content: [{ type: 'text', text: 'Ready.' }] }, uuid: 'ct-2', timestamp: old.toISOString() },
+    ]);
+    fs.utimesSync(log, old, old);
+    // The chips' check does not answer either.
+    Object.assign(defaultsProbe, { hold: new Promise(() => {}), pid: CHIPS });
+    const state = {
+      projectsDir,
+      config: { copilotDir: path.join(root, 'none'), vscodeUserDir: path.join(root, 'none'), claudeCommand: process.execPath },
+      providers: {},
+      commands: {},
+      panels: [],
+      panelPosts: [],
+      errors: [],
+      terminals: [],
+      infos: [],
+    };
+    await activateWithSidebar(state);
+    await state.commands['claudeSessions.openTranscript']({ sessionKey: `claude:${id}` });
+    await waitFor(() => defaultsProbes.length > probesBefore, "the chips' check to start");
+    assert.equal(defaultsProbes.length, probesBefore + 1);
+    const chips = defaultsProbes[probesBefore];
+    children.set(CHIPS, chips.child);
+    const asked = state.panels[0].onMessage({ command: 'slashCommands', provisional: true });
+    await waitFor(() => menu, "the menu's check to start");
+    assert.equal(path.resolve(menu.cwd), path.resolve(repo));
+    assert.equal(menu.env, undefined, 'the environment is inherited unchanged');
+    // Elsewhere than on Windows each leads a process group of its own, which is what a kill ends.
+    for (const check of [chips, menu]) assert.equal(!!check.detached, process.platform !== 'win32');
+    await deactivateBundle();
+    await asked;
+    assert.deepEqual([...new Set(treeKills)].sort(), [CHIPS, MENU]);
+    await waitFor(() => !fs.existsSync(chips.cwd), "the chips' check's folder to be removed");
+    assert.ok(fs.existsSync(repo), "the session's folder stays");
+    assert.deepEqual(state.errors, []);
+  } finally {
+    Object.assign(defaultsProbe, { hold: undefined, pid: 0 });
+    cp.spawn = realSpawn;
+    cp.execFile = realExecFile;
+    process.kill = realKill;
+    await stopStandInsAndRemove(root);
+  }
+});
+
 test('SA-257: a mode pick is numbered back to the page, and a Send with a mode from before it does not undo it', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-modeseq-'));
   const projectsDir = path.join(root, 'claude');

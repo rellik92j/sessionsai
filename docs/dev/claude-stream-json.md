@@ -1175,8 +1175,8 @@ in `c:\…` behaves as if it were in another folder:
   each try leaves an empty, locked worktree behind (SA-173).
 
 So every launch goes through `launchFolder` (`src/launchFolder.ts`), which upper-cases the drive letter on Windows: the
-two spawners in `transcriptPanel.ts` (`spawnChat` for the chat, keep-warm pings and Check now; `spawnCopilot` for
-Copilot CLI turns), `claudeTerminalOptions` in `extension.ts` for every terminal, and the copied resume command,
+spawners in `transcriptPanel.ts` (`spawnChat` for the chat and keep-warm pings; `spawnCheck` for Check now and the
+chips' and `/` menu's probes; `spawnCopilot` for Copilot CLI turns), `claudeTerminalOptions` in `extension.ts` for every terminal, and the copied resume command,
 whose `cd "…"` cmd.exe would otherwise keep as typed. VS Code also upper-cases a terminal's drive letter itself, but
 the extension does not rely on that. `activationTerminal.test.js` starts each of these from a `c:\…` folder and checks that
 the process or terminal starts in `C:\…`.
@@ -1432,7 +1432,7 @@ check by itself that fails puts no reason on the line either. A click (`src/usag
 
    ```
    claude -p --input-format stream-json --output-format stream-json --verbose
-          --no-session-persistence --strict-mcp-config --setting-sources user --settings <USAGE_CHECK_SETTINGS>
+          --no-session-persistence --strict-mcp-config --setting-sources user --settings <SHORT_CHECK_SETTINGS>
    ```
 
    - No `--resume` opens no session, and `--no-session-persistence` writes none.
@@ -1445,9 +1445,10 @@ check by itself that fails puts no reason on the line either. A click (`src/usag
      `gcpAuthRefresh`, `otelHeadersHelper`, `customHeadersHelper` and `proxyAuthHelper` to `""`, which counts as not set.
      Tried with `2.1.357` and a settings file whose commands each write a marker file: without those, `initialize` alone
      started `awsAuthRefresh`, `awsCredentialExport` (Bedrock), `gcpAuthRefresh` (Vertex) and `otelHeadersHelper`
-     (telemetry on); with them none ran, and the provider was still named. The last two ran in neither case. A sign-in
-     command may open a browser, and a check starts by itself. Managed settings win over `--settings`, so one set
-     there still runs.
+     (telemetry on), and on Bedrock `customHeadersHelper`; with them none ran, and the provider was still named.
+     `proxyAuthHelper` ran in neither case. A sign-in command may open a browser, and a check starts by itself. Managed
+     settings win over `--settings`, so one set there still runs. The chips' and the `/` menu's probes start with the
+     same settings (`SHORT_CHECK_SETTINGS` in `src/shortCheck.ts`; SA-842).
    - `--strict-mcp-config` with no `--mcp-config` starts no MCP server.
    - The login is still the user's, so the figures are the account's. `--bare` is not used: it skips keychain reads,
      which a subscription login needs.
@@ -1460,17 +1461,28 @@ check by itself that fails puts no reason on the line either. A click (`src/usag
    A reply with plan figures settles it at once. One without waits for the `initialize` reply too, up to 2 s
    (`USAGE_CHECK_ACCOUNT_WAIT_MS`), since only the account tells an API key from a subscription's setup-token (next
    section). Then it closes stdin, and the process exits with code 0. One still running 3 s later is killed.
-   Claude Code does not wait for an `apiKeyHelper` to exit, and leaves it running. So when one may still be running
-   (`keyHelperPending`) stdin stays open for up to 5 s more (`USAGE_CHECK_HELPER_MS`), so that a helper that saves a
-   renewed token is not cut off; the usage line already has its answer. Every 0.5 s `initialize` is sent again: its
-   `account` names the helper as `apiKeySource` once the helper has exited, also when it failed (tried with `2.1.357`
-   and helpers that take 1 and 2 s), and then stdin is closed as above. A setup-token is named with or without a helper,
-   so for a token from the environment `get_settings` is asked too, and with no `apiKeyHelper` in its `effective`
-   settings stdin is closed at once. A helper still running after the 5 s, or when the window closes, is killed with
-   Claude Code. Every kill of a check takes everything it started (`spawnUsageCheck`: `taskkill /T` on Windows, the
-   process group elsewhere), and stderr after it is not logged, since Claude Code calls the killed helper failed. A
-   folder that cannot be removed yet is tried again 2 s later and at each check, which also removes empty ones over 10
-   minutes old.
+   Claude Code does not wait for an `apiKeyHelper` to exit, and leaves it running. So stdin is closed only once one of
+   two things says that none is running (`CheckProcess` in `src/shortCheck.ts`): `get_settings`, asked after the answer,
+   has no `apiKeyHelper` in its `effective` settings, or the login's `account` names the helper as `apiKeySource`, which
+   it does once the helper has exited, also when it failed (tried with `2.1.357` and helpers that take 1 and 2 s). Until
+   then stdin stays open for up to 5 s more (`SHORT_CHECK_HELPER_MS`), so that a helper that saves a renewed token is not
+   cut off, and `initialize` is sent again every 0.5 s; the usage line already has its answer. After the 5 s, or when the
+   window closes, Claude Code is killed with everything it started (`spawnUsageCheck`: `taskkill /T` on Windows, the
+   process group elsewhere). Stderr after a kill is not logged, since Claude Code calls the killed helper failed.
+
+   On Bedrock, on Vertex and with `ANTHROPIC_API_KEY` in the environment, Claude Code starts a helper that is set too, but
+   `account` names the provider or that key, before and after the helper has ended. So with a helper set, those checks
+   always take the 5 s and end with the kill, and the output channel says only that a helper may still have been running.
+   So does a check whose `initialize` or `get_settings` is refused. Tried with `2.1.358` and helpers that end at once,
+   take 4 s and never end, on each of these logins, with a setup-token and with the helper alone: nothing was left
+   running and no folder was left, for this check and for the two probes of sections 16b and 18. A killed Claude Code
+   leaves its `sessions/<pid>.json` behind, which its next start removes.
+
+   One exception: if Claude Code itself exits while a helper runs, the helper is not ended, since on Windows a tree can't
+   be ended once its parent has gone. No such exit was seen.
+
+   A folder that cannot be removed yet is tried again 2 s later and at each check, which also removes empty ones over 10
+   minutes old (`removeOldCheckDirs`).
 4. Stores and broadcasts the figures as a chat's are (step 3 above). On failure the old figures stay, and the line
    shows the reason for 15 s, on one line and cut to 120 characters (the output channel has the whole of it):
    - the CLI was not found or would not start;
@@ -2471,6 +2483,14 @@ settings, so a project's `env` block that changes what an alias resolves to (`AN
 in its answer, and the level it names for that alias can be another model's default. A user `apiKeyHelper` runs on each
 probe, as it does for any `claude` start.
 
+**No sign-in command is started (SA-842).** The probe's `--settings` are the usage check's (section 11): no hook, and no
+command that signs in to a cloud provider or supplies its credentials or headers. Tried with `2.1.357` and `2.1.358`: the
+same model and effort were named on Vertex, and on Bedrock with no service to reach. With Bedrock credentials, Claude
+Code asks Bedrock at each start which models the account has, with a short request to about ten of them. So when the only
+credentials come from `awsCredentialExport` and the account lacks the newest model, the chip can name that newest model,
+and its level, until the chat's first message; the chat itself starts on the right one. The managed settings are reported
+as their own source, so the probe's settings do not change them.
+
 **Nothing is left behind.** `--no-session-persistence` wrote no session log and no folder under `projects/`, and the
 state file got no `projects` entry for the temp folder. A start still writes the state file and its backup (every start
 does), and a `sessions/<pid>.json` entry while the process runs, removed when it exits. A probe took 0.5 to 5 seconds.
@@ -2483,11 +2503,17 @@ does), and a `sessions/<pid>.json` entry while the process runs, removed when it
    asked (SA-192): it names the model a chat with no `--model` starts on, and its `sources` give the managed settings
    Claude Code applies (section 7, "Where managed settings come from").
 2. One short process per model at a time, started through the same launch and spawn helpers as Check now and the `/`
-   menu's probe (`usageCheckLaunch`, `spawnChat`), in a new `sessionsai-defaults-` folder under the temp folder that is
-   removed once the process has exited. Its args: `-p --input-format stream-json --output-format stream-json --verbose
-   --no-session-persistence --strict-mcp-config --setting-sources user --settings {"disableAllHooks":true}`, plus
-   `--model <m>` when there is a model. It sends `get_settings` and nothing else, closes stdin once answered, and is
-   killed 3 seconds later if it has not exited, or after 20 seconds with no answer.
+   menu's probe (`usageCheckLaunch`, `spawnCheck`), in a new `sessionsai-defaults-` folder under the temp folder that is
+   removed once the process has exited, and tried once more 2 seconds later if it could not be. A later probe removes
+   empty ones over 10 minutes old, as the usage check does with its own. Its args: `-p
+   --input-format stream-json --output-format stream-json --verbose --no-session-persistence --strict-mcp-config
+   --setting-sources user --settings <SHORT_CHECK_SETTINGS>`, plus `--model <m>` when there is a model. It sends
+   `get_settings`, closes stdin once answered, and is killed 3 seconds later if it has not exited, or after 20 seconds
+   with no answer. When the reply's `effective` settings have an `apiKeyHelper`, or the reply doesn't say, stdin stays
+   open until `initialize` says that the helper has finished, for 5 seconds at most, and then the process is killed with
+   everything it started, as for the usage check (section 11). On Bedrock, on Vertex and with a key from the environment
+   that is always the case when a helper is set. The chips have their answer before that. A failing helper's own words are
+   kept out of the output channel.
 3. An answer is kept per window for 30 minutes, and asked again at once when the executable, the user's settings file
    or a managed file changes (size or time; a drop-in added or removed too). A failure is not retried for 10 minutes under the same stamp. The chat never waits for a
    probe: it starts and sends as before, and the chips are drawn again when an answer comes.
@@ -2824,8 +2850,12 @@ What the chat does with this (`src/commandProbe.ts`, and `commandsFromInitialize
    confirmed for this folder". A list stored before SA-142 has no descriptions and keeps every name.
 2. **When the menu opens** in such a tab (a `/` typed), the page asks, and one short process runs in the session's
    folder with `-p`, stream-json both ways, `--verbose`, `--no-session-persistence`, `--strict-mcp-config` and
-   `--settings '{"disableAllHooks":true}'`. It is sent `initialize` and nothing else; once the reply comes, its stdin
-   closes, and it is killed if still there 3 s later. Opening a tab starts nothing.
+   `--settings <SHORT_CHECK_SETTINGS>`, as the usage check (section 11): no hook and no cloud sign-in command runs. The
+   list is the same with and without those settings (tried with `2.1.357` on Bedrock, Vertex and with telemetry on; SA-842).
+   It is sent `initialize`, and once the reply comes, `get_settings`, for whether an `apiKeyHelper` is set. With none its
+   stdin closes, and it is killed if still there 3 s later. With one, stdin stays open until the helper is known to have
+   finished, for 5 s at most, and then the process is killed with everything it started, as in section 11; the menu has
+   its list before that. Opening a tab starts nothing.
 3. **The reply is the folder's list**, stored as an `init`'s would be, and sent to the folder's open tabs. A name is
    marked a skill when any stored list said so, or when `.claude/skills/<name>` exists in the folder, `skills/<name>`
    under `CLAUDE_CONFIG_DIR` (else `~/.claude`), or a plugin's skill folder (SA-191, below), or when the reply gives it
