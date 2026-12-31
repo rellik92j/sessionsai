@@ -874,7 +874,7 @@
               },
               "worktree": {
                 "const": false,
-                "description": "false when this project's work is done in the folder itself, with no worktree for a worker. Add Agents to a Repo… saves it for In the folder."
+                "description": "false marks a project whose work is done in the folder itself. Add Agents to a Repo… saves it for In the folder. Start a Worker doesn't use it yet: a worker still gets a worktree by claudeSessions.agentVault.workerWorktree."
               }
             }
           },

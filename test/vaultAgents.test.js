@@ -154,6 +154,8 @@ test('every way of working, with each choice for live systems, gives three agent
       }
       if (how.way === 'pull-requests') continue;
       const live = under(texts.worker, 'Changes outside the folder');
+      // Start a Worker's first message asks every worker for a pull request (until SA-865).
+      assert.match(under(texts.worker, 'Handing it over'), /as far as a worker goes\. It opens no pull request and pushes nothing, also when its first message asks for a pull request\./, name);
       assert.equal(/A change waits for the user's yes/.test(live), how.live === 'ask', name);
       assert.equal(/You make the changes the item asks for yourself/.test(live), how.live === 'auto', name);
       // A copy of live data is never committed, and what has no way back waits in both.
@@ -170,7 +172,8 @@ test('every way of working, with each choice for live systems, gives three agent
       assert.match(live, /the exact command, the folder to run it in,.+whether it comes before or after the merge/, name);
       assert.match(live, /One in your worktree is lost with the worktree, so it is no way back: put it somewhere that outlasts the worktree, outside the repo/, name);
       // Ask first has every change outside the folder wait, and this copy is one.
-      assert.equal(/That copy is the one file you may make outside the folder without a yes/.test(live), how.live === 'ask', name);
+      assert.equal(/Making it is a change outside the folder too, so it waits for the same yes: it is the first step of what you prepare, and the change itself runs only once the copy is there\. Say in the handoff where the copy will be/.test(live), how.live === 'ask', name);
+      assert.doesNotMatch(live, /without a yes/, name);
       if (how.live === 'auto') {
         assert.match(live, /For a change already made,\*\* the yes says that the result is right/, name);
       }
@@ -343,7 +346,7 @@ test('a folder in a repo, or a worktree of it, stands for its main checkout', as
   }
 });
 
-test('where the agents may not go: a vault, the user\'s own folder, a link, a .git that leads nowhere, and a repo Git can not be run in; each is left as it was', async () => {
+test('where the agents may not go: a vault, the user\'s own folder, a link, a folder that is gone, a .git that leads nowhere or is damaged, and a repo Git can not be run in; each is left as it was', async () => {
   const vault = await makeVault();
   git(vault, 'init', '-q');
   const other = await makeVault();
@@ -357,7 +360,15 @@ test('where the agents may not go: a vault, the user\'s own folder, a link, a .g
   const gone = folder();
   fs.symlinkSync(gone, path.join(broken, '.claude'), 'junction');
   fs.rmSync(gone, { recursive: true });
+  const emptyGit = folder({ 'notes.md': 'v1', 'sub/x': '' });
+  fs.mkdirSync(path.join(emptyGit, '.git'));
+  const noHead = repoWith();
+  fs.rmSync(path.join(noHead, '.git', 'HEAD'));
   const cases = [
+    // Git's message for these two is the one for a folder without Git.
+    [emptyGit, {}, /Git could not read it: .*not a git repository \(/],
+    [path.join(emptyGit, 'sub'), {}, /Git could not read it: .*not a git repository \(/],
+    [noHead, {}, /Git could not read it: .*not a git repository \(/],
     [folder({ '.git': `gitdir: ${path.join(TEMP, 'nowhere')}\n` }), {}, /Git could not read it: /],
     // Without Git too.
     [folder({ 'agents/mine.md': agentFile('mine') }), (dir) => ({ userAgents: path.join(dir, 'agents') }), /would be your own/],
@@ -374,6 +385,8 @@ test('where the agents may not go: a vault, the user\'s own folder, a link, a .g
     assert.match((await checkRepo(dir, limits(typeof more === 'function' ? more(dir) : more))).refused ?? '', why);
     assert.deepEqual(everything(dir), before);
   }
+  assert.match((await checkRepo(gone, limits())).refused ?? '', /There is no folder there/);
+  assert.ok(!fs.existsSync(gone));
   const PATH = process.env.PATH;
   process.env.PATH = folder();
   try {
@@ -400,7 +413,7 @@ test('a folder without Git, and a repo with no commit, are places for the agents
   process.env.PATH = folder();
   try {
     assert.match((await placeOf(plain)).noBranches, /Git could not be run/);
-    const defaults = await repoDefaults(none);
+    const defaults = await repoDefaults(none, 'in-the-folder');
     assert.deepEqual([defaults.base, [...defaults.branches], defaults.tests], ['', [], 'npm test']);
     const state = await repoState(none, NO_USER);
     assert.deepEqual([state.ignored, state.agentsInGit, state.files.map((f) => f.exists)], [{ roles: [] }, false, [false, false, false]]);
@@ -449,16 +462,23 @@ test('what the boxes start with: the default branch, the test script, and whethe
   git(TEMP, 'clone', '-q', origin, clone);
   git(clone, 'switch', '-qc', 'my-work');
   git(clone, 'remote', 'rename', 'origin', 'up/stream');
-  const of = async (dir) => {
+  const of = async (dir, way = 'pull-requests') => {
     const place = await placeOf(dir);
-    return { ...(await repoDefaults(place)), remote: place.remote };
+    return { ...(await repoDefaults(place, way)), remote: place.remote };
   };
   let d = await of(clone);
   assert.deepEqual([d.base, d.remote, d.tests], ['my-work', true, '']);
   assert.deepEqual([...d.branches].sort(), ['main', 'my-work', 'release/1.x']);
   git(clone, 'remote', 'rename', 'up/stream', 'origin');
   git(clone, 'remote', 'set-head', 'origin', 'main');
+  git(clone, 'branch', '-qD', 'main');
   assert.equal((await of(clone)).base, 'main');
+  // Local branches: only what is on this computer, since Git can't merge into a branch that only the remote has.
+  d = await of(clone, 'local-branches');
+  assert.deepEqual([d.base, [...d.branches]], ['my-work', ['my-work']]);
+  assert.match(baseProblem('main', d.branches, 'local-branches'), /no local branch named main/);
+  git(clone, 'branch', '-q', 'main', 'origin/main');
+  assert.equal((await of(clone, 'local-branches')).base, 'main');
 
   const scripts = (test) => ({ 'package.json': `\uFEFF${JSON.stringify({ scripts: { test } })}` });
   d = await of(repoWith(scripts('node --test')));
@@ -470,9 +490,9 @@ test('what the boxes start with: the default branch, the test script, and whethe
   git(detached, 'switch', '-q', '--detach');
   assert.equal((await of(detached)).base, '');
 
-  assert.equal(baseProblem(' main ', new Set(['main'])), undefined);
-  assert.match(baseProblem('origin/main', new Set(['main'])), /no branch named origin\/main/);
-  assert.match(baseProblem(' ', new Set(['main'])), /need a branch/);
+  assert.equal(baseProblem(' main ', new Set(['main']), 'pull-requests'), undefined);
+  assert.match(baseProblem('origin/main', new Set(['main']), 'pull-requests'), /no branch named origin\/main/);
+  assert.match(baseProblem(' ', new Set(['main']), 'pull-requests'), /need a branch/);
 });
 
 test('what the confirmation is told: which files Git ignores and by which rule, agents in Git, and agents of the same name', async () => {
@@ -1036,6 +1056,15 @@ test('each way can be chosen, with either text about live systems, asks only wha
   const ui = { way: 'Local branches' };
   await addIn(remote, ui, vault);
   assert.ok(confirmed(ui).detail.includes("Nothing is pushed to the repo's remote."));
+
+  // The base branch box offers the branch checked out, not the remote's default, which is not on this computer.
+  const clone = path.join(TEMP, `f${++made}`);
+  git(TEMP, 'clone', '-q', repoWith(), clone);
+  git(clone, 'switch', '-qc', 'my-work');
+  git(clone, 'branch', '-qD', 'main');
+  const local = { way: 'Local branches' };
+  await addIn(clone, local, vault);
+  assert.equal(local.asked.find((a) => /base branch/.test(a.box ?? '')).value, 'my-work');
 });
 
 test('a folder without Git gets agents for work in it: the other ways are refused with the reason, nothing asks Git, no merge rules, and its workers are saved with no worktree', async () => {
@@ -1120,4 +1149,11 @@ test('in the folder, agents in Git need no commit first, and a file that stays i
   await adder(changed, { vault, candidates: [dir] }).run();
   assert.match(last(changed).text, /changed in the meantime\. Nothing was added/);
   assert.ok(!fs.existsSync(path.join(dir, '.claude')));
+
+  // One that is gone by then is not made again.
+  const gone = folder({ 'notes.md': 'v1' });
+  const deleted = { picks: [theFirst], way: 'In the folder', inputs: [''], answers: [() => (fs.rmSync(gone, { recursive: true }), 'Add')] };
+  await adder(deleted, { vault, candidates: [gone] }).run();
+  assert.match(last(deleted).text, /changed in the meantime\. Nothing was added/);
+  assert.ok(!fs.existsSync(gone));
 });

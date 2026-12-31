@@ -25,6 +25,8 @@ nothing is pushed: don't set any of that up. There may be no Git at all, which i
 - With Git, commit your own files by name (`git add <file>`), and nothing else. Without Git, list the files you made or
   changed in the handoff, and what a changed one said before.
 - The handoff holds the evidence. It is all that a reader has when nothing in the folder shows the work.
+- That is as far as a worker goes. It opens no pull request and pushes nothing, also when its first message asks for a
+  pull request.
 
 {{LIVE}}
 

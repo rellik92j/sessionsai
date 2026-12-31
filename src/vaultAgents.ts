@@ -85,7 +85,7 @@ export interface RepoLimits {
   userAgents: string;
 }
 
-/** Whether `dir` or a folder above it has a `.git`. For when Git itself can't be asked. */
+/** Whether `dir` or a folder above it has a `.git`, also one that Git can't read. */
 function gitAbove(dir: string): boolean {
   for (let at = path.resolve(dir); ; at = path.dirname(at)) {
     if (taken(path.join(at, '.git'))) {
@@ -104,6 +104,10 @@ export async function checkRepo(picked: string, limits: RepoLimits): Promise<Rep
   if (isVault(picked)) {
     return VAULT;
   }
+  // Without this, a folder that is gone would be one without Git, and writing the agents would make it again.
+  if (!limits.probe.isDirectory(picked)) {
+    return { refused: 'There is no folder there.' };
+  }
   let repo = path.resolve(picked);
   let checkedOut = true;
   let noGit: string | undefined;
@@ -113,8 +117,8 @@ export async function checkRepo(picked: string, limits: RepoLimits): Promise<Rep
   } catch (err) {
     const notRun = typeof (err as { code?: unknown }).code === 'string';
     const why = notRun ? `Git could not be run (${message(err)}). Is it installed and on the PATH?` : `Git could not read it: ${message(err)}`;
-    // With a bracket after it only when there is no .git at all. A .git file that leads nowhere is another message.
-    if (notRun ? gitAbove(picked) : !/not a git repository \(/i.test(message(err))) {
+    // Git says "not a git repository (or any of the parent directories)" of a damaged .git too, so look for one.
+    if (gitAbove(picked) || (!notRun && !/not a git repository \(/i.test(message(err)))) {
       return { refused: why };
     }
     noGit = notRun ? why : 'It is in no Git repository. Each worker works in a Git worktree of its own, so the agents need one: run git init there, and make a first commit.';
@@ -157,20 +161,21 @@ export function waysFor(place: Place): Way[] {
 
 /** What the questions start with, and what the base branch is checked against. */
 export interface RepoDefaults {
-  /** Every branch, a remote's without the remote's name. */
+  /** Every branch that can be the base, a remote's without the remote's name. */
   branches: ReadonlySet<string>;
-  /** `origin`'s default branch, else the one checked out; '' when there is neither. */
+  /** `origin`'s default branch, else the one checked out; '' when neither is in `branches`. */
   base: string;
   /** `npm test` when package.json has a test script of its own, else ''. */
   tests: string;
 }
 
-export async function repoDefaults({ repo, git: has }: Place): Promise<RepoDefaults> {
+/** For Local branches only the repo's own branches count: Git can't start one from, or merge into, a branch that only a remote has. */
+export async function repoDefaults({ repo, git: has }: Place, way: Way): Promise<RepoDefaults> {
   if (has === 'none') {
     return { branches: new Set(), base: '', tests: await testCommand(repo) };
   }
   const [refs, remoteList, originHead, head] = await Promise.all([
-    gitOr(['for-each-ref', '--format=%(refname)', 'refs/heads', 'refs/remotes'], repo),
+    gitOr(['for-each-ref', '--format=%(refname)', 'refs/heads', ...(way === 'local-branches' ? [] : ['refs/remotes'])], repo),
     gitOr(['remote'], repo),
     gitOr(['symbolic-ref', '-q', '--short', 'refs/remotes/origin/HEAD'], repo),
     gitOr(['symbolic-ref', '-q', '--short', 'HEAD'], repo),
@@ -202,10 +207,10 @@ async function testCommand(repo: string): Promise<string> {
   }
 }
 
-/** Why `typed` can't be the base branch, or undefined. */
-export function baseProblem(typed: string, branches: ReadonlySet<string>): string | undefined {
+/** Why `typed` can't be the base branch for `way`, or undefined. */
+export function baseProblem(typed: string, branches: ReadonlySet<string>, way: Way): string | undefined {
   const base = typed.trim();
-  return !base ? 'The agents need a branch to start from.' : branches.has(base) ? undefined : `The repo has no branch named ${base}.`;
+  return !base ? 'The agents need a branch to start from.' : branches.has(base) ? undefined : `The repo has no ${way === 'local-branches' ? 'local ' : ''}branch named ${base}.`;
 }
 
 // ------------------------------------------------------------------ what will be written

@@ -35,6 +35,9 @@ there are none, look at the result itself, and write down what you ran or compar
 An item that only changes something outside the folder has no commit and nothing to merge. Run `git switch --detach` all
 the same. Its handoff says that there is no commit, and is all that you hand over.
 
+That is as far as a worker goes. It opens no pull request and pushes nothing, also when its first message asks for a pull
+request.
+
 {{LIVE}}
 
 ### Reviewing

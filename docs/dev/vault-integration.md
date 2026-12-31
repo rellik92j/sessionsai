@@ -557,7 +557,8 @@ writes three files into a repo's `.claude/agents/`, put together from the texts 
   three when a role or a way changes. `test/vaultAgents.test.js` checks every tool they name against the bundled server.
 - **A file that is there is never written over, not even after a yes.** Git may ignore it, and then nothing has the old text.
 - **Without Git, nothing asks Git about the folder.** `checkRepo` says what a folder has in `Place.git`, and everything after
-  it goes by that. If Git can't be run at all, a folder with no `.git` from it up counts as one without Git.
+  it goes by that. Only a folder with no `.git` from it up counts as one without Git, also when Git can't be run. Git's own
+  message is the same for a damaged `.git`, which is refused.
 - **Work in the folder is saved as `"worktree": false`** in the project's entry in `agentVault.projects`. Only `false` means
   anything. An entry without it goes by `agentVault.workerWorktree`.
 - **They go in the main checkout,** where Start a Worker looks. By Claude Code's docs a worktree with a `.claude/agents` of its

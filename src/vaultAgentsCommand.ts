@@ -201,7 +201,7 @@ export class AgentAdder {
     if (!how) {
       return;
     }
-    const blanks = await askBlanks(project, how.way, await repoDefaults(place));
+    const blanks = await askBlanks(project, how.way, await repoDefaults(place, how.way));
     if (!blanks) {
       return;
     }
@@ -449,7 +449,7 @@ async function askBlanks(key: string, way: Way, defaults: RepoDefaults): Promise
         prompt: way === 'pull-requests' ? 'The branch workers start from, and their pull requests go into.' : 'The branch workers start from, and their finished branches are merged into.',
         value: defaults.base,
         ignoreFocusOut: true,
-        validateInput: (v) => baseProblem(v, defaults.branches),
+        validateInput: (v) => baseProblem(v, defaults.branches, way),
       });
   if (base === undefined) {
     return undefined;

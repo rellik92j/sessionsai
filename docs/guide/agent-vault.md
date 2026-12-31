@@ -76,7 +76,10 @@ Pull requests and local branches need a Git repository with at least one commit.
 
 **Pull requests without a GitHub remote, or without the GitHub CLI (`gh`):** a worker stops at a commit on its own branch and names it in its handoff. The orchestrator then gives you the commands to merge it.
 
-**Workers in the folder of a repo:** Start a Worker doesn't use the saved `"worktree": false` yet, so it still makes a worktree for such a worker. Turn `claudeSessions.agentVault.workerWorktree` off before you start one. This turns worktrees off for the workers of all your projects.
+**What Start a Worker doesn't do yet:** it starts every worker as if the way were pull requests.
+
+- Its first message asks every worker for an open pull request. The agents for local branches and for work in the folder are told to open none and to push nothing all the same.
+- It doesn't use the saved `"worktree": false`, so it still makes a worktree for a worker in the folder of a repo. Turn `claudeSessions.agentVault.workerWorktree` off before you start one. This turns worktrees off for the workers of all your projects.
 
 ### Changes outside the folder
 
