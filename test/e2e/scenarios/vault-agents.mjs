@@ -1,17 +1,18 @@
 // The vault-agents area: SessionsAI: Add Agents to a Repo… (SA-500), from the palette and from the Agent Vault view's …
-// menu, and a worker started as the new agent. Each scenario has a vault and a repo of its own in the sandbox, and the
+// menu, and a worker started as the new agent; and SessionsAI: Tailor Agents with Claude… (SA-867). Each scenario has a vault and a repo of its own in the sandbox, and the
 // repo is the project's saved folder, so it is the first row of the folder picker. See docs/dev/e2e.md.
 
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
-import { assert, clickMenuItem, events, modal, ROOT, waitFor } from '../harness.mjs';
+import { assert, clickMenuItem, events, frameWith, modal, projectDirName, ROOT, waitFor } from '../harness.mjs';
 import { withSetting } from './resume.mjs';
 import { assertWorktree, clickStart, eventsSince, markNow, removeOtherVault, runCommand, toastText, vaultHeader, vaultView } from './vault.mjs';
 
 const { VaultService } = createRequire(import.meta.url)(path.join(ROOT, 'vendor', 'vault', 'host.cjs'));
 const COMMAND = 'Add Agents to a Repo…';
+const TAILOR = 'Tailor Agents with Claude…';
 const PROJECTS = 'agentVault.projects';
 const FILES = ['orchestrator.md', 'reviewer.md', 'worker.md'];
 /** What a repo with a package.json is offered. */
@@ -37,9 +38,9 @@ async function box(ctx, title) {
   await waitFor(`the box "${title}"`, async () => (await widget(ctx).isVisible()) && ((await widget(ctx).locator('.quick-input-title').first().innerText()) || '').includes(title), 15_000);
   return widget(ctx).locator('.quick-input-box input').first();
 }
-/** Picks the row of `folder` in the folder picker. */
-async function pickFolder(ctx, folder) {
-  await box(ctx, 'Add Agents to a Repo: folder');
+/** Picks the row of `folder` in the folder picker of the command titled `command`. */
+async function pickFolder(ctx, folder, command = 'Add Agents to a Repo') {
+  await box(ctx, `${command}: folder`);
   await widget(ctx).locator('.quick-input-list .monaco-list-row', { hasText: path.basename(folder) }).first().click();
 }
 
@@ -119,6 +120,26 @@ async function withRepo(ctx, fn, { files = {}, folder, remote, plain } = {}) {
     }
   }
 }
+
+/** Runs the command labelled `label` from the view's … menu. */
+async function fromMenu(ctx, label) {
+  const header = vaultHeader(ctx);
+  await header.hover();
+  await header.locator('.codicon-toolbar-more').click();
+  await clickMenuItem(ctx.page.locator('.monaco-menu .action-item', { hasText: label }).first(), { what: label });
+}
+
+/** The page of the tab Tailor opened, with the message in its box, and that message. Nothing may have started since `since`. */
+async function tailorTab(ctx, since) {
+  const frame = await frameWith(ctx.page, 'body[data-session^="claude:new-"] #composer', "Tailor's tab");
+  const text = await waitFor('the message in the box', () => frame.$eval('#composer-input', (el) => el.value || null), 10_000);
+  assert(text.startsWith("Fit this folder's agent vault agents to how I work."), `the box has ${text.slice(0, 200)}`);
+  // A process would record its start within about a second.
+  await new Promise((r) => setTimeout(r, 2_000));
+  assert(!eventsSince(ctx, since).some((e) => e.event === 'start'), 'something started before the message was sent');
+  return { frame, text };
+}
+const shippedRole = (name) => `---\nname: ${name}\ndescription: Synthetic.\n---\n<!-- SessionsAI agent roles, template 2. -->\n\nSynthetic.\n\n## How work is done here\n\n**In the folder.** Synthetic.\n\n### Checking\n\nSynthetic.\n\n## What you never do\n\nSynthetic.\n`;
 
 const mine = '---\nname: my-worker\ndescription: Synthetic agent that was there before.\n---\n\nMine.\n';
 
@@ -242,6 +263,12 @@ export default {
             await button(toast, "Use for DEMO's Workers").click();
             const saved = await waitFor('the agent to be saved', () => (settings(ctx)[PROJECTS].DEMO.agent ? settings(ctx)[PROJECTS].DEMO : null), 10_000);
             assert(saved.agent === 'worker' && saved.worktree === false, `the setting is ${JSON.stringify(saved)}`);
+            // The message comes back with the other button, which opens Tailor for this folder and asks for none (SA-867).
+            const since = markNow(ctx);
+            const again = ctx.page.locator('.notification-toast', { hasText: "DEMO's workers start in this folder as worker from now on." });
+            await again.waitFor({ state: 'visible', timeout: 10_000 });
+            await button(again, 'Tailor with Claude…').click();
+            await tailorTab(ctx, since);
           },
           { plain: true },
         );
@@ -254,14 +281,11 @@ export default {
         await withRepo(
           ctx,
           async ({ repo }) => {
-            const header = vaultHeader(ctx);
-            const fromMenu = async () => {
-              await header.hover();
-              await header.locator('.codicon-toolbar-more').click();
-              await clickMenuItem(ctx.page.locator('.monaco-menu .action-item', { hasText: COMMAND }).first(), { what: COMMAND });
+            const add = async () => {
+              await fromMenu(ctx, COMMAND);
               await pickFolder(ctx, repo);
             };
-            await fromMenu();
+            await add();
             await takeFirst(ctx, WAY, 'Pull requests');
             await (await box(ctx, 'base branch')).press('Enter');
             const tests = await box(ctx, 'test command');
@@ -281,7 +305,7 @@ export default {
             assert(readFileSync(path.join(agentsDir(repo), 'reviewer.md'), 'utf8').includes('not set here'), 'the empty test command was filled in');
             assert(!existsSync(settingsFile(repo)), 'Not Now wrote the rules');
             // Again, with all three there: it says so, and offers only the rules.
-            await fromMenu();
+            await add();
             const again = await rulesOffer(ctx);
             assert((await again.innerText()).includes('Nothing was added: the agents are there already.'), await again.innerText());
             await ctx.page.keyboard.press('Escape');
@@ -328,6 +352,46 @@ export default {
           await button(await modal(ctx, 'Add agents for DEMO to'), 'Cancel').click();
           await nothing('the confirmation');
         });
+      },
+    },
+    {
+      name: 'vault-agents-tailor',
+      prompt: 'E2E vault agents tailor',
+      async run(ctx) {
+        const files = Object.fromEntries(FILES.map((f) => [f, shippedRole(path.basename(f, '.md'))]));
+        await withRepo(
+          ctx,
+          async ({ repo }) => {
+            const bare = path.join(path.dirname(repo), 'no-agents');
+            mkdirSync(bare);
+            await withSetting(ctx, PROJECTS, { DEMO: { folder: repo }, OTHER: { folder: bare } }, async () => {
+              const since = markNow(ctx);
+              await runCommand(ctx, TAILOR);
+              await pickFolder(ctx, bare, 'Tailor Agents with Claude');
+              const refused = await modal(ctx, "can't be used");
+              const why = await refused.innerText();
+              assert(why.includes('There are no agents to tailor') && why.includes('Nothing was changed.'), why);
+              assert(await button(refused, 'Add Agents…').count(), `no button to add agents: ${why}`);
+              await button(refused, 'Pick Another Folder').click();
+              await pickFolder(ctx, repo, 'Tailor Agents with Claude');
+              const { frame, text } = await tailorTab(ctx, since);
+              assert(text.includes('`worker.md`, `reviewer.md` and `orchestrator.md`'), text);
+              await ctx.page.locator('.tabs-container .tab', { hasText: 'Tailor agents: demo-repo' }).first().waitFor({ state: 'visible', timeout: 5_000 });
+              await frame.press('#composer-input', 'Enter');
+              const { args, session } = await waitFor('the stand-in to start', () => eventsSince(ctx, since).find((e) => e.event === 'start'), 20_000);
+              assert(!args.includes('--agent'), `it started with ${args.join(' ')}`);
+              const log = await waitFor('its log', () => eventsSince(ctx, since).find((e) => e.event === 'log-created' && e.session === session), 20_000);
+              assert(path.basename(path.dirname(log.file)).toLowerCase() === projectDirName(repo).toLowerCase(), `it started in another folder: its log is ${log.file}`);
+              assert(args[args.indexOf('--name') + 1] === 'Tailor agents: demo-repo', `its name is ${args[args.indexOf('--name') + 1]}`);
+              const turn = await waitFor('the message to arrive', () => eventsSince(ctx, since).find((e) => e.event === 'turn-start' && e.session === session), 20_000);
+              assert(turn.text === text, `it got ${turn.text}`);
+              // SessionsAI itself has written nothing.
+              for (const f of FILES) assert(readFileSync(path.join(agentsDir(repo), f), 'utf8') === files[f], `${f} was changed`);
+              assert(claudeFolder(bare) === 'none', `the folder without agents has ${claudeFolder(bare)}`);
+            });
+          },
+          { files },
+        );
       },
     },
     {

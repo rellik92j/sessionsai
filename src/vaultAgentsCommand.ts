@@ -3,10 +3,11 @@ import * as path from 'path';
 import * as vscode from 'vscode';
 import { listAgents } from './agents';
 import { normalizePath } from './format';
-import { baseProblem, Blanks, checkRepo, HowWork, Live, Place, RepoDefaults, repoDefaults, RepoState, repoState, Role, ROLES, roleFiles, roleTexts, Way, waysFor, writeRoles } from './vaultAgents';
+import { baseProblem, Blanks, checkRepo, HowWork, list, Live, Place, RepoDefaults, repoDefaults, RepoState, repoState, Role, ROLES, roleFiles, roleTexts, Way, waysFor, writeRoles } from './vaultAgents';
 import { addRules, Refusal, RuleOffer, ruleOffer, rulesJson } from './vaultAgentRules';
 import type { AgentVaultHost } from './vaultHost';
 import { FolderProbe, GIVE_TO_SESSIONS_SETTING, VAULT_FOLDER_SETTING } from './vaultServer';
+import { readAgents } from './vaultTailor';
 import { projectEntry, withProjectEntry, WORKER_PROJECTS_SETTING } from './vaultWorker';
 import { pickRepoFolder } from './vaultWorkerStart';
 
@@ -17,6 +18,7 @@ const TITLE = 'Add Agents to a Repo';
 const ADD = 'Add';
 const ANOTHER = 'Pick Another Folder';
 const ANOTHER_WAY = 'Choose Another Way';
+const TAILOR = 'Tailor with Claude…';
 const WORKER: Role = 'worker';
 const ADD_RULES = 'Add Rules';
 const COPY_RULES = 'Copy Rules';
@@ -38,8 +40,6 @@ const LIVE_ROWS: ReadonlyArray<{ label: string; detail: string; live: Live }> = 
 const message = (err: unknown) => (err instanceof Error ? err.message : String(err));
 const config = () => vscode.workspace.getConfiguration('claudeSessions');
 const vaultSetting = () => (config().get<string>(VAULT_FOLDER_SETTING, '') ?? '').trim();
-/** "a", "a and b", "a, b and c". */
-const list = (words: readonly string[]) => [words.slice(0, -1).join(', '), words.at(-1)].filter(Boolean).join(' and ');
 const fileNames = (paths: readonly string[]) => list(paths.map((p) => path.basename(p)));
 
 /** What the chosen way means in this folder, in words. `gh` as in `confirmation`. */
@@ -153,7 +153,52 @@ export interface AgentAdderDeps {
   folderCandidates: (project: string) => string[];
   /** Runs the GitHub CLI; rejects when it can't. */
   gh: (args: string[], cwd: string) => Promise<string>;
+  /** Tailor Agents with Claude in `repo` (vaultTailorCommand.ts). It says itself what goes wrong. False while an earlier start of it still asks something: this one is not begun then. */
+  tailor: (repo: string) => boolean;
   log: (line: string) => void;
+}
+
+/** Why a folder can't be used, and a button for what helps, if anything does. */
+export interface Refused {
+  refused: string;
+  instead?: { label: string; run: () => void };
+}
+
+/** Says that `folder` can't be used, and why. Whether another one is to be picked, which is asked only if `again`. */
+export async function sayRefused(folder: string, { refused, instead }: Refused, again: boolean): Promise<boolean> {
+  const buttons = [...(again ? [ANOTHER] : []), ...(instead ? [instead.label] : [])];
+  const answer = await vscode.window.showWarningMessage(`${folder} can't be used.`, { modal: true, detail: `${refused} Nothing was changed.` }, ...buttons);
+  if (answer !== undefined && answer === instead?.label) {
+    instead.run();
+  }
+  return answer === ANOTHER;
+}
+
+/** Start a Worker's folder picker, again after a folder that `check` refuses. Undefined when it is left. */
+export async function pickChecked<T extends object>(title: string, project: string | undefined, candidates: string[], check: (folder: string) => Promise<T | Refused>): Promise<T | undefined> {
+  for (;;) {
+    const picked = await pickRepoFolder(
+      {
+        folderCandidates: () => candidates,
+        isDirectory: (p) => !!statSync(p, { throwIfNoEntry: false })?.isDirectory(),
+        pick: (rows, opts) => Promise.resolve(vscode.window.showQuickPick(rows, { ...opts, matchOnDescription: true, ignoreFocusOut: true })),
+        chooseFolder: async (dialog) =>
+          (await vscode.window.showOpenDialog({ title: dialog, canSelectFiles: false, canSelectFolders: true, canSelectMany: false, openLabel: 'Choose Folder' }))?.[0]?.fsPath,
+      },
+      project,
+      title,
+    );
+    if (!picked) {
+      return undefined;
+    }
+    const found = await check(picked);
+    if (!('refused' in found)) {
+      return found;
+    }
+    if (!(await sayRefused(picked, found, true))) {
+      return undefined;
+    }
+  }
 }
 
 /** The questions, the confirmation and what comes after. Until Add is clicked, leaving any step changes nothing. */
@@ -185,16 +230,17 @@ export class AgentAdder {
       return;
     }
     const { root, project } = vault;
-    const place = await this.pickRepo(project, root);
+    // The project's saved folder first.
+    const saved = projectEntry(config().get<unknown>(WORKER_PROJECTS_SETTING), project).folder;
+    const place = await pickChecked<Place>(TITLE, project, [...(saved ? [saved] : []), ...this.deps.folderCandidates(project)], (folder) => this.check(folder, root));
     if (!place) {
       return;
     }
     const { repo, dir } = place;
     if (roleFiles(dir).every((f) => f.exists)) {
       const rules = await this.offerRules(place, root, 'Nothing was added: the agents are there already.');
-      void vscode.window.showInformationMessage(
-        `${dir} already has ${list(ROLES.map((r) => `${r}.md`))}, so nothing was added. For a fresh copy of one, rename or delete it and run ${TITLE}… again.${rules ?? ` The ${place.git === 'none' ? 'folder' : 'repo'}'s settings have the rules that ask before ${askedBefore(place)}.`}`,
-      );
+      const there = `${dir} already has ${list(ROLES.map((r) => `${r}.md`))}, so nothing was added. For a fresh copy of one, rename or delete it and run ${TITLE}… again.${rules ?? ` The ${place.git === 'none' ? 'folder' : 'repo'}'s settings have the rules that ask before ${askedBefore(place)}.`}`;
+      await this.offer(place, there);
       return;
     }
     const how = await askHow(place);
@@ -247,10 +293,7 @@ export class AgentAdder {
     }
     const commit = done.added.length && state.agentsInGit && how.way !== 'in-the-folder' ? ' Commit them before you start a worker.' : '';
     const rules = (await this.offerRules(place, root, done.added.length ? 'The agents are added.' : 'Nothing was added: the agents were there by then.')) ?? '';
-    void this.offerWorker(`${added}${kept}${commit}${rules}`, project, place, how.way, setting).catch((err) => {
-      this.deps.log(`Add agents: ${message(err)}`);
-      void vscode.window.showErrorMessage(`The claudeSessions.${WORKER_PROJECTS_SETTING} setting could not be changed: ${message(err)}`);
-    });
+    await this.offer(place, `${added}${kept}${commit}${rules}`, await this.workerOffer(project, place, how.way, setting));
   }
 
   /**
@@ -349,36 +392,38 @@ export class AgentAdder {
     return checkRepo(folder, { probe: this.deps.probe, vault, userAgents: this.deps.userAgents() });
   }
 
-  /** Start a Worker's folder picker, with the project's saved folder first, again after a folder that can't be used. */
-  private async pickRepo(project: string, vault: string): Promise<Place | undefined> {
-    const saved = projectEntry(config().get<unknown>(WORKER_PROJECTS_SETTING), project).folder;
-    for (;;) {
-      const picked = await pickRepoFolder(
-        {
-          folderCandidates: (p) => [...(saved ? [saved] : []), ...this.deps.folderCandidates(p)],
-          isDirectory: (p) => !!statSync(p, { throwIfNoEntry: false })?.isDirectory(),
-          pick: (rows, opts) => Promise.resolve(vscode.window.showQuickPick(rows, { ...opts, matchOnDescription: true, ignoreFocusOut: true })),
-          chooseFolder: async (title) =>
-            (await vscode.window.showOpenDialog({ title, canSelectFiles: false, canSelectFolders: true, canSelectMany: false, openLabel: 'Choose Folder' }))?.[0]?.fsPath,
-        },
-        project,
-        TITLE,
-      );
-      if (!picked) {
-        return undefined;
+  /**
+   * The command's last message: `done`, with `worker`'s button if it has one, and Tailor with Claude… if the agents in the
+   * folder can be tailored now (SA-867). After a click it comes back with the other button, so neither choice is lost: also
+   * when the click on `worker`'s saved nothing, and with both when Tailor is busy.
+   * The command doesn't wait for it: it can stay up for as long as the user likes.
+   */
+  private async offer({ repo, dir }: Place, done: string, worker?: WorkerOffer): Promise<void> {
+    let use = worker;
+    let tailor = 'files' in (await readAgents(dir).catch(() => ({})));
+    void (async () => {
+      for (let text = done; ; ) {
+        const buttons = [...(use ? [use.button] : []), ...(tailor ? [TAILOR] : [])];
+        const parts = [text, use?.question, tailor && 'Claude can fit the agents there to how you work.'];
+        const picked = await vscode.window.showInformationMessage(parts.filter(Boolean).join(' '), ...buttons);
+        if (picked === TAILOR) {
+          tailor = !this.deps.tailor(repo);
+          text = tailor ? `Tailor Agents with Claude is still open from an earlier start. Finish or close that first, then click again for the agents in ${dir}.` : '';
+        } else if (use && picked === use.button) {
+          text = (await use.save()) ? use.saved : `The agents are in ${dir}.`;
+          use = undefined;
+        } else {
+          return;
+        }
+        if (!use && !tailor) {
+          return;
+        }
       }
-      const found = await this.check(picked, vault);
-      if (!('refused' in found)) {
-        return found;
-      }
-      if ((await vscode.window.showWarningMessage(`${picked} can't be used.`, { modal: true, detail: `${found.refused} Nothing was changed.` }, ANOTHER)) !== ANOTHER) {
-        return undefined;
-      }
-    }
+    })().catch((err) => this.deps.log(`Add agents: ${message(err)}`));
   }
 
-  /** Says `done`, and offers to start the project's workers as the new agent, unless they are already. Only the click saves that. */
-  private async offerWorker(done: string, project: string, { repo, git }: Place, way: Way, setting: string): Promise<void> {
+  /** The offer to start the project's workers as the new agent; undefined when they are already, or no such agent is there. Only the click saves it. */
+  private async workerOffer(project: string, { repo, git }: Place, way: Way, setting: string): Promise<WorkerOffer | undefined> {
     // Work in the folder gets no worktree, whatever the setting for every project says.
     const entry = { folder: repo, agent: WORKER, ...(way === 'in-the-folder' ? { worktree: false as const } : {}) };
     const now = projectEntry(config().get<unknown>(WORKER_PROJECTS_SETTING), project);
@@ -387,21 +432,41 @@ export class AgentAdder {
     // A worker.md that was there may hold an agent of another name.
     const there = (await listAgents(repo, this.deps.userAgents())).some((a) => a.scope === 'project' && a.name === WORKER);
     if (saved || !there) {
-      void vscode.window.showInformationMessage(done);
-      return;
+      return undefined;
     }
-    const USE = `Use for ${project}'s Workers`;
+    const here = `in this ${git === 'none' ? 'folder' : 'repo'} as ${WORKER} from now on`;
     const before = now.agent && (elsewhere || now.agent !== WORKER) ? ` in place of ${now.agent}${elsewhere ? ` in ${now.folder}` : ''}` : elsewhere ? ` in place of ${now.folder}` : '';
-    if ((await vscode.window.showInformationMessage(`${done} Start ${project}'s workers in this ${git === 'none' ? 'folder' : 'repo'} as ${WORKER} from now on${before}?`, USE)) !== USE) {
-      return;
-    }
-    if (vaultSetting() !== setting) {
-      // The message can stay up for a long time, and another vault may have a project with this key.
-      void vscode.window.showWarningMessage('Nothing was saved: the agent vault folder setting has changed since.');
-      return;
-    }
-    await config().update(WORKER_PROJECTS_SETTING, withProjectEntry(config().get<unknown>(WORKER_PROJECTS_SETTING), project, entry), vscode.ConfigurationTarget.Global);
+    return {
+      button: `Use for ${project}'s Workers`,
+      question: `Start ${project}'s workers ${here}${before}?`,
+      saved: `${project}'s workers start ${here}.`,
+      save: async () => {
+        if (vaultSetting() !== setting) {
+          // The message can stay up for a long time, and another vault may have a project with this key.
+          void vscode.window.showWarningMessage('Nothing was saved: the agent vault folder setting has changed since.');
+          return false;
+        }
+        try {
+          await config().update(WORKER_PROJECTS_SETTING, withProjectEntry(config().get<unknown>(WORKER_PROJECTS_SETTING), project, entry), vscode.ConfigurationTarget.Global);
+          return true;
+        } catch (err) {
+          this.deps.log(`Add agents: ${message(err)}`);
+          void vscode.window.showErrorMessage(`The claudeSessions.${WORKER_PROJECTS_SETTING} setting could not be changed: ${message(err)}`);
+          return false;
+        }
+      },
+    };
   }
+}
+
+/** Use for … Workers in the command's last message. */
+interface WorkerOffer {
+  button: string;
+  question: string;
+  /** What the message says once it is saved. */
+  saved: string;
+  /** False when it was not saved, which it has said. */
+  save(): Promise<boolean>;
 }
 
 /** Whether a folder checked again is still the `place` it was: the same one, and with Git only if it had it. */

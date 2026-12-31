@@ -8,9 +8,11 @@ three starting points. This page has the draft texts, and what came of trying th
 **Built since:** the texts and the protocol's changes (SA-863). What ships is in `templates/`, and has changed from the
 drafts here, which stay as they were tried. [`vault-integration.md`](vault-integration.md) says how the files are put
 together. The questions in Add Agents are built too (SA-864), and so is the way Start a Worker starts (SA-865), with one
-more sentence for a worker with no agent. All after them is not built yet.
+more sentence for a worker with no agent. Tailor is built for agents that have the part (SA-867). Its message has changed
+from the draft here: it says where the part ends, and doesn't let work move between a worktree and the folder. The new
+wording was not tried in a real session. The changeover (SA-872) and the rules for live systems (SA-866) are not built yet.
 
-*Add Agents* and *Start a Worker* are SessionsAI's commands of those names. *Tailor* is a planned one: a Claude Code
+*Add Agents* and *Start a Worker* are SessionsAI's commands of those names. *Tailor* is Tailor Agents with Claude…: a Claude Code
 session that fits the part to a folder by asking the user a few questions. The *protocol* is the vault's `PROTOCOL.md`,
 which every agent reads first. A *live system* is anything in use outside the folder, such as a server or a database.
 

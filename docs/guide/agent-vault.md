@@ -52,9 +52,9 @@ They are for Claude Code only. Run the command from the Command Palette or the A
 5. **Check the base branch**, which workers start from and finished work goes into, **and the test command.** Leave the test command empty to have the agents look in the repo's own instructions. For work in the folder there is no branch to ask for, and the command is for any check you have. Leave it empty if there is none.
 6. **Check the list of files, and click Add.** Nothing is written before that. The list also says how work will be done, whether Git will track the files, and what else to know about this folder.
 
-A file that is already there is never written over. For a fresh copy, rename or delete the file and run the command again. The files are yours: change them to fit how you work.
+A file that is already there is never written over. For a fresh copy, rename or delete the file and run the command again. The files are yours: change them to fit how you work, or [have Claude do it](#tailoring-the-agents-with-claude).
 
-SessionsAI then offers to [have Claude Code ask before a merge, release or publish](#what-keeps-the-agents-from-merging-by-themselves), and to use the new worker for that project. **Use for … Workers** saves the folder and the agent in `claudeSessions.agentVault.projects`, so [Start a Worker](#starting-a-worker-on-an-item) no longer asks for them. For work in the folder it also saves `"worktree": false`, so that Start a Worker makes no worktree.
+SessionsAI then offers to [have Claude Code ask before a merge, release or publish](#what-keeps-the-agents-from-merging-by-themselves), and to use the new worker for that project. **Use for … Workers** saves the folder and the agent in `claudeSessions.agentVault.projects`, so [Start a Worker](#starting-a-worker-on-an-item) no longer asks for them. For work in the folder it also saves `"worktree": false`, so that Start a Worker makes no worktree. **Tailor with Claude…** is in the same message, which comes back with the other button after you click one.
 
 **Commit them, or keep them to yourself.** Everyone who has the repo gets committed agents, along with your project's key. A repo that already has agents in Git needs these committed too before a worker can start as one of them in a worktree (see [Starting a worker on an item](#starting-a-worker-on-an-item)).
 
@@ -87,7 +87,30 @@ Some work changes more than files: a server, a database, the settings of somethi
 
 Both are instructions to the agents, and nothing enforces them. If a wrong change would do real harm, choose the first one, and give the agents a login that can only read.
 
-To choose differently later, delete the three files and run the command again. First copy anything you changed in them.
+To choose differently later, [ask Claude to change it](#tailoring-the-agents-with-claude). Or delete the three files and run Add Agents again. First copy anything you changed in them.
+
+### Tailoring the agents with Claude
+
+The text on how work is done is a starting point. **SessionsAI: Tailor Agents with Claude…** opens a Claude Code session that fits it to your folder: your real commands, how you check that something is right, and what has to wait for your yes.
+
+Run it from the Command Palette or the Agent Vault view's **…** menu, both once a vault folder is set, or click **Tailor with Claude…** in the message at the end of Add Agents.
+
+1. **Pick the folder** with the agents. A folder inside a repo, or a worktree of it, stands for the repo's main checkout.
+2. **Send the message** that waits in the new Chat here tab. Nothing runs before that, and you can add to it first. With `claudeSessions.agentVault.startWorkerIn` set to `terminal`, a terminal opens instead and the message is sent at once.
+3. **Answer Claude's questions**, five at most: where finished work goes, how you see that it is right, what the agents work on outside the folder, what waits for your yes, and what they must never touch. Claude reads the folder first and changes nothing until you answer.
+4. **Read the old and the new text**, which Claude shows you at the end. If Git has the agents, commit the changed files: a worker or reviewer in a worktree gets the committed ones.
+
+**What Claude may change** is one part, the same in every file: from the heading "How work is done here" to the next heading of the same size. The rest says what holds everywhere, such as what counts as your yes. If you ask for something that goes against it, Claude is told to say so instead of writing it.
+
+**That limit is an instruction.** SessionsAI writes nothing itself and doesn't check the result, so read the new text before you rely on it. Claude Code guards the `.claude` folder, even if one of your rules allows the edit: in **Ask me** and **Accept edits** it asks you first, in **Auto** its own check decides, and in the `dontAsk` mode it refuses. In the `bypassPermissions` mode there is no such guard: Claude Code writes there without asking you.
+
+**To move between a worktree for each item and work in the folder itself**, don't use Tailor. Other lines in the files and a setting have to change too. Rename the three files so that they no longer end in `.md`, such as `worker.md.old`, and run Add Agents again for new ones. Then use Tailor for what you want to keep from the old ones.
+
+**Agents from SessionsAI 0.6.103 to 0.6.106** have no such part, because how work is done is mixed in all through. SessionsAI says so and starts nothing. Rename them in the same way, run Add Agents for new ones, and tailor those.
+
+**Other agents:** only `worker.md`, `reviewer.md` and `orchestrator.md` are looked at. One without that part, or with its heading twice, is left out, and a message names it. If none has the part, SessionsAI says why and starts nothing. It also refuses the folders that Add Agents refuses.
+
+The session starts with no agent. If your Claude Code settings name one in `agent`, Claude Code uses that one all the same, and an agent such as `orchestrator` can't edit files. Take the setting out while you do this.
 
 ### What keeps the agents from merging by themselves
 

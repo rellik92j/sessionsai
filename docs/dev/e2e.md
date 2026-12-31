@@ -1448,7 +1448,8 @@ throwaway vault of six items whose dates are counted from today, the last on the
 | `vault-tab-due` | Due sorts earliest first, then latest first, with the items that have no date last both times. An overdue open item has the warning icon and says "overdue" to a screen reader; one due later and a done one do not. The same on the cards, where the date is whole and no card is too short. |
 | `vault-cards-filter-while-saving` | With the vault's write lock held by another program, a card dragged to In Progress is filtered out while it is being saved, then Clear Filters: it is where it was dropped, still marked. The lock gone, it is saved. |
 
-Area `vault-agents`, `test/e2e/scenarios/vault-agents.mjs`, the guide's "Adding agents to a repo" (SA-500). Each scenario has a
+Area `vault-agents`, `test/e2e/scenarios/vault-agents.mjs`, the guide's "Adding agents to a repo" (SA-500) and
+"Tailoring the agents with Claude" (SA-867). Each scenario has a
 vault with one ready item and a repo with one commit, both its own (`withRepo`); the repo is the project's saved folder, so
 the picker has it.
 
@@ -1456,9 +1457,10 @@ the picker has it.
 |---|---|
 | `vault-agents-add-and-start` | From the palette, in a repo with a remote: Pull requests is the first way of working, the base branch and the test command are filled in, a confirmation that names the three files and the way, and nothing written before Add. Then the offer of the rules that ask before a merge, release or publish (SA-600), which names the file and each rule; only Add Rules writes them. The agent is saved for the project only on a click. A worker then starts from the view's button with `--agent worker`, and its `--settings` file has the rules. |
 | `vault-agents-local-branches` | In a repo with no remote, Local branches is the first way of working and asking before each change the first choice for live systems. The confirmation says both, the three files hold both texts, and the rules offered have none for `gh pr merge`. |
-| `vault-agents-no-git` | In a folder with no Git: Pull requests is refused with the reason, and Choose Another Way goes back to the question. In the folder, the first way, asks for the checks and for no branch, writes the three files, and offers no rules. The click saves the agent with `"worktree": false`. |
+| `vault-agents-no-git` | In a folder with no Git: Pull requests is refused with the reason, and Choose Another Way goes back to the question. In the folder, the first way, asks for the checks and for no branch, writes the three files, and offers no rules. The click saves the agent with `"worktree": false`, and the message comes back with Tailor with Claude…, which opens its tab with the message in the box. |
 | `vault-agents-existing-kept` | From the view's **…** menu, with a `worker.md` in the repo: the confirmation says it stays, and it does; the other two are added. Not Now to the rules leaves no `settings.json`. Run again, it offers the rules once more, and after Escape says all three agents are there. |
 | `vault-agents-cancel` | Escape in the folder picker, at the way of working, at the live systems and at the base branch, and Cancel in the confirmation: each writes nothing, no `settings.json` either. |
+| `vault-agents-tailor` | Tailor Agents with Claude… from the palette: a folder with no agents is refused, with Add Agents… and Pick Another Folder. In one with the three files, a tab named for the folder has the message in its box and nothing runs. Sent, it starts the stand-in there with no `--agent`. The files are as they were. |
 | `vault-agents-refused` | The vault's folder is refused, saying why, with nothing written. Pick Another Folder brings the picker back. |
 
 Area `vault-create`, `test/e2e/scenarios/vault-create.mjs`, the guide's "Getting started: creating an agent vault" (SA-499). It is

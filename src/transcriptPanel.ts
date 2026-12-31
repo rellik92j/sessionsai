@@ -417,9 +417,10 @@ interface TranscriptTab {
    * `agent`, when one was picked, is the Claude Code agent the session starts as (`--agent` on its first process).
    * `oneClick`: opened by the one-click Continue in New Session, so a start error names the setting that sends it back
    * to the session's own tool. `name`: the name the session starts with (`--name` on its first process), Continue in
-   * New Session's "Continued: <title>". `fork`: the session is to be a fork (openFork).
+   * New Session's "Continued: <title>". `fork`: the session is to be a fork (openFork). `message`: what waits in the tab's
+   * box for the user to send (openWaiting), held until its page has loaded, and given once.
    */
-  draft?: { cwd: string; sessionId?: string; agent?: string; oneClick?: boolean; name?: string; fork?: ForkTab };
+  draft?: { cwd: string; sessionId?: string; agent?: string; oneClick?: boolean; name?: string; fork?: ForkTab; message?: ChatMessage };
   /** The stand-in's key, for the first page drawn after adopt, so the page carries over what was typed in its box. */
   adoptedFrom?: string;
   /**
@@ -2768,6 +2769,16 @@ export class TranscriptPanels {
     return 'unsent';
   }
 
+  /**
+   * Opens a tab for a new Claude Code session in `cwd`, named `name`, with `text` in its message box (SA-867). As in
+   * openNew's with no `first`, nothing starts until the user sends it, and it then starts as any first message does.
+   */
+  async openWaiting(cwd: string, name: string, text: string): Promise<void> {
+    const tab = this.create({ ...draftSession(cwd), title: name }, [], false);
+    tab.draft = { cwd, name, message: { text } };
+    await this.render(tab);
+  }
+
   /** Whether a new session's tab is open or, once closed, a chat or a terminal here has the session it started (SA-865). */
   private stillOpen(tab: TranscriptTab): boolean {
     if (!tab.disposed || this.chatHolds(tab.session)) {
@@ -3203,11 +3214,12 @@ export class TranscriptPanels {
         for (const back of tab.run ? tab.runUnsent ?? [] : []) {
           panelPost(tab, { type: 'runMessageUnsent', ...back });
         }
-        // The message a fork was asked for at (SA-739). The page keeps what is in its box from then on.
-        const forkTab = tab.draft?.fork;
-        if (forkTab?.message) {
-          panelPost(tab, { ...restoreMessages([forkTab.message]), focus: true });
-          forkTab.message = undefined;
+        // The message a fork was asked for at (SA-739), or one a new session opened with (openWaiting). The page keeps
+        // what is in its box from then on.
+        const waiting = tab.draft?.fork ?? tab.draft;
+        if (waiting?.message) {
+          panelPost(tab, { ...restoreMessages([waiting.message]), focus: true });
+          waiting.message = undefined;
         }
         // The message box's editor context chip (SA-345): a page drawn anew starts without it.
         this.postEditorContext(tab);

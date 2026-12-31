@@ -68,6 +68,7 @@ import { readIfThere, repoTrusted } from './workerSettings';
 import { gh, registerWorkerWorktrees, workerGit, worktreeRecords } from './workerWorktreesWiring';
 import { OPEN_VAULT_ITEM_COMMAND, VAULT_ROW_MENU } from './vaultRowMenu';
 import { ADD_AGENTS_COMMAND, AgentAdder } from './vaultAgentsCommand';
+import { AgentTailor, TAILOR_AGENTS_COMMAND } from './vaultTailorCommand';
 import { CREATE_VAULT_COMMAND, VaultCreator } from './vaultCreateCommand';
 import { OPEN_VAULT_TAB_COMMAND, VaultTab } from './vaultTab';
 import { revealVaultViewOnFirstFolder, VaultView } from './vaultView';
@@ -1356,7 +1357,7 @@ export function activate(context: vscode.ExtensionContext): void {
 
   // ---------- Start a worker on a ready vault item (SA-438) ----------
 
-  /** What a worker puts on a terminal's command line. Its message always has a double quote, so a script needs the file. */
+  /** What a worker, or Tailor Agents, puts on a terminal's command line. The message always has a double quote, so a script needs the file. */
   const workerStart = (agent: string | undefined, text: { name: string; prompt: string }): ClaudeStart => ({
     agent,
     name: text.name,
@@ -1364,6 +1365,53 @@ export function activate(context: vscode.ExtensionContext): void {
     messageFile: true,
     settingsDir: workerSettingsDir,
   });
+  /**
+   * Starts Claude Code in a terminal in `cwd` with `prompt` as its first message, for `what` in the log. What says whether
+   * the session is still open in this window: there, or wherever it was continued (SA-865). Undefined, after saying why,
+   * when nothing was started.
+   */
+  const vaultTerminal = async ({ cwd, agent, name, prompt }: { cwd: string; agent?: string; name: string; prompt: string }, what: string): Promise<(() => boolean) | undefined> => {
+    // For a worker, checked before its worktree was made too (terminalRefusal): a relative PATH entry is read from the
+    // worktree now, and the setting may have changed.
+    const command = claudeForTerminal(cwd, workerStart(agent, { name, prompt }));
+    if (!command) {
+      return undefined;
+    }
+    let terminal: vscode.Terminal | undefined;
+    let sessionId: string | undefined;
+    try {
+      terminal = await claudeTerminal(
+        command,
+        { cwd, name, message: prompt },
+        (l) => {
+          sessionId = l.sessionId;
+          return claudeNewSessionArgs({ agent }, l.name, l.message, l.lead, l.sessionId);
+        },
+        // The session's own git works on its folder's repository too, as workerGit does.
+        (shell) =>
+          vscode.window.createTerminal({
+            ...claudeTerminalOptions(`Claude Code · ${name.slice(0, 40)}`, cwd),
+            ...shell,
+            env: { ...terminalGitEnv(process.env), ...shell.env },
+          }),
+      );
+    } catch (err) {
+      // createTerminal's, say: claudeTerminal tells of claudeShell's itself. Told here, so a worker's worktree goes as for
+      // any start that ran nothing.
+      logChat(`${what} in a terminal: ${(err as Error).message}`);
+      vscode.window.showErrorMessage((err as Error).message);
+    }
+    if (!terminal) {
+      return undefined;
+    }
+    const made = terminal;
+    made.show();
+    return () => {
+      // The id is known only with the vault server given (VaultInjection), which a new session's arguments then name.
+      const session = made.exitStatus === undefined || !sessionId ? undefined : model.find(`claude:${sessionId}`);
+      return made.exitStatus === undefined || (!!session && takenMeanwhile(session));
+    };
+  };
   const workerHost = agentVaultHost;
   // The worktrees it makes, offered for removal once their items close, and the settings files' sweep (SA-459).
   registerWorkerWorktrees(context, {
@@ -1377,15 +1425,15 @@ export function activate(context: vscode.ExtensionContext): void {
     log: logChat,
     record: e2eRecord,
   });
+  const workspaceFolders = (): string[] => (vscode.workspace.workspaceFolders ?? []).filter((f) => f.uri.scheme === 'file').map((f) => f.uri.fsPath);
   /** The folders a project's repo may be: the workspace's, then those of loaded sessions that worked on its items, newest first. */
   const projectFolders = (project: string): string[] => {
-    const out = (vscode.workspace.workspaceFolders ?? []).filter((f) => f.uri.scheme === 'file').map((f) => f.uri.fsPath);
     const linked = model.allSessions
       .filter((s) => vaultLinks.items(s).owned.some((o) => o.key.startsWith(`${project}-`)))
       .sort((a, b) => sortTime(b) - sortTime(a))
       .map((s) => projectPath(s))
       .filter((p): p is string => !!p);
-    return [...out, ...linked.slice(0, 20)];
+    return [...workspaceFolders(), ...linked.slice(0, 20)];
   };
   // Add Agents to a Repo… (SA-500): the role files Start a Worker then offers.
   const agentAdder = new AgentAdder({
@@ -1395,9 +1443,28 @@ export function activate(context: vscode.ExtensionContext): void {
     userAgents: () => userAgentsDir(),
     folderCandidates: projectFolders,
     gh,
+    tailor: (repo) => agentTailor.tryRun(repo),
     log: logChat,
   });
   context.subscriptions.push(vscode.commands.registerCommand(ADD_AGENTS_COMMAND, () => agentAdder.run()));
+  /** Where a session for the agent vault starts. */
+  const startIn = () => (config().get<string>(START_WORKER_IN_SETTING) === 'terminal' ? 'terminal' : 'chatHere');
+  // Tailor Agents with Claude… (SA-867): a session, with no agent, that fits those files to how the user works.
+  const agentTailor = new AgentTailor({
+    extensionRoot: context.extensionUri.fsPath,
+    probe: vaultProbe,
+    userAgents: () => userAgentsDir(),
+    workspaceFolders,
+    start: async (s) => {
+      if (startIn() === 'terminal') {
+        return !!(await vaultTerminal(s, 'Tailor agents'));
+      }
+      await transcripts.openWaiting(s.cwd, s.name, s.prompt);
+      return true;
+    },
+    log: logChat,
+  });
+  context.subscriptions.push(vscode.commands.registerCommand(TAILOR_AGENTS_COMMAND, () => agentTailor.run()));
   const workers = new WorkerStarter({
     fresh: async (key) => {
       const { item } = await workerHost.fresh(key);
@@ -1415,7 +1482,7 @@ export function activate(context: vscode.ExtensionContext): void {
       const c = config();
       return {
         projects: c.get<unknown>(WORKER_PROJECTS_SETTING),
-        startIn: c.get<string>(START_WORKER_IN_SETTING) === 'terminal' ? 'terminal' : 'chatHere',
+        startIn: startIn(),
         worktree: c.get<boolean>(WORKER_WORKTREE_SETTING, true) !== false,
         giveToSessions: c.get<boolean>(GIVE_TO_SESSIONS_SETTING, false) === true,
         usageWarn: {
@@ -1452,46 +1519,11 @@ export function activate(context: vscode.ExtensionContext): void {
         }
         return sent === 'sent' ? true : sent === 'closed' ? 'closed' : false;
       }
-      // Checked before the worktree was made (terminalRefusal), and again: a relative PATH entry is read from the
-      // worktree now, and the setting may have changed.
-      const command = claudeForTerminal(opts.cwd, workerStart(opts.agent, opts));
-      if (!command) {
+      const isOpen = await vaultTerminal(opts, 'Start a worker');
+      if (!isOpen) {
         return 'closed';
       }
-      let terminal: vscode.Terminal | undefined;
-      let sessionId: string | undefined;
-      try {
-        terminal = await claudeTerminal(
-          command,
-          { cwd: opts.cwd, name: opts.name, message: opts.prompt },
-          (l) => {
-            sessionId = l.sessionId;
-            return claudeNewSessionArgs({ agent: opts.agent }, l.name, l.message, l.lead, l.sessionId);
-          },
-          // The worker's own git works on its folder's repository too, as workerGit does.
-          (shell) =>
-            vscode.window.createTerminal({
-              ...claudeTerminalOptions(`Claude Code · ${opts.name.slice(0, 40)}`, opts.cwd),
-              ...shell,
-              env: { ...terminalGitEnv(process.env), ...shell.env },
-            }),
-        );
-      } catch (err) {
-        // createTerminal's, say: claudeTerminal tells of claudeShell's itself. Told here, so the worktree goes as for any
-        // start that ran nothing.
-        logChat(`Start a worker in a terminal: ${(err as Error).message}`);
-        vscode.window.showErrorMessage((err as Error).message);
-      }
-      if (!terminal) {
-        return 'closed';
-      }
-      const made = terminal;
-      opened(() => {
-        // The id is known only with the vault server given (VaultInjection), which a new session's arguments then name.
-        const session = made.exitStatus === undefined || !sessionId ? undefined : model.find(`claude:${sessionId}`);
-        return made.exitStatus === undefined || (!!session && takenMeanwhile(session));
-      });
-      terminal.show();
+      opened(isOpen);
       return true;
     },
     pick: (rows, opts) => Promise.resolve(vscode.window.showQuickPick(rows, { ...opts, matchOnDescription: true, matchOnDetail: true })),
