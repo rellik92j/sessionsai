@@ -4008,11 +4008,13 @@ function makeWorkerRepo(s, id, local = {}) {
  * The usage warning's thresholds (SA-460) are 100% unless `settings.usageWarn` says otherwise: the start still reads the
  * plan's usage, through the stand-in's Check now answer when none is stored, but no figure a scenario leaves stored
  * (the chat's 86%, say) makes it ask. `settings.agent: null` remembers no agent, so the start asks for one;
- * `settings.vault` is another vault's folder, with a DEMO-1; `settings.local` is more for the repo's `settings.local.json`.
+ * `settings.vault` is another vault's folder, with a DEMO-1; `settings.local` is more for the repo's `settings.local.json`;
+ * `settings.inFolder` takes the repo's Git away and saves the projects as ones whose work is done in the folder (SA-865).
  */
 function withWorkerRepo(ctx, fn, settings = {}) {
   const repo = makeWorkerRepo(ctx.s, ctx.id, settings.local);
-  const entry = settings.agent === null ? { folder: repo } : { folder: repo, agent: WORKER_AGENT };
+  if (settings.inFolder) rmSync(path.join(repo, '.git'), { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+  const entry = { folder: repo, ...(settings.agent === null ? {} : { agent: WORKER_AGENT }), ...(settings.inFolder ? { worktree: false } : {}) };
   const projects = { DEMO: entry, OTHER: entry };
   const warn = { fiveHour: 100, weekly: 100, ...settings.usageWarn };
   const onVault = () => (settings.vault ? withVault(ctx, (frame) => fn(repo, frame), settings.vault, 'DEMO-1') : withVault(ctx, (frame) => fn(repo, frame)));
@@ -4187,6 +4189,53 @@ function startWorkerScenarios() {
           },
           { startWorkerIn: 'terminal', local: { cleanupPeriodDays: 'x', hooks: { PreToolUse: 'x' } } },
         );
+      },
+    },
+    {
+      // SA-865: a project saved as In the folder, in a folder with no Git, with workerWorktree on. On throwaway items, since
+      // the worker's tab stays open.
+      name: 'vault-start-worker-in-the-folder',
+      prompt: 'E2E vault start worker in the folder',
+      async run(ctx) {
+        const summary = 'E2E work done in the folder';
+        const keys = await withOutsideWriter(ctx.s, async (svc) => [await svc.createItem({ project: 'DEMO', summary }), await svc.createItem({ project: 'DEMO', summary: 'E2E second in the folder' })].map((i) => i.key));
+        const [first, second] = keys;
+        const press = async (key) => {
+          await openItemFromPalette(ctx, key);
+          await (await itemPanel(ctx, key)).locator('.start-worker').click();
+        };
+        try {
+          await withWorkerRepo(
+            ctx,
+            async (repo) => {
+              const since = markNow(ctx);
+              await press(first);
+              // Nothing is asked on the way: a question would hold the start.
+              const started = await waitFor('the worker to start', () => eventsSince(ctx, since).find((e) => e.event === 'vault-start-worker' && e.key === first), 30_000);
+              assert(started.how === 'chatHere' && started.agent === WORKER_AGENT, `started ${JSON.stringify(started)}`);
+              assert(started.cwd.toLowerCase() === repo.toLowerCase(), `the worker started in ${started.cwd}, not ${repo}`);
+              const ev = await waitFor('the stand-in to start', () => eventsSince(ctx, since).find((e) => e.event === 'start' && e.args.includes('--agent')), 20_000);
+              assert(!ev.args.includes('--settings'), `it was given settings: ${JSON.stringify(ev.args.map((a) => a.slice(0, 40)))}`);
+              const want = `Work ${first}: "${summary}". Claim this item, not the first ready one. If it is already assigned to another agent when you check, stop without changing anything and report that. If your claim is refused, stop. Do not pick another item. Follow your role file to where it says to stop, then end with your final report.`;
+              const sent = (await logWith(ctx, ev.session, 'Claim this item')).split('\n').filter((l) => l.includes('Claim this item'));
+              assert(sent.some((l) => l.includes(JSON.stringify(want))), `the first message was ${sent[0]}`);
+
+              const again = markNow(ctx);
+              await press(second);
+              const box = await modal(ctx, `A worker on ${first} is still open in`);
+              await strayKey(ctx, box, "Don't Start");
+              await new Promise((r) => setTimeout(r, 1_500));
+              const opened = eventsSince(ctx, again).filter((e) => ['vault-start-worker', 'start', 'terminal-resume'].includes(e.event));
+              assert(!opened.length, `something started anyway: ${JSON.stringify(opened)}`);
+              for (const made of ['.git', path.join('.claude', 'worktrees')]) assert(!existsSync(path.join(repo, made)), `${made} was made`);
+            },
+            { inFolder: true },
+          );
+        } finally {
+          await withOutsideWriter(ctx.s, async (svc) => {
+            for (const key of keys) await svc.deleteItem(key, false);
+          });
+        }
       },
     },
     {
@@ -4374,7 +4423,7 @@ function startWorkerScenarios() {
           const protocol = path.join(dir, 'PROTOCOL.md');
           writeFileSync(protocol, '# Synthetic protocol for the end-to-end tests\n');
           const message = (key, where) =>
-            `Work ${key}: "E2E no agent ${where}". Claim this item, not the first ready one. If it is already assigned to another agent when you check, stop without changing anything and report that. If you lose the claim on verify, delete your branch and stop. Do not pick another item. Follow the agent vault's rules in \`${protocol}\` through to an open PR and in_review, then end with your final report.`;
+            `Work ${key}: "E2E no agent ${where}". Claim this item, not the first ready one. If it is already assigned to another agent when you check, stop without changing anything and report that. If your claim is refused, stop. Do not pick another item. Follow the agent vault's rules in \`${protocol}\` through to in_review, then end with your final report. If work in this repo goes through pull requests, open one and link it before in_review.`;
           /** Starts a worker on `key` with no agent, and returns what `event` recorded of its process. */
           const start = async (frame, key, event) => {
             const since = markNow(ctx);

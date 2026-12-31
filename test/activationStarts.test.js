@@ -22,8 +22,8 @@ const {
 
 // ---------- Two vaults that both have the item's key (SA-556) ----------
 
-/** SA-556: a repo, and two real agent vaults with an item DEMO-1 each, `one` set as the folder. `set` sets another. */
-async function withTwoVaults(body) {
+/** SA-556: a repo, and two real agent vaults with an item DEMO-1 each, `one` set as the folder and with `more` items. `set` sets another. */
+async function withTwoVaults(body, more = 0) {
   const f = vaultFlagFixture('claude-sessions-two-vaults-', 'storage');
   const undoTmp = useTmpDir(f.tmp);
   const realSpawn = childProcess.spawn;
@@ -39,6 +39,7 @@ async function withTwoVaults(body) {
       await svc.init(dir);
       await svc.createProject({ key: 'DEMO', name: 'Demo' });
       await svc.createItem({ project: 'DEMO', summary });
+      for (let i = 0; dir === one && i < more; i++) await svc.createItem({ project: 'DEMO', summary: 'Another synthetic thing' });
       await svc.stopWatching();
       fs.writeFileSync(path.join(dir, 'PROTOCOL.md'), '# Protocol\n');
     }
@@ -208,6 +209,77 @@ test("a worker in Chat here gets the vault server of its item's vault when the f
     await waitFor(() => spawned.length === 2, 'the second chat');
     assert.equal(served(spawned[1].args), one);
   });
+});
+
+// ---------- A worker in the folder itself (SA-865) ----------
+
+test('a worker of a project whose work is done in the folder starts there, and a second one asks while its terminal, its tab or its session continued here is open (SA-865)', async () => {
+  await withTwoVaults(async ({ f, state, warnings, spawned, start, worktrees }) => {
+    state.infos = [];
+    // In a worktree these would be passed with --settings.
+    fs.mkdirSync(path.join(f.repo, '.claude'));
+    fs.writeFileSync(path.join(f.repo, '.claude', 'settings.json'), JSON.stringify({ permissions: { deny: ['Bash(synthetic *)'] } }));
+    state.config['agentVault.projects'] = { DEMO: { folder: f.repo, worktree: false } };
+    const asks = async (key, about) => {
+      const before = [state.terminals.length, spawned.length];
+      warnings.length = 0;
+      await start(key);
+      assert.deepEqual(warnings, [`A worker on ${about} is still open in ${f.repo}. Two workers in one folder can write over each other's files. Start another?`]);
+      assert.deepEqual([state.terminals.length, spawned.length], before, 'nothing started');
+      warnings.length = 0;
+    };
+
+    await start('DEMO-1');
+    assert.deepEqual(warnings, []);
+    assert.equal(state.terminals.length, 1);
+    const [{ cwd, shellArgs, terminal }] = state.terminals;
+    assert.equal(cwd, f.repo);
+    assert.ok(!shellArgs.includes('--settings'), shellArgs.join(' '));
+    assert.match(shellArgs.at(-1), /through to in_review, then end with your final report\.$/);
+    await asks('DEMO-2', 'DEMO-1');
+
+    // Its terminal closes, and then its session is resumed in another.
+    state.closeTerminal(terminal, { code: 0, reason: 2 });
+    const id = shellArgs[shellArgs.indexOf('--session-id') + 1];
+    const at = new Date(Date.now() - 600_000);
+    writeSession(path.join(state.projectsDir, 'repo'), id, [{ type: 'user', message: { content: 'Work DEMO-1' }, cwd: f.repo, uuid: 'w-1', timestamp: at.toISOString() }]);
+    fs.utimesSync(path.join(state.projectsDir, 'repo', `${id}.jsonl`), at, at);
+    await state.commands['claudeSessions.refresh']();
+    await state.commands['claudeSessions.resume']({ sessionKey: `claude:${id}` });
+    assert.equal(state.terminals.length, 2, warnings.join(' | '));
+    await asks('DEMO-2', 'DEMO-1');
+    state.closeTerminal(state.terminals[1].terminal, { code: 0, reason: 2 });
+
+    // In Chat here: as long as the tab is open, or its Claude Code still runs.
+    state.config['agentVault.startWorkerIn'] = 'chatHere';
+    await start('DEMO-2');
+    assert.deepEqual(warnings, []);
+    assert.equal(spawned.length, 1);
+    assert.ok(!spawned[0].args.includes('--settings'), spawned[0].args.join(' '));
+    assert.match(spawned[0].text, /Work DEMO-2/);
+    await asks('DEMO-3', 'DEMO-2');
+    const { child } = spawned[0];
+    const ended = new Promise((resolve) => child.once('close', resolve));
+    state.panels.at(-1).dispose();
+    // Its tab is closed in the middle of a reply, which Claude Code is left to finish.
+    await asks('DEMO-3', 'DEMO-2');
+    child.kill();
+    await ended;
+    await new Promise(setImmediate);
+    await start('DEMO-3');
+    assert.deepEqual(warnings, []);
+    assert.equal(spawned.length, 2);
+
+    // No worktree was made or recorded, so there is none to remove.
+    assert.equal(worktrees(), 1);
+    assert.deepEqual(fs.readdirSync(path.join(f.repo, '.claude')), ['settings.json']);
+    assert.ok(!fs.existsSync(path.join(f.storage, 'worker-worktrees')));
+    state.infos.length = 0;
+    await state.commands['claudeSessions.vault.removeWorkerWorktrees']();
+    // None is said to be kept either.
+    assert.deepEqual(state.infos, ['No worker worktree can be removed now.']);
+    assert.ok(fs.existsSync(f.repo));
+  }, 2);
 });
 
 // ---------- Two starts on one session in an ordinary folder (SA-619) ----------

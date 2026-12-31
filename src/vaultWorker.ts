@@ -9,12 +9,12 @@ import * as path from 'path';
 export const START_WORKER_COMMAND = 'claudeSessions.vault.startWorker';
 /**
  * `{ "<PROJECT>": { "folder": "<repo>", "agent": "<role>", "worktree": false } }`: where a project's workers start, and as
- * whom. `worktree` is only ever `false`: its work is done in the folder itself, so its workers get none (SA-864).
+ * whom. `worktree` is only ever `false`: its work is done in the folder itself, so its workers get none (SA-864, SA-865).
  */
 export const WORKER_PROJECTS_SETTING = 'agentVault.projects';
 /** 'chatHere' (a SessionsAI tab) or 'terminal'. */
 export const START_WORKER_IN_SETTING = 'agentVault.startWorkerIn';
-/** On: each worker starts in a git worktree of its own that SessionsAI makes; off: in the folder itself. */
+/** On: each worker starts in a git worktree of its own that SessionsAI makes, but for a project saved with `worktree` false; off: in the folder itself. */
 export const WORKER_WORKTREE_SETTING = 'agentVault.workerWorktree';
 /** Start a Worker asks first at or over these % of the 5-hour and weekly windows (SA-460); 0 never asks. */
 export const WORKER_USAGE_WARN_FIVE_HOUR_SETTING = 'agentVault.workerUsageWarnFiveHour';
@@ -35,21 +35,23 @@ export function codeSpan(text: string): string {
 
 /**
  * The worker's first message: claim this item, not the first ready one, and stop if it is taken. A worker with an agent
- * follows its role file; one with none follows the vault's PROTOCOL.md at `protocol`, its full path, or is told of no
- * file when the vault has none (SA-530).
+ * follows its role file, which says how work is done and where it stops (SA-865); one with none follows the vault's
+ * PROTOCOL.md at `protocol`, its full path, or is told of no file when the vault has none (SA-530). With no role file to
+ * say it, that one is told of a pull request where the repo works with them, unless the project's work is done `inFolder`.
  */
-export function workerPrompt(key: string, summary: string, opts: { hasAgent: boolean; protocol?: string }): string {
-  const end = 'through to an open PR and in_review, then end with your final report.';
+export function workerPrompt(key: string, summary: string, opts: { hasAgent: boolean; protocol?: string; inFolder?: boolean }): string {
+  const end = 'through to in_review, then end with your final report.';
+  const pr = opts.inFolder ? '' : ' If work in this repo goes through pull requests, open one and link it before in_review.';
   const follow = opts.hasAgent
-    ? `Follow your role file ${end}`
+    ? 'Follow your role file to where it says to stop, then end with your final report.'
     : !opts.protocol
-      ? `Take it ${end}`
-      : `Follow the agent vault's rules in ${codeSpan(opts.protocol)} ${end}`;
+      ? `Take it ${end}${pr}`
+      : `Follow the agent vault's rules in ${codeSpan(opts.protocol)} ${end}${pr}`;
   return [
     `Work ${key}: ${JSON.stringify(summary)}.`,
     'Claim this item, not the first ready one.',
     'If it is already assigned to another agent when you check, stop without changing anything and report that.',
-    'If you lose the claim on verify, delete your branch and stop.',
+    'If your claim is refused, stop.',
     'Do not pick another item.',
     follow,
   ].join(' ');

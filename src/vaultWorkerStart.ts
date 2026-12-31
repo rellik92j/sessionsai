@@ -29,11 +29,14 @@ import { usageGate, usageWarning, usageWarnOff, UsageWarnThresholds, WORKER_USAG
  *    waiting, an umbrella). The view's own `ready` flag only decides whether the button shows.
  * 2. A second start on the same item within 15 minutes, while it is still unassigned, asks first. So does a plan whose
  *    5-hour or weekly usage is at or over the user's thresholds (SA-460); figures that cannot be read never stop it.
- * 3. The folder: the projects setting's, else a picker. The agent: the setting's, else a picker of the agents found.
+ * 3. The folder: the projects setting's, else a picker. The agent: the setting's, else a picker of the agents found. In
+ *    between, a worker that is to work in the folder itself asks first while another one is open there (SA-865).
  * 4. With `agentVault.giveToSessions` off, a modal: turn it on, start anyway, or don't start.
- * 5. The item is read fresh again (the pickers took time), then a git worktree is made for the worker (by default),
- *    recorded, and the session starts there. The record is what makes every process started in that folder get the
- *    repo's `.claude` settings, this first one and each later one alike (workerRepoSettings.ts, SA-604).
+ * 5. The item is read fresh again (the pickers took time), then a git worktree is made for the worker (by default, and
+ *    never for a project whose work is done in the folder: SA-865), recorded, and the session starts there. The record is
+ *    what makes every process started in that folder get the repo's `.claude` settings, this first one and each later one
+ *    alike (workerRepoSettings.ts, SA-604). A worker in the folder itself has no record and is passed none: Claude Code
+ *    reads them there.
  *    A project agent missing from a `.claude/agents` of the worktree's own refuses the start (SA-594).
  *
  * The start belongs to one vault: the one its item was shown from, where the caller says which, else the one open when
@@ -96,9 +99,14 @@ export interface WorkerStartDeps {
   /**
    * Starts the session. 'closed' when nothing ran: the new tab closed before the worker started.
    * Reads what the session's vault server is made from before it waits for anything, so nothing can come between the
-   * last check of the vault and that (SA-556).
+   * last check of the vault and that (SA-556). Once it has a tab or a terminal it gives `opened` what says whether the
+   * worker is still open in this window: there, or wherever its session was continued (SA-865).
    */
-  start(how: 'chatHere' | 'terminal', opts: { cwd: string; agent?: string; prompt: string; name: string }): Promise<boolean | 'closed'>;
+  start(
+    how: 'chatHere' | 'terminal',
+    opts: { cwd: string; agent?: string; prompt: string; name: string },
+    opened: (isOpen: () => boolean) => void,
+  ): Promise<boolean | 'closed'>;
   /**
    * A worktree was made for a worker: recorded before the worker starts, since the record is what gives its processes the
    * repo's settings (SA-604), and so that it can be offered for removal later (SA-459). On disk once this returns; throws
@@ -134,6 +142,15 @@ const DONT_START = "Don't Start";
 
 /** An item across vaults: another vault can have an item with the same key (SA-547). A vault goes by its real folder (SA-556). */
 const startId = (home: RecordedVault, key: string) => `${normalizePath(home.vault)}\0${key}`;
+
+/** A worker in a folder itself, not in a worktree (SA-865). With no `open` it is still being started. */
+interface FolderWorker {
+  /** The real folder, as `normalizePath` has it. */
+  folder: string;
+  id: string;
+  key: string;
+  open?: () => boolean;
+}
 
 /** The folder picker: the setting's stale path named in the title, then the candidates, then Choose a folder…. */
 export async function pickRepoFolder(
@@ -171,6 +188,8 @@ export class WorkerStarter {
   private readonly busy = new Set<string>();
   /** What of a repo's settings the user was told is left out, each once in this window (SA-608). */
   private readonly toldLeftOut = new Set<string>();
+  /** The workers started in a folder itself in this window. A closed one stays: its session may be continued later. */
+  private readonly inFolders = new Set<FolderWorker>();
 
   constructor(private readonly deps: WorkerStartDeps) {}
 
@@ -194,14 +213,18 @@ export class WorkerStarter {
       return false;
     }
     this.busy.add(id);
+    const here: { worker?: FolderWorker } = {};
     try {
-      return await this.run(key, vault, home);
+      return await this.run(key, vault, home, here);
     } catch (err) {
       this.deps.log(`Start a worker on ${key}: ${message(err)}`);
       this.deps.warn(`Could not start a worker on ${key}: ${message(err)}`);
       return false;
     } finally {
       this.busy.delete(id);
+      if (here.worker && !here.worker.open) {
+        this.inFolders.delete(here.worker);
+      }
     }
   }
 
@@ -234,7 +257,8 @@ export class WorkerStarter {
     return item;
   }
 
-  private async run(key: string, vault: string | undefined, home: RecordedVault): Promise<boolean> {
+  /** `here.worker` is set once the worker has its place in a folder itself; with no `open` when this ends, it gives it up. */
+  private async run(key: string, vault: string | undefined, home: RecordedVault, here: { worker?: FolderWorker }): Promise<boolean> {
     let item = await this.check(key, home);
     if (!item) {
       return false;
@@ -268,9 +292,17 @@ export class WorkerStarter {
 
     // The repo: the main checkout, even for a folder that is itself a worktree, so agents, settings and the new
     // worktree all come from it. Asked here, before anything else is, when the folder is not a repo.
-    const where = await this.repoOf(folder, settings.worktree);
+    // Work done in the folder itself (SA-865) goes with the folder it was saved for, not with one picked in its place.
+    const inFolder = fromSetting && entry.worktree === false;
+    const where = await this.repoOf(folder, settings.worktree && !inFolder);
     if (!where) {
       return false;
+    }
+    if (!where.worktree) {
+      here.worker = await this.placeIn(where.repo, key, startId(home, key), minutes !== undefined);
+      if (!here.worker) {
+        return false;
+      }
     }
 
     // The agent: the setting's when the folder has it, else picked.
@@ -306,7 +338,7 @@ export class WorkerStarter {
     const text = (summary: string) => {
       const file = !agent && vault ? path.join(vault, 'PROTOCOL.md') : undefined;
       const protocol = file && d.isFile(file) ? file : undefined;
-      return { prompt: workerPrompt(key, summary, { hasAgent: !!agent, protocol }), name: workerName(key, summary) };
+      return { prompt: workerPrompt(key, summary, { hasAgent: !!agent, protocol, inFolder }), name: workerName(key, summary) };
     };
 
     // Before the setting below is turned on or a worktree is made.
@@ -375,12 +407,15 @@ export class WorkerStarter {
       }
       throw err;
     }
-    const ok = await d.start(how, {
-      cwd,
-      agent,
-      ...text(item.summary),
+    const ok = await d.start(how, { cwd, agent, ...text(item.summary) }, (isOpen) => {
+      if (here.worker) {
+        here.worker.open = isOpen;
+      }
     });
     if (ok === 'closed') {
+      if (here.worker) {
+        here.worker.open = undefined;
+      }
       if (made) {
         await this.giveBack(key, where.repo, cwd);
       }
@@ -412,6 +447,34 @@ export class WorkerStarter {
       }
     });
     return true;
+  }
+
+  /**
+   * The place of a worker on `key` in `dir` itself, or undefined when the user doesn't start it: another worker open or being
+   * started there asks first, since two in one folder can write over each other's files (SA-865). The place is taken in
+   * the step that finds nobody else, so of two starts at once the second asks. `again`: the user has just said to start
+   * another on this item, so its own worker is not asked about.
+   */
+  private async placeIn(dir: string, key: string, id: string, again: boolean): Promise<FolderWorker | undefined> {
+    const d = this.deps;
+    const folder = normalizePath(d.realFolder(dir) ?? dir);
+    const asked = new Set<FolderWorker>();
+    for (;;) {
+      const others = [...this.inFolders].filter((w) => w.folder === folder && !asked.has(w) && !(again && w.id === id) && (!w.open || w.open()));
+      if (!others.length) {
+        const worker: FolderWorker = { folder, id, key };
+        this.inFolders.add(worker);
+        return worker;
+      }
+      const ANOTHER = 'Start Another';
+      const keys = [...new Set(others.map((w) => w.key))];
+      const who = keys.length === 1 ? `A worker on ${keys[0]} is` : `Workers on ${keys.slice(0, -1).join(', ')} and ${keys.at(-1)} are`;
+      const text = `${who} still open in ${dir}. Two workers in one folder can write over each other's files. Start another?`;
+      if ((await d.ask(text, undefined, [DONT_START, ANOTHER])) !== ANOTHER) {
+        return undefined;
+      }
+      others.forEach((w) => asked.add(w));
+    }
   }
 
   /**

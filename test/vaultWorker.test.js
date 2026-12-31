@@ -40,13 +40,34 @@ const CLAIM = [
   'Work DEMO-1: "x".',
   'Claim this item, not the first ready one.',
   'If it is already assigned to another agent when you check, stop without changing anything and report that.',
-  'If you lose the claim on verify, delete your branch and stop.',
+  'If your claim is refused, stop.',
   'Do not pick another item.',
 ].join(' ');
-const END = 'through to an open PR and in_review, then end with your final report.';
+const END = 'through to in_review, then end with your final report.';
+const PULL_REQUESTS = ' If work in this repo goes through pull requests, open one and link it before in_review.';
 
-test('with an agent the prompt says to follow the role file, word for word as before SA-530', () => {
-  assert.equal(workerPrompt('DEMO-1', 'x', { hasAgent: true }), `${CLAIM} Follow your role file ${END}`);
+test('with an agent the prompt leaves where to stop to the role file (SA-865)', () => {
+  for (const inFolder of [undefined, false, true]) {
+    assert.equal(workerPrompt('DEMO-1', 'x', { hasAgent: true, inFolder }), `${CLAIM} Follow your role file to where it says to stop, then end with your final report.`);
+  }
+});
+
+test('no prompt names a branch, and a pull request only for a worker with no agent whose project is not worked in the folder (SA-865)', () => {
+  const protocol = '/v/PROTOCOL.md';
+  const rules = `${CLAIM} Follow the agent vault's rules in \`${protocol}\` ${END}`;
+  assert.equal(workerPrompt('DEMO-1', 'x', { hasAgent: false, protocol, inFolder: true }), rules);
+  assert.equal(workerPrompt('DEMO-1', 'x', { hasAgent: false, protocol }), rules + PULL_REQUESTS);
+  assert.equal(workerPrompt('DEMO-1', 'x', { hasAgent: false, inFolder: true }), `${CLAIM} Take it ${END}`);
+  assert.equal(workerPrompt('DEMO-1', 'x', { hasAgent: false }), `${CLAIM} Take it ${END}${PULL_REQUESTS}`);
+  for (const hasAgent of [true, false]) {
+    for (const file of [undefined, protocol]) {
+      for (const inFolder of [true, false]) {
+        const p = workerPrompt('DEMO-1', 'x', { hasAgent, protocol: file, inFolder });
+        assert.doesNotMatch(p, /branch|\bPR\b/i);
+        assert.equal(/pull request/i.test(p), !hasAgent && !inFolder, p);
+      }
+    }
+  }
 });
 
 test("with no agent the prompt names the full path of the vault's PROTOCOL.md, unchanged (SA-530)", () => {
@@ -56,7 +77,7 @@ test("with no agent the prompt names the full path of the vault's PROTOCOL.md, u
     '\\\\server\\share\\vault\\PROTOCOL.md',
     "/v/it's & (a) [b](c) #1 *x* _y_ $HOME %TEMP% ! ; <z>/PROTOCOL.md",
   ]) {
-    assert.equal(workerPrompt('DEMO-1', 'x', { hasAgent: false, protocol: file }), `${CLAIM} Follow the agent vault's rules in \`${file}\` ${END}`);
+    assert.equal(workerPrompt('DEMO-1', 'x', { hasAgent: false, protocol: file }), `${CLAIM} Follow the agent vault's rules in \`${file}\` ${END}${PULL_REQUESTS}`);
   }
 });
 
@@ -66,7 +87,7 @@ test('a path with backticks is in a longer fence, so the code span still holds a
 });
 
 test('with no agent and no PROTOCOL.md the prompt names no file', () => {
-  assert.equal(workerPrompt('DEMO-1', 'x', { hasAgent: false }), `${CLAIM} Take it ${END}`);
+  assert.equal(workerPrompt('DEMO-1', 'x', { hasAgent: false }), `${CLAIM} Take it ${END}${PULL_REQUESTS}`);
 });
 
 test('the session name is the key and summary, cut to 60 characters', () => {
@@ -270,13 +291,14 @@ ${cwd}\
     folderCandidates: () => opts.candidates ?? [],
     agents: async (folder) => ((calls.agentsFor = [...(calls.agentsFor ?? []), folder]), opts.agents) ?? [{ name: 'demo-worker', scope: 'project' }, { name: 'reviewer', scope: 'project' }],
     git: runGit,
-    start: async (how, o) => {
+    start: async (how, o, opened) => {
       // What each process started in the folder is given: the same for the first one and every later one (SA-604).
       const settings = () => {
         const given = repoSettings.read(o.cwd, how === 'terminal')?.carried?.settings;
         return given && JSON.stringify(given);
       };
       calls.start.push({ how, ...o, settings, settingsJson: settings(), recorded: records.map((r) => r.path) });
+      if (opts.isOpen) opened(() => opts.isOpen(o));
       return opts.startOk ?? true;
     },
     pick: async (rows, o) => {
@@ -1150,4 +1172,201 @@ test('worktrees off: the worker starts in the folder, with no git and no setting
   assert.equal(calls.start[0].how, 'terminal');
   assert.equal(calls.start[0].cwd, REPO);
   assert.equal(calls.start[0].settingsJson, undefined);
+});
+
+// ---------- work done in the folder itself (SA-865) ----------
+
+const inFolder = (more = {}) => ({ projects: { DEMO: { folder: REPO, agent: 'demo-worker', worktree: false } }, ...more });
+const itemOf = (key, more = {}) => ({ key, project: 'DEMO', summary: 'Synthetic ready thing', type: 'task', status: 'todo', labels: [], ...more });
+
+test('a project saved as In the folder starts its worker there, whatever workerWorktree says: no git, no worktree, no record (SA-865)', async () => {
+  for (const startIn of ['chatHere', 'terminal']) {
+    // A folder with no Git, one with it, and no git to run at all: none is asked about.
+    for (const git of [{ notGit: true }, {}, { noGit: true }]) {
+      const { starter, calls } = harness({ ...git, settings: inFolder({ startIn }) });
+      assert.equal(await starter.start('DEMO-2'), true);
+      assert.deepEqual([calls.git, calls.ask, calls.pick, calls.warn], [[], [], [], []]);
+      const [s] = calls.start;
+      assert.deepEqual([s.how, s.cwd, s.agent, s.settingsJson, s.recorded], [startIn, REPO, 'demo-worker', undefined, []]);
+      assert.match(s.prompt, /Follow your role file to where it says to stop, then end with your final report\.$/);
+      assert.deepEqual([calls.made, calls.discarded], [undefined, undefined]);
+      assert.equal(calls.inform[0].m, `Started a worker on DEMO-2 as demo-worker${startIn === 'terminal' ? ' in a terminal' : ''}, in ${REPO}.`);
+    }
+  }
+});
+
+test('an entry without worktree false goes by workerWorktree, as one of the old shape (SA-865)', async () => {
+  const wt = path.join(REPO, '.claude', 'worktrees', 'worker-demo-2-abc123');
+  for (const more of [{}, { worktree: true }, { worktree: 'false' }, { worktree: null }]) {
+    const projects = { DEMO: { folder: REPO, agent: 'demo-worker', ...more } };
+    let h = harness({ settings: { projects } });
+    assert.equal(await h.starter.start('DEMO-2'), true);
+    assert.equal(h.calls.start[0].cwd, wt);
+    assert.equal(h.calls.made.length, 1);
+    h = harness({ settings: { projects, worktree: false } });
+    assert.equal(await h.starter.start('DEMO-2'), true);
+    assert.equal(h.calls.start[0].cwd, REPO);
+    assert.equal(h.calls.made, undefined);
+    // And a folder with no Git still asks.
+    h = harness({ settings: { projects }, notGit: true });
+    assert.equal(await h.starter.start('DEMO-2'), false);
+    assert.match(h.calls.ask[0].message, /is not a git repo/);
+  }
+});
+
+test('a folder picked because the saved one is gone goes by workerWorktree, not by what was saved for the other (SA-865)', async () => {
+  const { starter, calls } = harness({ settings: { projects: { DEMO: { folder: '/gone', worktree: false } } }, candidates: [REPO], pick: (rows) => rows.find((r) => r.value === REPO || r.value === undefined) });
+  assert.equal(await starter.start('DEMO-2'), true);
+  assert.equal(calls.start[0].cwd, path.join(REPO, '.claude', 'worktrees', 'worker-demo-2-abc123'));
+  assert.match(calls.start[0].prompt, /If work in this repo goes through pull requests/);
+});
+
+test('a worker with no agent is told of no pull request where work is done in the folder (SA-865)', async () => {
+  const { starter, calls } = harness({ agents: [], settings: { projects: { DEMO: { folder: REPO, worktree: false } } } });
+  assert.equal(await starter.start('DEMO-2'), true);
+  assert.ok(calls.start[0].prompt.endsWith(`rules in \`${path.join(VAULT, 'PROTOCOL.md')}\` through to in_review, then end with your final report.`), calls.start[0].prompt);
+});
+
+test('a start in the folder that ran nothing, or failed, never removes the folder (SA-865)', async () => {
+  for (const startOk of ['closed', false]) {
+    const h = harness({ settings: inFolder(), startOk });
+    h.starter.deps.worktreeGone = async () => assert.fail('the folder was dropped as a worktree');
+    assert.equal(await h.starter.start('DEMO-2'), false);
+    assert.equal(h.calls.discarded, undefined);
+  }
+  const h = harness({ settings: inFolder() });
+  h.starter.deps.start = async () => {
+    throw new Error('synthetic start failure');
+  };
+  assert.equal(await h.starter.start('DEMO-2'), false);
+  assert.deepEqual(h.calls.warn, ['Could not start a worker on DEMO-2: synthetic start failure']);
+  assert.equal(h.calls.discarded, undefined);
+});
+
+test('an agent that is not committed starts in the folder (SA-865)', async (t) => {
+  const h = agentHarness(t, { main: AGENTS, committed: { 'own.md': 'own' } });
+  h.starter.deps.settings().projects.DEMO = { folder: h.repo, agent: 'new-worker', worktree: false };
+  assert.equal(await h.starter.start('DEMO-2'), true);
+  assert.deepEqual([h.calls.start[0].agent, h.calls.start[0].cwd, h.calls.warn], ['new-worker', h.repo, []]);
+});
+
+const STILL_OPEN = (who) => `${who} still open in ${REPO}. Two workers in one folder can write over each other's files. Start another?`;
+
+/** Starts in the folder, on any key; `open` has the names of the workers that are open. */
+function folderHarness(opts = {}) {
+  const open = new Set();
+  let answer;
+  const h = harness({ isOpen: (o) => open.has(o.name), ask: () => answer, ...opts, settings: inFolder(opts.settings) });
+  h.starter.deps.fresh = async (key) => ({ item: itemOf(key), ready: true, unmet: [] });
+  const { start } = h.starter.deps;
+  h.starter.deps.start = async (how, o, opened) => (open.add(o.name), start(how, o, opened));
+  return { ...h, open, answer: (a) => (answer = a), close: (key) => open.delete(workerName(key, 'Synthetic ready thing')) };
+}
+
+test('a second worker in a folder asks while the first is open there, and only then (SA-865)', async () => {
+  const h = folderHarness();
+  const { starter, calls } = h;
+  assert.equal(await starter.start('DEMO-2'), true);
+  assert.deepEqual(calls.ask, []);
+  for (const answer of [undefined, "Don't Start"]) {
+    h.answer(answer);
+    assert.equal(await starter.start('DEMO-3'), false);
+    assert.deepEqual(calls.ask.pop(), { message: STILL_OPEN('A worker on DEMO-2 is'), actions: ["Don't Start", 'Start Another'] });
+  }
+  assert.equal(calls.start.length, 1);
+  h.answer('Start Another');
+  assert.equal(await starter.start('DEMO-3'), true);
+  assert.equal(calls.start.length, 2);
+  // Both are named in one question.
+  calls.ask.length = 0;
+  h.answer(undefined);
+  assert.equal(await starter.start('DEMO-4'), false);
+  assert.deepEqual(calls.ask.map((a) => a.message), [STILL_OPEN('Workers on DEMO-2 and DEMO-3 are')]);
+  calls.ask.length = 0;
+  h.close('DEMO-2');
+  h.close('DEMO-3');
+  assert.equal(await starter.start('DEMO-4'), true);
+  assert.deepEqual(calls.ask, []);
+  // The first one's session is continued in another tab or terminal: it is open again.
+  h.close('DEMO-4');
+  h.open.add(workerName('DEMO-2', 'Synthetic ready thing'));
+  assert.equal(await starter.start('DEMO-5'), false);
+  assert.deepEqual(calls.ask.map((a) => a.message), [STILL_OPEN('A worker on DEMO-2 is')]);
+});
+
+test('any worker in the folder itself counts, whatever put it there; one in a worktree, or in another folder, does not (SA-865)', async () => {
+  const other = path.resolve('/code/other');
+  const h = folderHarness({ dirs: [REPO, other], settings: { projects: { DEMO: { folder: REPO, agent: 'demo-worker' }, OPS: { folder: REPO, agent: 'demo-worker', worktree: false }, FAR: { folder: other, agent: 'demo-worker', worktree: false } } } });
+  h.starter.deps.fresh = async (key) => ({ item: itemOf(key, { project: key.split('-')[0] }), ready: true, unmet: [] });
+  const asked = async (key) => (await h.starter.start(key), h.calls.ask.splice(0).map((a) => a.message));
+  // A worktree: neither asks nor is asked about.
+  assert.deepEqual(await asked('DEMO-1'), []);
+  assert.deepEqual(await asked('OPS-1'), []);
+  assert.deepEqual(await asked('DEMO-2'), []);
+  assert.deepEqual(await asked('FAR-1'), []);
+  // Another project's worker in the same folder, with worktrees off for all.
+  h.starter.deps.settings().worktree = false;
+  assert.deepEqual(await asked('DEMO-3'), [STILL_OPEN('A worker on OPS-1 is')]);
+  assert.equal(h.calls.start.length, 4);
+});
+
+test('one folder under two paths is one folder for the question (SA-865)', async () => {
+  const link = path.resolve('/code/link');
+  const h = folderHarness({ dirs: [REPO, link], realFolder: (p) => (p === link ? REPO : p) });
+  assert.equal(await h.starter.start('DEMO-2'), true);
+  h.starter.deps.settings().projects.DEMO.folder = link;
+  assert.equal(await h.starter.start('DEMO-3'), false);
+  assert.match(h.calls.ask[0].message, /^A worker on DEMO-2 is still open in /);
+});
+
+test('of two starts in one folder at the same time the second asks, and each new one is asked about once (SA-865)', async () => {
+  const h = folderHarness();
+  const both = await Promise.all([h.starter.start('DEMO-2'), h.starter.start('DEMO-3')]);
+  assert.deepEqual(both, [true, false]);
+  assert.deepEqual(h.calls.ask.map((a) => a.message), [STILL_OPEN('A worker on DEMO-2 is')]);
+  // Both wait at the question about DEMO-2. The one answered last is asked about the other too.
+  h.calls.ask.length = 0;
+  h.answer('Start Another');
+  assert.deepEqual(await Promise.all([h.starter.start('DEMO-4'), h.starter.start('DEMO-5')]), [true, true]);
+  assert.deepEqual(h.calls.ask.map((a) => a.message), [STILL_OPEN('A worker on DEMO-2 is'), STILL_OPEN('A worker on DEMO-2 is'), STILL_OPEN('A worker on DEMO-4 is')]);
+});
+
+test('a start in the folder that ended early leaves nothing to ask about; one whose message waits in its tab does (SA-865)', async () => {
+  const next = async (h) => {
+    h.starter.deps.start = async (_how, _o, opened) => (opened(() => true), true);
+    await h.starter.start('DEMO-3');
+    return h.calls.ask.map((a) => a.message);
+  };
+  const refused = folderHarness({ settings: { giveToSessions: false } });
+  assert.equal(await refused.starter.start('DEMO-2'), false);
+  refused.starter.deps.settings().giveToSessions = true;
+  refused.calls.ask.length = 0;
+  assert.deepEqual(await next(refused), []);
+  // The tab closed first; nothing ran, whatever the tab's own answer.
+  const closed = folderHarness({ startOk: 'closed' });
+  assert.equal(await closed.starter.start('DEMO-2'), false);
+  assert.deepEqual(await next(closed), []);
+  const failed = folderHarness();
+  failed.starter.deps.start = async () => {
+    throw new Error('synthetic');
+  };
+  assert.equal(await failed.starter.start('DEMO-2'), false);
+  assert.deepEqual(await next(failed), []);
+  const unsent = folderHarness({ startOk: false });
+  assert.equal(await unsent.starter.start('DEMO-2'), false);
+  assert.deepEqual(await next(unsent), [STILL_OPEN('A worker on DEMO-2 is')]);
+});
+
+test("Start Another for the same item is not asked again about that item's own worker (SA-865)", async () => {
+  const h = folderHarness();
+  assert.equal(await h.starter.start('DEMO-2'), true);
+  h.answer('Start Another');
+  assert.equal(await h.starter.start('DEMO-2'), true);
+  assert.equal(h.calls.ask.length, 1);
+  assert.match(h.calls.ask[0].message, /^A worker was started on DEMO-2 less than a minute ago/);
+  // Later than 15 minutes only the folder's question is left.
+  h.advance(16 * 60_000);
+  h.calls.ask.length = 0;
+  assert.equal(await h.starter.start('DEMO-2'), true);
+  assert.deepEqual(h.calls.ask.map((a) => a.message), [STILL_OPEN('A worker on DEMO-2 is')]);
 });

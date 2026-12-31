@@ -874,7 +874,7 @@
               },
               "worktree": {
                 "const": false,
-                "description": "false marks a project whose work is done in the folder itself. Add Agents to a Repo… saves it for In the folder. Start a Worker doesn't use it yet: a worker still gets a worktree by claudeSessions.agentVault.workerWorktree."
+                "description": "false marks a project whose work is done in the folder itself. Start a Worker starts its workers there and makes no worktree, whatever claudeSessions.agentVault.workerWorktree says. Add Agents to a Repo… saves it for In the folder."
               }
             }
           },
@@ -896,7 +896,7 @@
         "claudeSessions.agentVault.workerWorktree": {
           "type": "boolean",
           "default": true,
-          "markdownDescription": "Start each worker in a git worktree of its own, which SessionsAI makes under the repo's `.claude/worktrees/` on a detached HEAD, so a worker that switches branches never moves your own checkout. Once a worktree's item is done or disregarded, SessionsAI offers to remove it (`#claudeSessions.agentVault.offerWorkerWorktreeRemoval#`). Off, a worker starts in the repo's folder itself."
+          "markdownDescription": "Start each worker in a git worktree of its own, which SessionsAI makes under the repo's `.claude/worktrees/` on a detached HEAD, so a worker that switches branches never moves your own checkout. Once a worktree's item is done or disregarded, SessionsAI offers to remove it (`#claudeSessions.agentVault.offerWorkerWorktreeRemoval#`). Off, a worker starts in the repo's folder itself. So does one of a project with `\"worktree\": false` in `#claudeSessions.agentVault.projects#`, whatever this says."
         },
         "claudeSessions.agentVault.offerWorkerWorktreeRemoval": {
           "type": "boolean",
