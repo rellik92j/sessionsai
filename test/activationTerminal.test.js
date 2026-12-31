@@ -1794,7 +1794,7 @@ test('Copilot CLI agents: an agent step on both routes and when resuming, typed 
       state.config.copilotCommand = own;
       r = await run(cont, ['copilot-cli', undefined, undefined, OTHER], 'two words');
       assert.equal(r.ok, false);
-      assert.deepEqual(listed().slice(1, -1).map(([v]) => v), ['mine', 'docs', 'reviewer']);
+      assert.deepEqual(listed().slice(1, -1).map(([v]) => v), ['mine', 'docs', 'reviewer', 'worker']);
       assert.match(boxes[0].validateInput('two words'), /^An agent's name can't have a space here/);
       assert.match(state.errors.pop(), /^The agent "two words" is not put on a command line.* can't have a space here/);
       state.config.copilotCommand = 'copilot';

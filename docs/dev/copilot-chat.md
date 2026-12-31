@@ -1551,13 +1551,48 @@ new Copilot CLI is out; `--write` records what that one says of the files, which
 - **Folders not yet trusted:** project agents load once the user answers the trust question.
 
 **A role written for Claude Code** starts and follows its instructions, but:
-- `model: opus` or `haiku` is no Copilot id: Copilot CLI warns and uses the current model. `effort:` and `isolation:` are
-  ignored with a warning (its own field is `reasoning-effort`).
-- `Read`, `Edit`, `Write`, `Grep`, `Glob`, `WebFetch`, `Skill` and `TodoWrite` work as tool names. One it doesn't know is
-  dropped without a word, and a list of only such names leaves almost no tools.
-- On Windows `Bash` gives no shell; `shell` does. `mcp__server__tool` gives no tool; `server/tool` does.
+- `model: opus` or `haiku` is no Copilot id: Copilot CLI warns and uses the current model. `effort:`, `isolation:` and
+  `disallowedTools:` are ignored with a warning.
+- A name in `tools:` that it doesn't know is dropped without a word, and a list of only such names leaves almost no tools.
 
-So a row from `.claude/agents` says that some tools may not work. Which ones is not worked out.
+So a row from `.claude/agents` says that some tools may not work, unless its `tools:` has a `server/tool` name
+(`namesCopilotTools`), which Claude Code doesn't use.
+
+**One file for both tools (SA-881).** Add Agents writes such files (`templates/agents/`): Claude Code's names, then Copilot
+CLI's. Checked 2026-12-31 on Windows with Copilot CLI 1.0.129 and Claude Code 2.1.358, by the tools a stand-in model was
+offered:
+
+| Name in `tools:` | Copilot CLI gives |
+|---|---|
+| `Read`, `Edit`, `Write`, `Grep`, `Glob`, `WebFetch`, `Skill`, `TodoWrite` | its own tool for that |
+| `Bash` | nothing on Windows |
+| `PowerShell`, `shell`, `execute` | the shell |
+| `mcp__agent-vault__*`, and `agent-vault` alone, which `copilot help agents` says gives all of a server's tools | nothing |
+| `agent-vault/*`, `agent-vault/vault_get_item` | all of the server's tools, that one tool |
+| `agent-vault/vault_get_*` | nothing: there is no other wildcard |
+| `Agent(worker, reviewer)`, `AskUserQuestion`, `WebSearch` | nothing |
+| `Agent`, `task` | `task`, `read_agent`, `list_agents`, `write_agent` |
+| `ask_user` | `ask_user`, but never in a subagent |
+
+- **Nothing takes a tool out again**: not `disallowedTools`, `disallowed-tools`, `excluded-tools`, `!name` or `-name`. So the
+  roles name the vault's tools one by one, less the four they withhold. A main session gets `skill` and `sql` as well.
+- **Effort is `reasoning-effort`.** GitHub's CLI reference has `reasoningEffort` and `modelPolicy`; both are ignored with a
+  warning. `copilot help agents` has the names that work.
+- `strict-tools-list` made no difference to a subagent's tools here. The docs say that one gets default tools without it, so
+  the reviewer has it.
+- A subagent gets `CLAUDE.md` and `AGENTS.md` only with `include-custom-instructions: true`. `disable-model-invocation: true`
+  keeps a role from being started with `task`; `--agent` still starts it.
+- `task` has no setting for the folder, and each command starts in the session's folder again. So the worktree is up to the
+  role's text. In real runs `claude-haiku-5.5` and `gpt-6-luna` kept to it, and `claude-haiku-4.5` did not.
+- A worktree is a repository's root of its own to Copilot CLI, so agents that Git ignores are not found from there.
+- Copilot CLI doesn't follow `permissions.ask` and `deny` in `.claude/settings.json`: under `--allow-all-tools`, `git merge`
+  and `git tag` ran (SA-888).
+- In Claude Code, the extra names and fields change nothing: the same tools for each role, as a main session and as a
+  subagent, and the orchestrator can start only the other two.
+
+`node scripts/check-copilot-roles.mjs` checks the packaged roles for this with a real `copilot` and a real `claude`, on a
+stand-in model. With `--real worker` or `--real orchestrator` it has the role do a small item in a throwaway repo, on the
+signed-in account (1.1 and 2.3 AI credits on `claude-haiku-5.5`), and reads what came of it from Git, the vault and the log.
 
 **On the command line.** The id is typed into the terminal's shell as `--agent "<id>"`. `isCopilotAgent` says which ones can be,
 and the same check runs again before a chat ends, a log is read or a file is written. `--agent "with space"` arrived whole
