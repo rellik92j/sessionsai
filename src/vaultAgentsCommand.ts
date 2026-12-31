@@ -43,7 +43,7 @@ const vaultSetting = () => (config().get<string>(VAULT_FOLDER_SETTING, '') ?? ''
 const fileNames = (paths: readonly string[]) => list(paths.map((p) => path.basename(p)));
 
 /** What the chosen way means in this folder, in words. `gh` as in `confirmation`. */
-function wayMeans(how: HowWork, place: Place, base: string, gh: boolean): string {
+export function wayMeans(how: HowWork, place: Place, base: string, gh: boolean): string {
   const chosen = `How work is done here: ${WAY_ROWS[how.way].label}.`;
   if (how.way === 'pull-requests') {
     const missing = !place.remote ? 'The repo has no remote' : gh ? '' : 'The GitHub CLI (gh) did not answer';
@@ -58,6 +58,11 @@ function wayMeans(how: HowWork, place: Place, base: string, gh: boolean): string
       ? 'Before each change to anything outside the folder, such as a server or a database, they ask you.'
       : "They change things outside the folder, such as a server or a database, when an item says so. Claude Code's permission mode decides whether you are asked first, and you may not be. Only a change with no way back waits for your yes.";
   return `${chosen} ${work}\n\n${live}`;
+}
+
+/** The project the agents work on, and what they check with, in words. */
+export function worksOn({ key, tests }: Blanks, inFolder: boolean): string {
+  return `They work on the vault's project ${key}, and ${tests ? `${inFolder ? 'check' : 'test'} with ${tests}` : inFolder ? 'say in the item what they ran or compared' : "look for the tests in the repo's own instructions"}.`;
 }
 
 /** Everything the user should know before Add, in words. */
@@ -101,7 +106,7 @@ export function confirmation(o: {
   return [
     ...state.files.map((f) => `• ${f.path} (${f.exists ? 'already there, stays as it is' : 'new'})`),
     '',
-    `They work on the vault's project ${blanks.key}, and ${blanks.tests ? `${inFolder ? 'check' : 'test'} with ${blanks.tests}` : inFolder ? 'say in the item what they ran or compared' : "look for the tests in the repo's own instructions"}.`,
+    worksOn(blanks, inFolder),
     '',
     wayMeans(how, place, blanks.base, o.gh),
     ...notes.flatMap((n) => ['', n]),
@@ -243,11 +248,11 @@ export class AgentAdder {
       await this.offer(place, there);
       return;
     }
-    const how = await askHow(place);
+    const how = await askHow(TITLE, place);
     if (!how) {
       return;
     }
-    const blanks = await askBlanks(project, how.way, await repoDefaults(place, how.way));
+    const blanks = await askBlanks(TITLE, project, how.way, await repoDefaults(place, how.way));
     if (!blanks) {
       return;
     }
@@ -394,17 +399,19 @@ export class AgentAdder {
 
   /**
    * The command's last message: `done`, with `worker`'s button if it has one, and Tailor with Claude… if the agents in the
-   * folder can be tailored now (SA-867). After a click it comes back with the other button, so neither choice is lost: also
+   * folder can be tailored, or changed over to today's kind first (SA-867, SA-872). After a click it comes back with the other button, so neither choice is lost: also
    * when the click on `worker`'s saved nothing, and with both when Tailor is busy.
    * The command doesn't wait for it: it can stay up for as long as the user likes.
    */
   private async offer({ repo, dir }: Place, done: string, worker?: WorkerOffer): Promise<void> {
     let use = worker;
-    let tailor = 'files' in (await readAgents(dir).catch(() => ({})));
+    const agents = await readAgents(dir).catch(() => undefined);
+    let tailor = !!agents && !('refused' in agents);
+    const fits = agents && 'older' in agents ? 'Claude can change the agents there over to the new kind.' : 'Claude can fit the agents there to how you work.';
     void (async () => {
       for (let text = done; ; ) {
         const buttons = [...(use ? [use.button] : []), ...(tailor ? [TAILOR] : [])];
-        const parts = [text, use?.question, tailor && 'Claude can fit the agents there to how you work.'];
+        const parts = [text, use?.question, tailor && fits];
         const picked = await vscode.window.showInformationMessage(parts.filter(Boolean).join(' '), ...buttons);
         if (picked === TAILOR) {
           tailor = !this.deps.tailor(repo);
@@ -470,16 +477,16 @@ interface WorkerOffer {
 }
 
 /** Whether a folder checked again is still the `place` it was: the same one, and with Git only if it had it. */
-const samePlace = (now: Awaited<ReturnType<typeof checkRepo>>, place: Place) =>
+export const samePlace = (now: Awaited<ReturnType<typeof checkRepo>>, place: Place) =>
   !('refused' in now) && normalizePath(now.dir) === normalizePath(place.dir) && (now.git === 'none') === (place.git === 'none');
 
-/** How work is done in `place`, and what an agent may do outside it. Undefined when either question is left. */
-async function askHow(place: Place): Promise<HowWork | undefined> {
+/** How work is done in `place`, and what an agent may do outside it, for the command titled `title`. Undefined when either question is left. */
+export async function askHow(title: string, place: Place): Promise<HowWork | undefined> {
   let way: Way;
   for (;;) {
     const picked = await vscode.window.showQuickPick(
       waysFor(place).map((w, i) => ({ way: w, ...WAY_ROWS[w], ...(i ? {} : { description: 'fits this folder' }) })),
-      { title: `${TITLE}: how work is done`, placeHolder: `How is work done in ${path.basename(place.repo) || place.repo}?`, ignoreFocusOut: true },
+      { title: `${title}: how work is done`, placeHolder: `How is work done in ${path.basename(place.repo) || place.repo}?`, ignoreFocusOut: true },
     );
     if (!picked) {
       return undefined;
@@ -497,20 +504,20 @@ async function askHow(place: Place): Promise<HowWork | undefined> {
     return { way };
   }
   const live = await vscode.window.showQuickPick(LIVE_ROWS, {
-    title: `${TITLE}: changes outside the folder`,
+    title: `${title}: changes outside the folder`,
     placeHolder: 'What may an agent do to a server, a database or anything else outside the folder?',
     ignoreFocusOut: true,
   });
   return live && { way, live: live.live };
 }
 
-/** The base branch, where there are branches, and the test command. Undefined when either box is left. */
-async function askBlanks(key: string, way: Way, defaults: RepoDefaults): Promise<Blanks | undefined> {
+/** The base branch, where there are branches, and the test command, for the command titled `title`. Undefined when either box is left. */
+export async function askBlanks(title: string, key: string, way: Way, defaults: RepoDefaults): Promise<Blanks | undefined> {
   const inFolder = way === 'in-the-folder';
   const base = inFolder
     ? ''
     : await vscode.window.showInputBox({
-        title: `${TITLE}: base branch`,
+        title: `${title}: base branch`,
         prompt: way === 'pull-requests' ? 'The branch workers start from, and their pull requests go into.' : 'The branch workers start from, and their finished branches are merged into.',
         value: defaults.base,
         ignoreFocusOut: true,
@@ -520,7 +527,7 @@ async function askBlanks(key: string, way: Way, defaults: RepoDefaults): Promise
     return undefined;
   }
   const tests = await vscode.window.showInputBox({
-    title: `${TITLE}: ${inFolder ? 'checks' : 'test command'}`,
+    title: `${title}: ${inFolder ? 'checks' : 'test command'}`,
     prompt: inFolder
       ? 'A command that checks the work, if there is one. Leave it empty to have the agents say what they ran or compared.'
       : "The command that runs the repo's tests. Leave it empty to have the agents look in the repo's own instructions.",

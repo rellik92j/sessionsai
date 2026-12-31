@@ -1,5 +1,5 @@
 // The vault-agents area: SessionsAI: Add Agents to a Repo… (SA-500), from the palette and from the Agent Vault view's …
-// menu, and a worker started as the new agent; and SessionsAI: Tailor Agents with Claude… (SA-867). Each scenario has a vault and a repo of its own in the sandbox, and the
+// menu, and a worker started as the new agent; and SessionsAI: Tailor Agents with Claude… (SA-867, SA-872). Each scenario has a vault and a repo of its own in the sandbox, and the
 // repo is the project's saved folder, so it is the first row of the folder picker. See docs/dev/e2e.md.
 
 import { execFileSync } from 'node:child_process';
@@ -129,17 +129,23 @@ async function fromMenu(ctx, label) {
   await clickMenuItem(ctx.page.locator('.monaco-menu .action-item', { hasText: label }).first(), { what: label });
 }
 
-/** The page of the tab Tailor opened, with the message in its box, and that message. Nothing may have started since `since`. */
-async function tailorTab(ctx, since) {
+/** The page of the tab Tailor opened, with the message in its box, which begins with `start`, and that message. Nothing may have started since `since`. */
+async function tailorTab(ctx, since, start = "Fit this folder's agent vault agents to how I work.") {
   const frame = await frameWith(ctx.page, 'body[data-session^="claude:new-"] #composer', "Tailor's tab");
   const text = await waitFor('the message in the box', () => frame.$eval('#composer-input', (el) => el.value || null), 10_000);
-  assert(text.startsWith("Fit this folder's agent vault agents to how I work."), `the box has ${text.slice(0, 200)}`);
+  assert(text.startsWith(start), `the box has ${text.slice(0, 200)}`);
   // A process would record its start within about a second.
   await new Promise((r) => setTimeout(r, 2_000));
   assert(!eventsSince(ctx, since).some((e) => e.event === 'start'), 'something started before the message was sent');
   return { frame, text };
 }
 const shippedRole = (name) => `---\nname: ${name}\ndescription: Synthetic.\n---\n<!-- SessionsAI agent roles, template 2. -->\n\nSynthetic.\n\n## How work is done here\n\n**In the folder.** Synthetic.\n\n### Checking\n\nSynthetic.\n\n## What you never do\n\nSynthetic.\n`;
+
+/** An agent of template 1, as Add Agents of 0.6.103 to 0.6.106 wrote it for DEMO. */
+const olderRole = (file) => {
+  const values = { KEY: 'DEMO', BASE: '`main`', TESTS: '`npm test`' };
+  return readFileSync(path.join(ROOT, 'templates', 'agents', 'template-1', file), 'utf8').replace(/\r\n/g, '\n').replace(/\{\{([A-Z]+)\}\}/g, (_, name) => values[name]);
+};
 
 const mine = '---\nname: my-worker\ndescription: Synthetic agent that was there before.\n---\n\nMine.\n';
 
@@ -389,6 +395,62 @@ export default {
               for (const f of FILES) assert(readFileSync(path.join(agentsDir(repo), f), 'utf8') === files[f], `${f} was changed`);
               assert(claudeFolder(bare) === 'none', `the folder without agents has ${claudeFolder(bare)}`);
             });
+          },
+          { files },
+        );
+      },
+    },
+    {
+      name: 'vault-agents-tailor-changeover',
+      prompt: 'E2E vault agents tailor changeover',
+      async run(ctx) {
+        const files = Object.fromEntries(FILES.map((f) => [f, olderRole(f)]));
+        files['worker.md'] = files['worker.md'].replace('## Your branch', 'Never touch `archive/`.\n\n## Your branch');
+        await withRepo(
+          ctx,
+          async ({ repo }) => {
+            const since = markNow(ctx);
+            const beside = path.join(repo, '.claude', 'agents-new');
+            const old = () => FILES.every((f) => readFileSync(path.join(agentsDir(repo), f), 'utf8') === files[f]) && agentFiles(repo).length === 3;
+            await fromMenu(ctx, TAILOR);
+            await pickFolder(ctx, repo, 'Tailor Agents with Claude');
+            await takeFirst(ctx, WAY, 'Local branches');
+            await takeFirst(ctx, LIVE, 'Ask before each change');
+            const base = await box(ctx, 'base branch');
+            assert((await base.inputValue()) === 'main', `the base branch is ${await base.inputValue()}`);
+            await base.press('Enter');
+            const tests = await box(ctx, 'test command');
+            assert((await tests.inputValue()) === 'npm test', `the test command is ${await tests.inputValue()}`);
+            await tests.press('Enter');
+            const ask = await modal(ctx, 'Write new agents for DEMO beside the old ones in');
+            const text = await ask.innerText();
+            for (const part of [`${path.join('.claude', 'agents-new')}: worker.md, reviewer.md and orchestrator.md (new)`, path.join('agents-new', 'template-1'), 'stay in use and are not changed now', 'Local branches. Each item gets a branch from main', "don't commit them"]) {
+              assert(text.includes(part), `the confirmation has no "${part}": ${text}`);
+            }
+            assert(!existsSync(beside), 'something was written before Write and Start');
+            await button(ask, 'Write and Start').click();
+            const { text: prompt } = await tailorTab(ctx, since, 'The agents in `.claude/agents/` are of an older kind');
+            for (const part of ['In `.claude/agents-new/template-1/` is the older kind', 'They are in `.claude/agents-new/`: `worker.md`, `reviewer.md` and `orchestrator.md`.']) assert(prompt.includes(part), `the message has no "${part}": ${prompt}`);
+            const written = () => readdirSync(beside, { recursive: true }).map(String).sort().join(', ');
+            const six = [...FILES, 'template-1', ...FILES.map((f) => path.join('template-1', f))].sort().join(', ');
+            assert(written() === six, `agents-new has ${written()}`);
+            for (const f of FILES) {
+              assert(readFileSync(path.join(beside, f), 'utf8').includes('**Local branches.**'), `the new ${f} has another way of working`);
+              assert(readFileSync(path.join(beside, 'template-1', f), 'utf8') === olderRole(f), `the older ${f} is not as it was written`);
+            }
+            assert(old(), 'the agents in use were changed');
+
+            // Again: it goes on with what is there, and asks nothing else.
+            const tabs = ctx.page.locator('.tabs-container .tab', { hasText: 'Tailor agents: demo-repo' });
+            assert((await tabs.count()) === 1, `there are ${await tabs.count()} tabs`);
+            await fromMenu(ctx, TAILOR);
+            await pickFolder(ctx, repo, 'Tailor Agents with Claude');
+            const again = await modal(ctx, 'Go on with the new agents in');
+            const detail = await again.innerText();
+            for (const part of ["the vault's project DEMO", 'Local branches', 'nothing is written']) assert(detail.includes(part), `the question has no "${part}": ${detail}`);
+            await button(again, 'Go On').click();
+            await waitFor('a second tab', async () => (await tabs.count()) === 2, 10_000);
+            assert(written() === six && old(), 'going on changed a file');
           },
           { files },
         );

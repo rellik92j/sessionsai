@@ -1455,6 +1455,8 @@ export function activate(context: vscode.ExtensionContext): void {
     probe: vaultProbe,
     userAgents: () => userAgentsDir(),
     workspaceFolders,
+    gh,
+    refusal: (s) => (startIn() === 'terminal' ? checkedClaude(s.cwd, workerStart(undefined, s)).refusal : undefined),
     start: async (s) => {
       if (startIn() === 'terminal') {
         return !!(await vaultTerminal(s, 'Tailor agents'));

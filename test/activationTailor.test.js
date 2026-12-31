@@ -1,6 +1,6 @@
 // The bundled extension against a fake VS Code API (test/helpers/activation.js): the session that Tailor Agents with
-// Claude… starts (SA-867), and that every other start of a new session is as it was. What the command asks and refuses is in
-// vaultTailor.test.js.
+// Claude… starts (SA-867, and SA-872 for agents of template 1), and that every other start of a new session is as it was. What the command asks and refuses is in
+// vaultTailor.test.js and vaultChangeover.test.js.
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const path = require('path');
@@ -8,13 +8,14 @@ const fs = require('fs');
 const childProcess = require('child_process');
 const { waitFor, deactivateBundle, activateWithSidebar, vaultFlagFixture, useTmpDir } = require('./helpers/activation');
 const { roleTexts } = require('../out/vaultAgents');
+const { changeoverPrompt, settingSentence } = require('../out/vaultChangeover');
 const { tailorPrompt } = require('../out/vaultTailor');
 
 const EXT = path.join(__dirname, '..');
 const TAILOR = 'claudeSessions.vault.tailorAgents';
 
-/** A repo with the three agents, saved for the vault's project DEMO, in a window with it open. `spawned` has each chat's process. */
-async function withAgents(body) {
+/** A folder with the three agents, of template 1 if `older`, saved for the vault's project DEMO, in a window with it open. `spawned` has each chat's process. */
+async function withAgents(body, { older, written = older ? 6 : 0 } = {}) {
   const f = vaultFlagFixture('claude-sessions-tailor-', 'storage');
   const undoTmp = useTmpDir(f.tmp);
   const realSpawn = childProcess.spawn;
@@ -32,7 +33,7 @@ async function withAgents(body) {
     fs.writeFileSync(path.join(vault, 'PROTOCOL.md'), '# Protocol\n');
     const agents = path.join(f.repo, '.claude', 'agents');
     fs.mkdirSync(agents, { recursive: true });
-    for (const [role, text] of Object.entries(await roleTexts(EXT, { key: 'DEMO', base: '', tests: '' }, { way: 'in-the-folder', live: 'ask' }))) fs.writeFileSync(path.join(agents, `${role}.md`), text);
+    for (const [role, text] of Object.entries(await roleTexts(EXT, { key: 'DEMO', base: '', tests: '' }, { way: 'in-the-folder', live: 'ask' }))) fs.writeFileSync(path.join(agents, `${role}.md`), older ? fs.readFileSync(path.join(EXT, 'templates', 'agents', 'template-1', `${role}.md`), 'utf8').replaceAll('{{KEY}}', 'DEMO') : text);
     Object.assign(state.config, {
       claudeCommand: process.execPath,
       'agentVault.projects': { DEMO: { folder: f.repo, agent: 'worker', worktree: false } },
@@ -60,7 +61,9 @@ async function withAgents(body) {
     const files = () => fs.readdirSync(f.repo, { recursive: true }).sort().map((p) => [p, fs.statSync(path.join(f.repo, p)).isFile() ? fs.readFileSync(path.join(f.repo, p), 'utf8') : null]);
     const before = files();
     await body({ f, state, spawned, warnings, prompt: await tailorPrompt(EXT, ['worker.md', 'reviewer.md', 'orchestrator.md']), restored: () => state.panelPosts.filter((m) => m.type === 'chatRestore').map((m) => m.text) });
-    assert.deepEqual(files(), before, 'SessionsAI wrote something in the folder');
+    const beside = path.join('.claude', 'agents-new');
+    assert.deepEqual(files().filter(([p]) => !older || !p.startsWith(beside)), before, 'SessionsAI wrote something in the folder');
+    assert.equal(files().filter(([, text]) => text !== null).length - before.filter(([, text]) => text !== null).length, written);
     assert.deepEqual([state.errors, warnings], [[], []]);
   } finally {
     childProcess.spawn = realSpawn;
@@ -107,6 +110,52 @@ test('Tailor in a terminal: Claude Code starts in the folder with the prompt and
     assert.match(name, /Tailor agents: repo/);
     assert.ok(!shellArgs.includes('--agent'), shellArgs.join(' '));
   });
+});
+
+test('Tailor on agents of template 1: the whole changeover prompt waits in the box in Chat here, and reaches a terminal unchanged, with its quotes and backslashes', async () => {
+  for (const startIn of ['chatHere', 'terminal']) {
+    await withAgents(
+      async ({ f, state, spawned, restored }) => {
+        // Not saved for work in the folder, so the prompt has the entry to paste, with the folder's path in it.
+        const projects = { DEMO: { folder: f.repo, agent: 'worker' } };
+        Object.assign(state.config, { 'agentVault.projects': projects, 'agentVault.startWorkerIn': startIn });
+        state.input = (o) => o.value;
+        const asked = [];
+        state.infoPick = (m, items) => (asked.push(m), items.at(-1));
+        await state.commands[TAILOR]();
+        assert.deepEqual(asked, [`Write new agents for DEMO beside the old ones in ${f.repo}?`]);
+        const prompt = await changeoverPrompt(EXT, ['worker', 'reviewer', 'orchestrator'], settingSentence(projects, { repo: f.repo, key: 'DEMO', inFolder: true, worker: true }));
+        assert.ok(prompt.includes(JSON.stringify(f.repo)));
+        assert.equal(spawned.length, 0);
+        if (startIn === 'terminal') {
+          assert.deepEqual([state.terminals.length, state.panels.length], [1, 0]);
+          assert.deepEqual([state.terminals[0].cwd, state.terminals[0].shellArgs.at(-1)], [f.repo, prompt]);
+          return;
+        }
+        await state.panels[0].onMessage({ command: 'pageLoaded' });
+        assert.deepEqual([restored(), state.terminals.length], [[prompt], 0]);
+      },
+      { older: true },
+    );
+  }
+});
+
+test('Tailor on agents of template 1 in a terminal: a claude that can not be started there is refused before the new agents are written', { skip: process.platform !== 'win32' && 'only a Windows script is refused' }, async () => {
+  await withAgents(
+    async ({ f, state }) => {
+      const dir = path.join(f.root, 'a&b');
+      fs.mkdirSync(dir);
+      fs.writeFileSync(path.join(dir, 'claude.cmd'), '@echo off\r\n');
+      Object.assign(state.config, { claudeCommand: path.join(dir, 'claude.cmd'), 'agentVault.startWorkerIn': 'terminal' });
+      state.input = (o) => o.value;
+      state.infoPick = (_m, items) => items.at(-1);
+      await state.commands[TAILOR]();
+      assert.equal(state.errors.length, 1);
+      assert.match(state.errors.pop(), /^Claude Code was not started\. .+ Nothing was written\.$/);
+      assert.equal(state.terminals.length, 0);
+    },
+    { older: true, written: 0 },
+  );
 });
 
 test('every other new session starts as before: a worker sends its first message at once, and New Session waits with an empty box', async () => {

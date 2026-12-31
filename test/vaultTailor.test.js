@@ -1,14 +1,14 @@
 // SA-867: Tailor Agents with Claude…. out/vaultTailor.js and out/vaultTailorCommand.js on throwaway folders, with a fake
-// vscode module. That the session starts, and how, is in activationTailor.test.js.
+// vscode module. Agents of template 1 are in vaultChangeover.test.js. That the session starts, and how, is in activationTailor.test.js.
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { execFileSync } = require('node:child_process');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const Module = require('module');
 const { AGENT_TEMPLATES_PATH, LIVE_CHOICES, ROLES, roleTexts, wayParts, WAYS } = require('../out/vaultAgents');
 const { readAgents, tailorPrompt } = require('../out/vaultTailor');
+const { tailor } = require('./helpers/tailor');
 
 const EXT = path.join(__dirname, '..');
 const HOWS = WAYS.flatMap((way) => (way === 'pull-requests' ? [{ way }] : LIVE_CHOICES.map((live) => ({ way, live }))));
@@ -83,9 +83,8 @@ test("which of a folder's agents can be tailored, and why the others can't", asy
   assert.match(none.refused, /^There are no agents to tailor: .+ has no worker\.md, reviewer\.md or orchestrator\.md\.$/);
   const refused = {
     'only others': [{ 'helper.md': own }, /^There are no agents to tailor/],
-    'the first kind': [all(older), /^worker\.md, reviewer\.md and orchestrator\.md are of the first kind .+ Rename them so that they no longer end in \.md, such as worker\.md\.old, .+ Then run Add Agents to a Repo… for new ones, and tailor those\.$/],
-    'one of the first kind': [{ 'reviewer.md': older('reviewer') }, /^reviewer\.md is of the first kind .+ such as reviewer\.md\.old, .+ for a new one, and tailor that\.$/],
-    'both kinds': [{ ...files, 'worker.md': older('worker') }, /^worker\.md is of the first kind .+ reviewer\.md and orchestrator\.md have such a part, but the agents must all say the same .+ and tailor those\.$/],
+    'both kinds': [{ ...files, 'worker.md': older('worker') }, /^worker\.md is of the first kind .+ reviewer\.md and orchestrator\.md have a part of its own for that, .+ Rename it so that it no longer ends in \.md, such as worker\.md\.old, .+ Then run Add Agents to a Repo… for a new one, and tailor those\.$/],
+    'both kinds, with one missing': [{ 'worker.md': files['worker.md'], 'reviewer.md': older('reviewer'), 'orchestrator.md': older('orchestrator') }, /^reviewer\.md and orchestrator\.md are of the first kind .+ worker\.md has a part of its own .+ Rename them .+ for new ones, and tailor those\.$/],
     "the user's own": [all(own), /^worker\.md, reviewer\.md and orchestrator\.md have no part named "How work is done here", and that part is all Claude may change\.$/],
     'the heading twice in the only one': [{ 'worker.md': twice }, /^worker\.md has the heading "How work is done here" more than once/],
   };
@@ -115,52 +114,6 @@ test('the prompt names the files, the part and its end, and leaves nothing to fi
   // The list is named as every way of working has it.
   for (const how of HOWS) assert.equal((await written(how))['worker.md'].split('\n### What waits for the user\n').length, 2, JSON.stringify(how));
 });
-
-/**
- * The command with a fake VS Code. `ui.picks` answers the folder picker in turn, `ui.answers` the messages with buttons, and
- * `ui.asked` is every step in order. `ui.starts` has each session started, and `ui.start` is what the start gives.
- */
-function tailor(ui, { settings = {}, workspace = [] } = {}) {
-  Object.assign(ui, { asked: [], starts: [], ran: [], logs: [], ...ui });
-  const say = (kind) => async (text, options, ...buttons) => {
-    ui.asked.push({ kind, text, detail: options?.detail, buttons });
-    return buttons.length ? ui.answers?.shift() : undefined;
-  };
-  const vscode = {
-    commands: { executeCommand: async (...args) => void ui.ran.push(args) },
-    workspace: { getConfiguration: () => ({ get: (k, d) => settings[k] ?? d }) },
-    window: {
-      showQuickPick: async (rows, o) => {
-        ui.asked.push({ pick: o.title, placeHolder: o.placeHolder, rows });
-        const pick = ui.picks?.shift();
-        return typeof pick === 'function' ? pick(rows) : rows.find((r) => r.value === pick);
-      },
-      showOpenDialog: async () => undefined,
-      showInformationMessage: say('info'),
-      showWarningMessage: say('warning'),
-      showErrorMessage: say('error'),
-    },
-  };
-  const originalLoad = Module._load;
-  Module._load = function (request, ...rest) {
-    return request === 'vscode' ? vscode : originalLoad.call(this, request, ...rest);
-  };
-  try {
-    for (const name of ['vaultAgentsCommand', 'vaultTailorCommand']) delete require.cache[require.resolve(`../out/${name}`)];
-    const { AgentTailor } = require('../out/vaultTailorCommand');
-    const probe = { isDirectory: (p) => !!fs.statSync(p, { throwIfNoEntry: false })?.isDirectory(), isFile: (p) => !!fs.statSync(p, { throwIfNoEntry: false })?.isFile() };
-    return new AgentTailor({
-      extensionRoot: EXT,
-      probe,
-      userAgents: () => path.join(TEMP, 'no-user', '.claude', 'agents'),
-      workspaceFolders: () => workspace,
-      start: async (s) => (ui.starts.push(s), typeof ui.start === 'function' ? ui.start() : (ui.start ?? true)),
-      log: (l) => void ui.logs.push(l),
-    });
-  } finally {
-    Module._load = originalLoad;
-  }
-}
 
 test('the command: the folders of every project and the workspace, and a session in the one picked, with nothing written', async () => {
   const [first, second, open] = [folder(await written()), folder(), folder()];
@@ -210,7 +163,7 @@ test('a folder that can not be used starts nothing and is left as it was: the re
   const good = folder(await written());
   const cases = {
     'no agents': [folder(), /There are no agents to tailor/, ['Pick Another Folder', 'Add Agents…']],
-    'agents of the first kind': [folder(all(older)), /Rename them .+ Then run Add Agents to a Repo…/, ['Pick Another Folder']],
+    'agents of both kinds': [folder({ ...(await written()), 'worker.md': older('worker') }), /Rename it .+ Then run Add Agents to a Repo… for a new one, and tailor those\. Nothing/, ['Pick Another Folder']],
     'agents of the user\'s own': [folder(all(own)), /no part named "How work is done here"/, ['Pick Another Folder']],
     'the vault': [good, /It is an agent vault/, ['Pick Another Folder'], { 'agentVault.folder': good }],
   };
