@@ -2460,20 +2460,22 @@ const agentCards = readStream('background-agent-cards.jsonl');
 const [AGENT, FORK_AGENT] = ['a0000000000000001', 'a0000000000000002'];
 const agentAsk = agentCards.find((e) => e.request_id === 'req-agent');
 const forkAsk = agentCards.find((e) => e.request_id === 'req-fork');
+const [agentStarted, forkStarted] = agentCards.filter((e) => e.subtype === 'task_started');
 const agentWithdrawn = agentCards.find((e) => e.type === 'control_cancel_request');
 const agentStopped = agentCards.find((e) => e.subtype === 'task_notification');
+const forkStopped = { ...agentStopped, task_id: FORK_AGENT, run_id: forkStarted.run_id };
 /** What the main session itself asks: the same request with no `agent_id`. */
 const mainAsk = { type: 'control_request', request_id: 'req-main', request: { subtype: 'can_use_tool', tool_name: 'Bash', input: { command: 'echo hi' }, tool_use_id: 'toolu_M1' } };
 const waitingIds = (live) => live.pendingPermissions().map((c) => c.requestId);
 const cardWhy = (live, id) => live.pieces.find((p) => p.kind === 'permission' && p.requestId === id)?.why;
 
-/** A chat whose first turn has started, with `asks` on cards; `over`: and ended. */
+/** A chat whose first turn has started both agents, with `asks` on cards; `over`: and ended. */
 async function askingChat(asks, over = true, overrides = {}) {
   const made = makeChat(overrides);
   made.chat.send('start the agents');
   await tick();
   made.child = made.spawns[0].child;
-  made.child.say(...asks);
+  made.child.say(agentStarted, forkStarted, ...asks);
   if (over) {
     made.child.say(result());
     await tick();
@@ -2554,22 +2556,49 @@ test("a subagent's card closes when Claude Code withdraws it, or says that this 
     b.child.say({ ...agentStopped, task_id: 'a00000000000parent', status });
     assert.deepEqual(waitingIds(b.chat.live), ['req-agent', 'req-fork'], status);
     const changes = b.changes();
-    b.child.say({ ...agentStopped, task_id: FORK_AGENT, status });
+    b.child.say({ ...forkStopped, status });
     assert.deepEqual(waitingIds(b.chat.live), ['req-agent'], status);
     assert.equal(cardWhy(b.chat.live, 'req-fork'), why);
     assert.ok(b.changes() > changes, 'the page is told');
   }
 });
 
+test("a resumed agent's card outlives the late notice of its earlier run, and closes on its own run's", async () => {
+  // Sent a message once it had ended, the agent runs again under the same task id. A run started by a message queued
+  // before has the launch's tool_use_id too, so only run_id tells the notices apart.
+  const again = { ...agentStarted, run_id: 'run-9' };
+  const late = { ...agentStopped, status: 'completed' };
+  for (const [starts, notice] of [
+    [[again], late],
+    // With a run missing on either side they can't be told apart, and the card stays: nothing else is known of it.
+    [[again], { ...late, run_id: undefined }],
+    [[{ ...again, run_id: undefined }], late],
+    [[{ ...again, run_id: undefined }], { ...late, run_id: undefined }],
+  ]) {
+    const { chat, child } = await askingChat([...starts, agentAsk]);
+    child.say(notice);
+    assert.deepEqual(waitingIds(chat.live), ['req-agent']);
+    assert.equal(chat.answer('req-agent', true), true);
+    assert.deepEqual(child.controls().map((c) => [c.response.request_id, c.response.response.behavior]), [['req-agent', 'allow']]);
+  }
+  const own = await askingChat([again, agentAsk]);
+  own.child.say(late, { ...late, run_id: 'run-9' });
+  assert.deepEqual(waitingIds(own.chat.live), []);
+  assert.equal(cardWhy(own.chat.live, 'req-agent'), 'The subagent that asked ended first.');
+});
+
 test('with Remote Control on, a withdrawn card says it was answered there, unless its agent was stopped', (t) => {
   t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 });
   const live = new LiveChat();
   live.remoteOn = () => true;
+  live.apply(agentStarted);
   live.apply(agentAsk);
   live.apply(agentWithdrawn);
   assert.equal(cardWhy(live, 'req-agent'), 'Answered through Remote Control.');
   // The agent's own notification, right after: it was stopped. Another's says nothing about it.
-  live.apply({ ...agentStopped, task_id: FORK_AGENT });
+  live.apply(forkStopped);
+  // Nor does that of an earlier run of it.
+  live.apply({ ...agentStopped, run_id: 'run-0' });
   assert.equal(cardWhy(live, 'req-agent'), 'Answered through Remote Control.');
   assert.equal(live.apply(agentStopped).changed, true);
   assert.equal(cardWhy(live, 'req-agent'), 'What asked for it was stopped first.');
@@ -2578,6 +2607,7 @@ test('with Remote Control on, a withdrawn card says it was answered there, unles
   for (const [status, ms] of [['completed', 0], ['stopped', 60_000]]) {
     const later = new LiveChat();
     later.remoteOn = () => true;
+    later.apply(agentStarted);
     later.apply(agentAsk);
     later.apply(agentWithdrawn);
     t.mock.timers.setTime(Date.now() + ms);
@@ -3127,6 +3157,30 @@ test('ending a chat with Remote Control on turns it off before stdin closes', as
   cChild.say(result());
   await c.chat.end();
   assert.equal(remoteRequests(cChild).length, 0);
+});
+
+test('a restart with Remote Control on: a subagent that asks again before stdin closes is denied, with no card', async () => {
+  const { chat, child, spawns } = await askingChat([agentAsk]);
+  chat.setRemoteControl(true);
+  child.say(withRequestId(rcFixture[2], remoteRequests(child)[0].request_id));
+  chat.setMode('acceptEdits');
+  const off = remoteRequests(child).at(-1);
+  assert.equal(off.request.enabled, false);
+  assert.equal(child.ended, false, 'stdin waits for the reply, so the agent can still ask');
+  const again = (id) => ({ ...agentAsk, request_id: id, request: { ...agentAsk.request, tool_use_id: 'toolu_W2' } });
+  child.say(again('req-again'));
+  assert.equal(chat.status.awaiting, undefined);
+  assert.ok(!chat.live.pieces.some((p) => p.requestId === 'req-again'));
+  assert.match(renderLive(chat.live.pieces, true), /Declined Write: Claude Code was being restarted, so it could not be approved/);
+  const answers = child.controls().filter((c) => c.type === 'control_response');
+  assert.deepEqual(answers, ['req-agent', 'req-again'].map((id) => JSON.parse(denyLine(id, RESTART_DENY_MESSAGE))));
+  child.say(withRequestId(rcFixture[12], off.request_id));
+  await tick();
+  await tick();
+  assert.equal(spawns.length, 2);
+  // The new process's requests are cards again.
+  spawns[1].child.say(again('req-new'));
+  assert.deepEqual(waitingIds(chat.live), ['req-new']);
 });
 
 test('End chat or closing the tab while Remote Control is turning on never reports it on or shows the link', async () => {

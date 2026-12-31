@@ -851,6 +851,11 @@ subagent's request has it too, and otherwise looks the same as a background one'
   `status: "stopped"` follows at once, also for the child of a stopped parent.
 - **A parent's end says nothing about its child.** A background agent can end while a background agent it started still
   waits for an answer.
+- **An agent's end doesn't always mean that nothing waits under its id.** An agent sent a message once it has ended runs
+  again with the same `task_id` (section 3, "Resumed by the main session's SendMessage"). In real logs its earlier run's
+  notice at times came after that, when the new run may already be asking. Here it always came first, so the script gives
+  it to the chat a second time. `task_started` and `task_notification` both have a `run_id`, a new one for each run. The
+  request has none. `tool_use_id` doesn't tell the runs apart: a run started by a queued message has the launch's.
 - **Older versions.** 2.1.200 sends `agent_id` and the withdrawals too. 2.1.89 never asks for a background subagent: it
   refuses the call itself.
 
@@ -858,11 +863,14 @@ subagent's request has it too, and otherwise looks the same as a background one'
 
 - A `result` closes only the open cards with no `agent_id` (`LiveChat.result` in `src/claudeChat.ts`). A subagent's stays,
   a log read leaves it, and a message can be sent meanwhile. Before, every card closed there, and the agent hung.
-- A subagent's card closes on the withdrawal. The agent's own `task_notification`, whatever its status, closes it too, in
-  case no withdrawal comes. With neither, it stays open: a stale card costs a click, and a card closed too early leaves an
-  agent waiting for good.
+- A subagent's card closes on the withdrawal. The `task_notification` of the run that asks, whatever its status, closes
+  it too, in case no withdrawal comes. That run is the agent's last `task_started` when the request came. With neither, or
+  with a `run_id` missing or another run's, it stays open: a stale card costs a click, and a card closed too early leaves
+  an agent waiting for good.
 - Cards are answered in order, so a subagent's that is left open holds up those after it.
 - Before a restart of Claude Code (another permission mode, say) an open card is denied while stdin is still open.
+  With Remote Control on, stdin stays open for up to a second more (section 10), and the denied agent did ask again in
+  that time. Such a request is denied at once, with no card.
 - A withdrawn card says "What asked for it was stopped first.", unless Remote Control is on (section 10).
 
 ## 6a. Allowing with `updatedPermissions`

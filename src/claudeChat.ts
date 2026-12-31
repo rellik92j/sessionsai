@@ -1152,6 +1152,11 @@ export interface PermissionPiece {
    * its card stays when the turn ends (doc section 6).
    */
   agentId?: string;
+  /**
+   * The run of that agent that asks: the last one started when the request came, which doesn't name it. An agent sent a
+   * message once it has ended runs again under the same id. None when Claude Code didn't say.
+   */
+  runId?: string;
   /** Claude Code's own one-line description of the call, when it gives one. */
   description?: string;
   /** A path outside what the session may touch, when that is why it asks. */
@@ -1538,6 +1543,10 @@ export class LiveChat {
   planModes?: () => PlanApproveMode[];
   /** Whether Remote Control is on, so that a withdrawn request may have been answered there. ClaudeChat sets it. */
   remoteOn?: () => boolean;
+  /** Whether Claude Code is being closed to start again, so that nobody can answer it any more. ClaudeChat sets it. */
+  restarting?: () => boolean;
+  /** Each task's last run, by task id, from its `task_started`; undefined when that didn't say. */
+  private runs = new Map<string, string | undefined>();
 
   /** The cards still waiting for an answer, oldest first. Only the first can be answered: requests go in order. */
   pendingPermissions(): PermissionPiece[] {
@@ -2033,11 +2042,18 @@ export class LiveChat {
     if (ev.type === 'control_cancel_request') {
       return { changed: this.cancelRequest(str(ev.request_id)) };
     }
+    if (ev.type === 'system' && ev.subtype === 'task_started') {
+      const taskId = str(ev.task_id);
+      if (taskId) {
+        this.runs.set(taskId, str(ev.run_id));
+      }
+      return none;
+    }
     if (ev.type === 'system' && ev.subtype === 'task_notification') {
       // Whoever's task it was (a subagent's own subagent too): stopTask waits on it by its id, and so do its cards.
       const taskId = str(ev.task_id);
       const status = str(ev.status);
-      return taskId && status ? { changed: this.agentEnded(taskId, stoppedStatus(status)), taskEnded: { taskId, status } } : none;
+      return taskId && status ? { changed: this.agentEnded(taskId, str(ev.run_id), stoppedStatus(status)), taskEnded: { taskId, status } } : none;
     }
     // A subagent's own stream: its records go to its own log, not this session's.
     if (ev.parent_tool_use_id) {
@@ -2289,10 +2305,16 @@ export class LiveChat {
       const changed = this.denied(toolUseId, name, undefined, this.decline === DENY_MESSAGE ? 'mode' : 'ended');
       return { changed, reply: denyLine(requestId, this.decline) };
     }
+    if (this.restarting?.()) {
+      // With Remote Control on, stdin stays open for up to a second more, and a subagent just denied can ask again.
+      const changed = this.denied(toolUseId, name, undefined, 'restart');
+      return { changed, reply: denyLine(requestId, RESTART_DENY_MESSAGE) };
+    }
     if (this.pieces.some((p) => p.kind === 'permission' && p.requestId === requestId)) {
       // The same request twice: the card is already up.
       return { changed: false };
     }
+    const agentId = str(request.agent_id) || undefined;
     const grants = sessionGrants(request.permission_suggestions);
     // A plan is approved once, so its card never offers to save a rule (it has no suggestions anyway).
     const saveRules = name === 'ExitPlanMode' ? [] : localRuleGrants(request.permission_suggestions);
@@ -2305,7 +2327,8 @@ export class LiveChat {
       toolName: name,
       input: obj(request.input) ?? {},
       toolUseId,
-      agentId: str(request.agent_id) || undefined,
+      agentId,
+      runId: agentId && this.runs.get(agentId),
       description: str(request.description),
       blockedPath: str(request.blocked_path),
       grants: grants.length ? grants : undefined,
@@ -2337,12 +2360,17 @@ export class LiveChat {
   /**
    * A task ended (`task_notification`). If it was a subagent with a card still open, nothing waits for the answer any
    * more: Claude Code withdraws the request first as far as seen, and this is for when it doesn't. A card withdrawn just
-   * before because its agent was stopped was not answered through Remote Control. True when a card changed.
+   * before because its agent was stopped was not answered through Remote Control. Only the cards of the run that ended
+   * change: the notice of an agent's earlier run can come when it runs again and asks (doc section 6). With a run not
+   * known they stay as they are. True when a card changed.
    */
-  private agentEnded(agentId: string, stopped: boolean): boolean {
+  private agentEnded(agentId: string, runId: string | undefined, stopped: boolean): boolean {
+    if (!runId) {
+      return false;
+    }
     let changed = false;
     for (const card of this.pieces) {
-      if (card.kind !== 'permission' || card.agentId !== agentId) {
+      if (card.kind !== 'permission' || card.agentId !== agentId || card.runId !== runId) {
         continue;
       }
       if (card.state === 'pending') {
@@ -2358,7 +2386,7 @@ export class LiveChat {
   }
 
   /** Marks a tool call declined, and says so; the log records it only as a failed tool result. */
-  private denied(toolUseId: string | undefined, name: string | undefined, reason: string | undefined, by: 'mode' | 'ended' | 'oneShot' | 'cli' = 'cli'): boolean {
+  private denied(toolUseId: string | undefined, name: string | undefined, reason: string | undefined, by: 'mode' | 'ended' | 'restart' | 'oneShot' | 'cli' = 'cli'): boolean {
     const tool = toolUseId ? this.pieces.find((p) => p.kind === 'tool' && p.toolUseId === toolUseId) : undefined;
     if (tool && tool.kind === 'tool') {
       tool.status = 'denied';
@@ -2369,9 +2397,11 @@ export class LiveChat {
         ? `Declined ${what}: the chat is set to decline what needs approval. Pick "Ask me" in the permission mode to approve it here.`
         : by === 'ended'
           ? `Declined ${what}: the chat was ended, so nobody was there to approve it.`
-          : by === 'oneShot'
-            ? `Declined ${what}: this run takes no tool calls.`
-            : `Declined ${what}: it needs approval.${reason ? ` (${reason})` : ''}`;
+          : by === 'restart'
+            ? `Declined ${what}: Claude Code was being restarted, so it could not be approved.`
+            : by === 'oneShot'
+              ? `Declined ${what}: this run takes no tool calls.`
+              : `Declined ${what}: it needs approval.${reason ? ` (${reason})` : ''}`;
     this.pieces.push({ kind: 'notice', id: this.nextId++, text, tone: 'info', expire: true });
     return true;
   }
@@ -3348,6 +3378,7 @@ export class ClaudeChat implements SessionChat {
     this.beforePlan = opts.beforePlan;
     this.live.planModes = () => planApproveModes(this.beforePlan, !this.autoRefused);
     this.live.remoteOn = () => this.remote.state !== 'off';
+    this.live.restarting = () => !!this.closing;
   }
 
   get status(): ChatStatus {
