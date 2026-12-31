@@ -85,24 +85,25 @@ const split = (html) => {
 };
 
 test('a HANDOFF in the protocol\'s shape: each of its lines is outside the list, and the stored text is as it was', () => {
-  const lines = ['Next step: rest', 'Open questions: none', 'Branch/PR: a-branch, PR #1'];
-  for (const eol of ['\n', '\r\n']) {
+  // The last line's name since template 3 of the protocol, and the one that older vaults keep.
+  for (const [name, eol] of [['Where the work is', '\n'], ['Where the work is', '\r\n'], ['Branch/PR', '\n'], ['Branch/PR', '\r\n']]) {
+    const lines = ['Next step: rest', 'Open questions: none', `${name}: a-branch, PR #1`];
     const comment = { author: 'a', at: 'x', body: ['HANDOFF', 'State: made up', 'Done this session:', '- one', '- two', ...lines].join(eol) };
     const stored = comment.body;
     const { html } = build(item('SA-1', { comments: [comment] })).comments[0];
     assert.equal(comment.body, stored);
     assert.equal(
       html,
-      '<p>HANDOFF<br>\nState: made up<br>\nDone this session:</p>\n<ul>\n<li>one</li>\n<li>two</li>\n</ul>\n<p>Next step: rest<br>\nOpen questions: none<br>\nBranch/PR: a-branch, PR #1</p>\n',
+      `<p>HANDOFF<br>\nState: made up<br>\nDone this session:</p>\n<ul>\n<li>one</li>\n<li>two</li>\n</ul>\n<p>Next step: rest<br>\nOpen questions: none<br>\n${name}: a-branch, PR #1</p>\n`,
     );
+    // No text is lost: a blank line there draws the same.
+    assert.equal(htmlOf(`HANDOFF\nDone this session:\n- one\n${lines.join('\n')}`), htmlOf(`HANDOFF\nDone this session:\n- one\n\n${lines.join('\n')}`));
   }
-  // No text is lost: a blank line there draws the same.
-  assert.equal(htmlOf(`HANDOFF\nDone this session:\n- one\n${lines.join('\n')}`), htmlOf(`HANDOFF\nDone this session:\n- one\n\n${lines.join('\n')}`));
 });
 
 test('a HANDOFF\'s lines as agents write them end a list: more names, bold, no space, a note in brackets, any kind of list', () => {
   for (const line of [
-    'State: x', 'Done this session: x', 'Next step:x', 'Next steps: x', 'Open question: x', 'Open questions (for the user): x', '**Next step:** x', '**Branch/PR**: x',
+    'State: x', 'Done this session: x', 'Next step:x', 'Next steps: x', 'Open question: x', 'Open questions (for the user): x', '**Next step:** x', '**Branch/PR**: x', 'Where the work is: x', '**Where the work is:** x',
     'Not verified: x', 'Not checked: x', 'Not run: x', 'Results: x', 'Tests: x', 'Plan usage: x',
   ]) {
     for (const list of ['- one', '* one', '1. one', '- one\n  - deeper', '- one\n  second line', '- one\nsecond line']) {

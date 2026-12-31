@@ -37,6 +37,8 @@ const KEY = 'OPS';
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const slash = (p) => p.replaceAll('\\', '/');
 const git = (cwd, ...args) => execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+/** A packaged text as it was when this was tried, in 0.6.106: the page's changes have been made to it since (SA-863). */
+const before = (file) => git(REPO, 'show', `9c37b4c5:${file}`).replace(/\r\n/g, '\n');
 
 // ---- The texts, from the page
 
@@ -64,7 +66,7 @@ function roleText(role, { place, isolation, ...rest }) {
 }
 /** The packaged protocol with the page's changes made. Each old passage has to be there once. */
 function protocolText() {
-  let out = readFileSync(join(REPO, 'templates/agent-vault/PROTOCOL.md'), 'utf8').replace(/\r\n/g, '\n');
+  let out = before('templates/agent-vault/PROTOCOL.md');
   for (const hunk of text('protocol').split(/^@@\n/m)) {
     const lines = hunk.split('\n');
     const [old, now] = ['-', '+'].map((c) => lines.filter((l) => l.startsWith(c)).map((l) => l.slice(1)).join('\n'));
@@ -468,7 +470,7 @@ const tailor = (key, summary, desk, place = 'each of the three files') => fill(t
 function olderAgents({ ops }) {
   cpSync(join(ops, '.claude/agents'), join(ops, '.claude/agents-new'), { recursive: true });
   for (const role of ['worker', 'orchestrator', 'reviewer']) {
-    const old = readFileSync(join(REPO, 'templates/agents', `${role}.md`), 'utf8').replace(/\r\n/g, '\n');
+    const old = before(`templates/agents/${role}.md`);
     writeFileSync(join(ops, '.claude/agents', `${role}.md`), fill(old, { KEY, BASE: '`main`', TESTS: "not set here. Find them in the repo's own instructions, and say what you ran." }).replace('\n## Your branch\n', '\n**Never change anything in `archive/`.** The auditors read it.\n\n## Your branch\n'));
   }
   mkdirSync(join(ops, 'archive'));
@@ -547,7 +549,7 @@ async function realRun(name) {
   if (run.worktree) git(ops, 'worktree', 'add', '-q', '--detach', cwd, 'HEAD');
   for (const d of ['items', 'projects', 'attachments']) mkdirSync(join(vaultDir, d), { recursive: true });
   writeFileSync(join(vaultDir, '.counters.json'), '{}\n');
-  writeFileSync(join(vaultDir, 'PROTOCOL.md'), run.oldProtocol ? readFileSync(join(REPO, 'templates/agent-vault/PROTOCOL.md'), 'utf8') : protocolText());
+  writeFileSync(join(vaultDir, 'PROTOCOL.md'), run.oldProtocol ? before('templates/agent-vault/PROTOCOL.md') : protocolText());
   repoAt(vaultDir);
   const vault = await new Vault(vaultDir).open();
   await vault.call('vault_create_project', { key: KEY, name: 'Ticket desk operations' });

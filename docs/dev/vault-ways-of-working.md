@@ -3,7 +3,11 @@
 The agents that Add Agents writes today know one way of working: a branch, tests and a pull request. SA-831 chose
 another shape. Three **roles** hold only what is the same everywhere: claim, do, check, hand over, and take no
 irreversible step without the user's yes. One **part**, "How work is done here", holds what differs, and comes with
-three starting points. This page has the draft texts, and what came of trying them (SA-857). Nothing here is built yet.
+three starting points. This page has the draft texts, and what came of trying them (SA-857).
+
+**Built since:** the texts and the protocol's changes (SA-863). What ships is in `templates/`, and has changed from the
+drafts here, which stay as they were tried. [`vault-integration.md`](vault-integration.md) says how the files are put
+together. The questions in Add Agents, and all after them, are not built yet.
 
 *Add Agents* and *Start a Worker* are SessionsAI's commands of those names. *Tailor* is a planned one: a Claude Code
 session that fits the part to a folder by asking the user a few questions. The *protocol* is the vault's `PROTOCOL.md`,

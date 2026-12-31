@@ -11,7 +11,7 @@ const Module = require('module');
 require('./helpers/gitAnswers');
 const { connect } = require('./helpers/mcpClient');
 const { listAgents, parseAgentFrontmatter } = require('../out/agents');
-const { AGENT_TEMPLATES_PATH, baseProblem, checkRepo, fillIn, repoDefaults, repoState, ROLES, roleTexts, writeRoles } = require('../out/vaultAgents');
+const { AGENT_TEMPLATES_PATH, baseProblem, checkRepo, fillIn, LIVE_CHOICES, repoDefaults, repoState, ROLES, roleTexts, WAYS, writeRoles } = require('../out/vaultAgents');
 const { AgentVaultHost, BUNDLED_HOST_PATH, BUNDLED_RULES_PATH } = require('../out/vaultHost');
 const { agentVaultEntry, SERVER_MAIN_PATH } = require('../out/vaultServer');
 const { defaultAgent } = require('../out/vaultWorker');
@@ -20,6 +20,10 @@ const EXT = path.join(__dirname, '..');
 const { BriefVaultService } = require('./helpers/briefVault');
 const TEMPLATES = Object.fromEntries(ROLES.map((r) => [r, fs.readFileSync(path.join(EXT, AGENT_TEMPLATES_PATH, `${r}.md`), 'utf8').replace(/\r\n/g, '\n')]));
 const BLANKS = { key: 'APP', base: 'main', tests: 'npm test' };
+/** Every text that goes into a role, by its file's name. */
+const WAY_TEXTS = Object.fromEntries(fs.readdirSync(path.join(EXT, AGENT_TEMPLATES_PATH, 'ways')).map((f) => [`ways/${f}`, fs.readFileSync(path.join(EXT, AGENT_TEMPLATES_PATH, 'ways', f), 'utf8').replace(/\r\n/g, '\n')]));
+const PULL_REQUESTS = { way: 'pull-requests' };
+const HOWS = WAYS.flatMap((way) => (way === 'pull-requests' ? [PULL_REQUESTS] : LIVE_CHOICES.map((live) => ({ way, live }))));
 
 // Its real path, so paths Git and Windows give back can be compared as they are.
 const TEMP = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'sessionsai-vault-agents-')));
@@ -87,7 +91,7 @@ async function makeVault(projects = { APP: 'App' }, { archived = [], protocol = 
 }
 const NO_USER = path.join(TEMP, 'no-user', '.claude', 'agents');
 const limits = (more) => ({ probe, vault: path.join(TEMP, 'no-vault'), userAgents: NO_USER, ...more });
-const filled = () => roleTexts(EXT, BLANKS);
+const filled = () => roleTexts(EXT, BLANKS, PULL_REQUESTS);
 
 // ------------------------------------------------------------------ the templates
 
@@ -108,6 +112,146 @@ test('the templates are agents Start a Worker finds, starting on the worker, wit
   assert.match(fs.readFileSync(path.join(dir, 'worker.md'), 'utf8'), /\*\*Tests:\*\* `npm test`/);
 });
 
+const flat = (text) => text.replace(/\s+/g, ' ');
+/** The text under `heading` in a role's file, up to the next heading of its level or above. */
+const under = (text, heading) => {
+  const parts = text.split(/^(?=#{2,3} )/m).filter((p) => p.startsWith(`### ${heading}\n`));
+  assert.equal(parts.length, 1, `"${heading}" is there ${parts.length} times`);
+  return flat(parts[0]);
+};
+
+test('every way of working, with each choice for live systems, gives three agents with nothing left to fill in, and a worktree only where one is wanted', async () => {
+  assert.equal(HOWS.length, 5);
+  assert.equal(Object.keys(WAY_TEXTS).length, 7, 'a text no way uses, or one without a test');
+  for (const how of HOWS) {
+    for (const tests of ['npm test', '']) {
+      const texts = await roleTexts(EXT, { ...BLANKS, tests }, how);
+      const parts = ROLES.map((role) => /^## How work is done here\n[\s\S]*?(?=^## )/m.exec(texts[role])?.[0]);
+      const name = JSON.stringify([how, tests]);
+      assert.ok(parts[0] && parts.every((p) => p === parts[0]), `${name}: the part is not one text in all three`);
+      for (const role of ROLES) {
+        const text = texts[role];
+        const at = `${role} ${name}`;
+        const front = /^---\n([\s\S]*?)\n---\n/.exec(text)[1];
+        const agent = parseAgentFrontmatter(text);
+        assert.equal(agent.name, role, at);
+        assert.match(agent.description, /agent vault's APP project/, at);
+        assert.doesNotMatch(text, /\{\{|\}\}|\r|\n\n\n/, at);
+        assert.ok(!front.split('\n').includes(''), `${at}: an empty line in the frontmatter`);
+        assert.equal(front.split('\n').filter((l) => l === 'isolation: worktree').length, role !== 'orchestrator' && how.way !== 'in-the-folder' ? 1 : 0, at);
+        // The roles send an agent to these by name.
+        for (const h of ['Starting an item', 'Checking', 'Handing it over', 'Reviewing', 'After the yes', 'What waits for the user']) under(text, h);
+        assert.equal(text.includes('### Changes outside the folder'), how.way !== 'pull-requests', at);
+        if (how.way === 'in-the-folder') assert.doesNotMatch(text, /`main`|isolation: /, at);
+        else assert.match(text, /\*\*Base branch:\*\* `main`/, at);
+        assert.match(flat(text), tests ? /\*\*(Tests|Checks):\*\* `npm test`/ : how.way === 'in-the-folder' ? /\*\*Checks:\*\* none set here\. Check as \*\*Checking\*\* says/ : /\*\*Tests:\*\* not set here\. Find them/, at);
+      }
+      if (how.way === 'pull-requests') continue;
+      const live = under(texts.worker, 'Changes outside the folder');
+      assert.equal(/A change waits for the user's yes/.test(live), how.live === 'ask', name);
+      assert.equal(/You make the changes the item asks for yourself/.test(live), how.live === 'auto', name);
+      // A copy of live data is never committed, and what has no way back waits in both.
+      assert.match(live, /A copy of live data[^.]* isn't committed/, name);
+      if (how.live === 'auto') {
+        assert.match(live, /If you can't make one, that change waits for the user's yes/, name);
+        assert.match(live, /A way back counts only if it would bring back exactly what was there\..+One that wouldn't counts as none/, name);
+      }
+      if (how.way !== 'local-branches') continue;
+      // A change outside the folder has its place beside a merge, and an item may have no merge at all.
+      assert.match(live, /the exact command, the folder to run it in,.+whether it comes before or after the merge/, name);
+      if (how.live === 'auto') {
+        assert.match(live, /One in your worktree is lost with the worktree, so it is no way back/, name);
+        assert.match(live, /For a change already made,\*\* the yes says that the result is right/, name);
+      }
+      assert.match(under(texts.worker, 'Handing it over'), /has no commit and nothing to merge/, name);
+      assert.match(under(texts.reviewer, 'Reviewing'), /there is no commit,.+review the change as \*\*Changes outside the folder\*\* says/, name);
+      assert.match(under(texts.orchestrator, 'After the yes'), /One with nothing to merge is `done` once its change outside the folder is made and checked/, name);
+    }
+  }
+});
+
+// Each rule of the files Add Agents wrote before the roles were split from the way of working (SA-863, template 1), as a
+// pattern both have to meet: the fixture shows that the rule was there, the new file that it still is.
+const RULES = {
+  worker: {
+    'the vault rules come first': /Before anything else, call `vault_get_protocol` and follow/,
+    'no vault tools, no work': /don't have the `agent-vault` tools, say so and stop/,
+    'the item named and no other': /names an item, work on that one and no other\. If someone else has it, change nothing/,
+    'taking over an item': /told to go on with an item that a worker already has, take it over\..+Take the name in its assignee/,
+    'its own folder': /Work only in the folder you were started in\. Never switch another checkout/,
+    'a branch from the latest base': /Make a branch from the latest `main`: the remote's, after `git fetch`/,
+    'the claim, by branch': /Claim the item as `worker@<branch>`\. If the claim is refused, leave the branch with `git switch --detach` and delete it with `git branch -d <branch>`/,
+    'tests before': /Install them, then run the tests before you change anything/,
+    'read first, ask rather than guess': /before you change it\. If the item turns out to be wrong, or leaves a choice that is the user's, ask as the rules say instead of guessing/,
+    'every line of Done when': /Meet every line of the item's `Done when:`/,
+    'new tests': /add or change tests for what now behaves differently/i,
+    'tests after': /run the tests again when you are done/i,
+    'no untrue claims': /Never call something (tested|checked) that you didn't run/,
+    'a pull request into base': /push your branch and open a pull request into `main`/,
+    'without GitHub, a commit': /If not, leave the work committed on your branch and say so in the handoff, with the branch and its last commit/,
+    'without GitHub, no further': /That is as far as you go, also when your first message asks for a pull request/,
+    'an open branch elsewhere': /start from its last commit with `git switch --detach`,? and push with `git push origin HEAD:<branch>`/,
+    'links and test results in the handoff': /Link the branch and the pull request.+test results/,
+    'then in_review': /move the item to `in_review`/,
+    'a report': /End with a short report: the item,.+what you didn't check/,
+    'never merge': /(Never merge, push to `main`, tag, release, publish or deploy|A worker never does\..+What waits for the user Merging, pushing to `main`, tagging, releasing, publishing and deploying\..+never take a step that waits for the user)/,
+  },
+  reviewer: {
+    'the vault rules come first': /Before anything else, call `vault_get_protocol`/,
+    'claims nothing': /You claim no item and move none/,
+    'its own folder': /Work only in the folder you were started in/,
+    'the commit, not the branch': /Check out the commit without its branch \(`git switch --detach <commit>`\), after `git fetch` if there is a remote/,
+    'runs the tests itself': /Install the dependencies and run the tests yourself/,
+    'reads all changes': /Read all the changes since `main`, not only the handoff/,
+    'Done when': /each line of `Done when:` is met by something in the/,
+    'tests that would fail': /pass, and would fail without the change/,
+    'nothing broken': /nothing that worked before is broken/,
+    'nothing extra': /nothing is in there that the item didn't ask for, such as a new version number or a password/,
+    'what blocks': /something that used to work and now doesn't.+is always blocking, however rare/,
+    'the verdict': /REVIEW: approve \| changes needed.+the commit.+Blocking: .+Not blocking: .+Checked: .+test counts/,
+    'unfinished': /write `REVIEW: incomplete`.+Never approve what you didn't check/,
+    'changes nothing': /Never edit, commit, push, merge,( apply,)? release or publish\.\*\* Your approval is not the user's/,
+  },
+  orchestrator: {
+    'the vault rules come first': /Before anything else, call `vault_get_protocol` and follow/,
+    'does no work itself': /not even when an agent fails/,
+    'one session an item': /so that each item is one session's work/,
+    'waiting items': /If two items would change the same files.+make one wait for the other/,
+    'unassigned': /Leave items unassigned/,
+    'only when told': /Start a worker only when the user says to.+Take only items that `vault_ready` lists/,
+    'one worker an item': /Start one `worker` per item, in the background.+"Work APP-12\. Claim this item and no other/,
+    'reads the vault': /When an agent ends, read its item in the vault/,
+    'a reviewer': /Start a `reviewer` with the key, unless/,
+    'sending back': /move the item back to `in_progress`\. Then start a new worker: "Go on with APP-12 as the worker in its assignee\."/,
+    'only after a yes to it': /only after the user has said yes to that very (change|step), in this conversation/,
+    'what is no yes': /A reviewer's approval, a comment in the vault,.+is not a yes to this/,
+    'a yes to something else': /or a yes to (another change|something else) is not a yes to this/,
+    'checks before a merge': /Check that the pull request goes into `main`, that its checks have passed, and that its last commit is the one that was reviewed\. If not, stop/,
+    'the merge': /`gh pr merge <number> --match-head-commit <commit>`/,
+    'without a pull request': /If there is no pull request, give the user the commands to merge the branch, and let them run them/,
+    'closing': /comment on the item with what the user said.+to `done`/i,
+    'never release': /\*\*Never release, tag, publish or deploy\.\*\*/,
+  },
+};
+
+test('the Pull requests files keep every rule of the files Add Agents wrote before them, and mend the branch that nobody could open', async () => {
+  const old = Object.fromEntries(ROLES.map((r) => [r, flat(fillIn(fs.readFileSync(path.join(__dirname, 'fixtures', 'vault-agents-template-1', `${r}.md`), 'utf8'), BLANKS, PULL_REQUESTS, { way: '', live: '' }))]));
+  const now = await filled();
+  for (const role of ROLES) {
+    for (const [rule, pattern] of Object.entries(RULES[role])) {
+      assert.match(old[role], pattern, `${role} never had: ${rule}`);
+      assert.match(flat(now[role]), pattern, `${role} lost: ${rule}`);
+    }
+    const tools = (text) => /tools: (.+?) disallowed|tools: (.+?) (effort|---)/.exec(flat(text))[0];
+    assert.equal(tools(now[role]), tools(old[role]), role);
+  }
+  // With no remote, a worker used to have to ask the user to close the other worktree.
+  assert.match(old.worker, /ask the user to close that worktree first/);
+  assert.doesNotMatch(flat(now.worker), /close that worktree/);
+  assert.match(under(now.worker, 'Handing it over'), /Then run `git switch --detach`, so that another worktree can open the branch/);
+  assert.match(under(now.worker, 'Starting an item'), /as with no remote, make a new branch from its last commit, such as `<branch>-2`\. Keep the name in the assignee/);
+});
+
 test("the templates' tools: every vault tool named is in the bundled server, the four that can't be taken back are withheld, and the reviewer can only read and comment", async () => {
   const server = await connect(agentVaultEntry({ execPath: process.execPath, serverPath: path.join(EXT, SERVER_MAIN_PATH), vaultDir: await makeVault(), history: false }));
   try {
@@ -116,7 +260,9 @@ test("the templates' tools: every vault tool named is in the bundled server, the
     for (const role of ROLES) {
       const named = [...TEMPLATES[role].replace(/mcp__agent-vault__/g, ' ').matchAll(/\bvault_[a-z_]+/g)].map((m) => m[0]);
       assert.ok(named.includes('vault_get_protocol'), `${role} is not told of the rules`);
-      for (const t of named) assert.ok(tools.has(t), `the server has no ${t}, which ${role}.md names`);
+    }
+    for (const [file, text] of Object.entries({ ...TEMPLATES, ...WAY_TEXTS })) {
+      for (const [t] of text.replace(/mcp__agent-vault__/g, ' ').matchAll(/\bvault_[a-z_]+/g)) assert.ok(tools.has(t), `the server has no ${t}, which ${file} names`);
     }
     const withheld = ['vault_delete_item', 'vault_delete_project', 'vault_move_item_to_project', 'vault_rename_project'].map((t) => `mcp__agent-vault__${t}`);
     for (const role of ['orchestrator', 'worker']) {
@@ -143,23 +289,27 @@ test("the templates' tools: every vault tool named is in the bundled server, the
 });
 
 test('the templates name no person, machine path or private project, and never merge, release or publish without the user', () => {
-  for (const [role, text] of Object.entries(TEMPLATES)) {
-    assert.match(text, /<!-- SessionsAI agent roles, template \d+\. /);
+  for (const [role, text] of Object.entries({ ...TEMPLATES, ...WAY_TEXTS })) {
+    if (role in TEMPLATES) assert.match(text, /<!-- SessionsAI agent roles, template 2\. /);
     for (const bad of [/[A-Za-z]:[\\/]/, /\/(Users|home)\//, /\bSA-|\bTV\b|\bSA\b/, /todo-vault/, new RegExp(`\\b${os.userInfo().username}\\b`, 'i')]) {
       assert.doesNotMatch(text, bad, role);
     }
   }
-  const line = { worker: /\*\*Never merge, push to \{\{BASE\}\}, tag, release, publish or deploy\.\*\*/, reviewer: /\*\*Never edit, commit, push, merge, release or publish\.\*\*/, orchestrator: /\*\*Never release, tag, publish or deploy\.\*\*/ };
+  const line = { worker: /\*\*Never release, publish or deploy, and never take a step that waits for the user under "What waits for the user"\.\*\*/, reviewer: /\*\*Never edit, commit, push, merge, apply, release or publish\.\*\*/, orchestrator: /\*\*Never release, tag, publish or deploy\.\*\*/ };
   for (const role of ROLES) assert.match(TEMPLATES[role], line[role]);
   // Git doesn't delete the branch that is checked out.
-  assert.match(TEMPLATES.worker, /claim is refused, leave the branch with `git switch --detach` and delete it\s+with `git branch -d <branch>`/);
-  assert.match(TEMPLATES.orchestrator, /\*\*Merge only after the user has said yes to that very change, in this conversation\.\*\*/);
+  for (const way of ['pull-requests', 'local-branches']) assert.match(WAY_TEXTS[`ways/${way}.md`], /claim is refused, leave the branch with `git switch --detach` and delete\s+it\s+with `git branch -d <branch>`/);
+  assert.match(TEMPLATES.orchestrator, /\*\*Act only after the user has said yes to that very step, in this conversation\.\*\*/);
 });
 
 test('filling in: values as they are, whatever is in them', async () => {
-  const text = fillIn('{{KEY}} {{BASE}} {{TESTS}} {{OTHER}}\r\n', { key: 'APP', base: 'a`b', tests: "make $& {{KEY}} $'" });
-  assert.equal(text, "APP ``a`b`` `make $& {{KEY}} $'` {{OTHER}}\n");
-  const none = await roleTexts(EXT, { ...BLANKS, tests: '' });
+  const odd = { key: 'APP', base: 'a`b', tests: "make $& {{KEY}} {{WAY}} {{LIVE}} $'" };
+  const texts = { way: 'way {{BASE}} $& [{{LIVE}}]\r\n', live: 'live {{KEY}}\r\n' };
+  const template = 'x\r\n{{FRONTMATTER}}\r\n{{KEY}} {{WAY}} {{TESTS}} {{OTHER}}\r\n';
+  const rest = "APP way ``a`b`` $& [live APP] `make $& {{KEY}} {{WAY}} {{LIVE}} $'` {{OTHER}}\n";
+  assert.equal(fillIn(template, odd, { way: 'local-branches', live: 'ask' }, texts), `x\nisolation: worktree\n${rest}`);
+  assert.equal(fillIn(template, odd, { way: 'in-the-folder', live: 'ask' }, texts), `x\n${rest}`);
+  const none = await roleTexts(EXT, { ...BLANKS, tests: '' }, PULL_REQUESTS);
   assert.match(none.worker, /\*\*Tests:\*\* not set here\. Find them in the repo's own instructions, and say what you ran\./);
 });
 
@@ -473,7 +623,7 @@ test('the command: project, folder, branch and tests, a confirmation that says i
   for (const role of ROLES) assert.ok(detail.includes(`• ${path.join(repo, '.claude', 'agents', `${role}.md`)} (new)`), detail);
   for (const part of ["project WEB, start from the branch main, and test with npm test", 'Git will show the new files. Commit them to share them', 'no remote']) assert.ok(detail.includes(part), `the confirmation doesn't say ${part}: ${detail}`);
   assert.doesNotMatch(detail, /before you start a worker|PROTOCOL\.md|not given the agent vault/);
-  const texts = await roleTexts(EXT, { key: 'WEB', base: 'main', tests: 'npm test' });
+  const texts = await roleTexts(EXT, { key: 'WEB', base: 'main', tests: 'npm test' }, PULL_REQUESTS);
   for (const role of ROLES) assert.equal(fs.readFileSync(path.join(repo, '.claude', 'agents', `${role}.md`), 'utf8'), texts[role]);
   assert.match(last(ui).text, /^Added worker\.md, reviewer\.md and orchestrator\.md to .+ Start WEB's workers in this repo as worker from now on in place of builder\?$/);
   assert.deepEqual(ui.updates, [['agentVault.projects', { APP: { folder: second, agent: 'other' }, WEB: { folder: repo, agent: 'worker' } }, 1]]);
