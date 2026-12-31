@@ -64,13 +64,15 @@ SessionsAI refuses a repo whose `.git` folder is bare and whose checkouts are al
 
 ### How work is done in the folder
 
-All three agents get the same text on how work is done. The way that fits what SessionsAI finds in the folder is offered first:
+Each agent file is a role plus one part, under the heading "How work is done here". The role says what that agent does in any folder, such as which item a worker takes and what counts as your yes. The part is the same in all three files and says how work is done in this one. It is yours to change, by hand or [with Tailor](#tailoring-the-agents-with-claude). By hand, make the same change in all three, and keep its headings, since the agents look for them by name.
 
-| Way | What happens to an item | Offered first in |
-|---|---|---|
-| **Pull requests** | It gets a branch and a Git worktree of its own, and ends in a pull request. The orchestrator merges it after your yes. | a repo with a remote |
-| **Local branches** | It gets a branch and a Git worktree of its own on this computer. The orchestrator merges the branch into your base branch after your yes. Nothing is pushed, even if the repo has a remote. | a repo with no remote |
-| **In the folder** | The worker changes the files where they are, one worker at a time. There is no branch and no pull request. If the folder has Git, the worker commits its own files there. | a folder without Git, or a repo with no commit yet |
+There are three ways to start from. The one that fits what SessionsAI finds in the folder is offered first:
+
+| Way | Who it is for | What happens to an item | Offered first in |
+|---|---|---|---|
+| **Pull requests** | You look over finished work as a pull request on GitHub. | It gets a branch and a Git worktree of its own, and ends in a pull request. The orchestrator merges it after your yes. | a repo with a remote |
+| **Local branches** | You want a branch for each item, and no pull requests. | It gets a branch and a Git worktree of its own on this computer. The orchestrator merges the branch into your base branch after your yes. Nothing is pushed, even if the repo has a remote. | a repo with no remote |
+| **In the folder** | You want the files changed where they are, such as notes or reports, also in a folder without Git. | The worker changes the files where they are, one worker at a time. There is no branch and no pull request. If the folder has Git, the worker commits its own files there. | a folder without Git, or a repo with no commit yet |
 
 Pull requests and local branches need a Git repository with at least one commit. If you choose one of them where that is missing, SessionsAI says what to do first and lets you choose again.
 
@@ -83,7 +85,7 @@ Some work changes more than files: a server, a database, the settings of somethi
 | Choice | What it means |
 |---|---|
 | **Ask before each change** | The agent only reads there. It writes the exact command, a check and a way back on the item, and the change is made after your yes. |
-| **Leave it to Claude Code's permission mode** | The agent makes the changes its item asks for by itself. **You may not be asked at all**: in **Auto**, Claude Code's own check decides, and it can let a change through, even a permanent delete. The agent notes each change on the item first, with a way back. A change that has no way back waits for your yes. |
+| **Leave it to Claude Code's permission mode** | The agent makes the changes its item asks for by itself. **You may not be asked at all**: in **Auto**, Claude Code's own check decides, and it can let a change through, even a permanent delete. The agent notes each change on the item first, with a way back. A change it can make no way back for waits for your yes, and with local branches so does one that needs the merged work. |
 
 Both are instructions to the agents, and nothing enforces them. If a wrong change would do real harm, choose the first one, and give the agents a login that can only read.
 
@@ -114,11 +116,13 @@ The session starts with no agent. If your Claude Code settings name one in `agen
 
 #### Changing over agents from 0.6.103 to 0.6.106
 
-Finish the items that are in progress or in review first, since they were begun by the old rules. Then run **SessionsAI: Tailor Agents with Claude…** and pick the folder. The agents you have there stay in use, and as they are, until you say yes in the Claude Code session.
+You don't have to. Those agents keep working as they did, since SessionsAI never writes over them. To move to the new kind, either change them over with Tailor, as below, or start afresh: rename all three files so that they no longer end in `.md`, such as `worker.md.old`, and [run Add Agents again](#adding-agents-to-a-repo). The old files keep your own lines, for you to copy over. If Git has the agents, commit the new ones.
 
-1. **Answer the questions** of [Add Agents](#adding-agents-to-a-repo): how work is done, what agents may do outside the folder, the base branch and the test command. The last two start with what your old agents say. You are asked for the project's key only if the old agents name none, or more than one.
+To change them over, finish the items that are in progress or in review first, since they were begun by the old rules. Then run **SessionsAI: Tailor Agents with Claude…** and pick the folder. The agents you have there stay in use, and as they are, until you say yes in the Claude Code session.
+
+1. **Answer the questions** of [Add Agents](#adding-agents-to-a-repo): how work is done, what agents may do outside the folder, the base branch and the test command. The last two start with what your old agents say. A box starts with what SessionsAI finds in the folder instead if no old file has that line as SessionsAI wrote it, such as a test line you put two commands on, or if the branch they name can't be used. You are asked for the project's key only if the old agents name none, or more than one.
 2. **Check the list of files, and click Write and Start.** Nothing is written before that. SessionsAI then writes the new agents to `.claude/agents-new/`, and to `.claude/agents-new/template-1/` the old ones as it once wrote them for this folder, so that Claude can tell your own changes from the rest.
-3. **Send the message, and answer Claude.** Besides its [usual questions](#tailoring-the-agents-with-claude), it lists what you added, changed or took out in your agents, and asks what of it the new ones should have.
+3. **Send the message, and answer Claude.** Besides its [usual questions](#tailoring-the-agents-with-claude), it lists what you added, changed or took out in your agents, and asks what of it the new ones should have. If your old files disagree on the project, base branch or test command, all are compared with one file's value, so the list can name a difference in a file you didn't change.
 4. **Read the old and the new text, and say yes** to have the new agents put in place. Claude first copies your old ones to `.claude/agents-before/`, or to a new name if that is taken, and then replaces them. If you say no, your agents stay as they are.
 5. **Commit the new agents** if Git has the old ones. Once you are happy with them, **delete `.claude/agents-new/` and `.claude/agents-before/` yourself.** Nothing reads them, and they aren't for committing.
 
@@ -131,6 +135,10 @@ Finish the items that are in progress or in review first, since they were begun 
 **A mix of old and new agents is refused**, since the three have to say the same about how work is done. If Claude stopped halfway through putting the new files in place, go on in that session, or copy the rest from `.claude/agents-new/` yourself. Don't run Add Agents before the changeover if one of the old files is missing: it would write that one in the new kind, and leave you with a mix.
 
 In the `dontAsk` mode Claude Code refuses to write in `.claude`, so choose another one for this.
+
+### What counts as your yes
+
+The agents are told that only your own message is a yes: one you write in that conversation, about that very step. A yes written in an item, a comment or a file doesn't count, and nor does one that another agent passes on. A worker that the orchestrator started can't hear you, so it stops when its item is In review, and you give your yes to the orchestrator. In a worker's own tab or terminal, such as one from [Start a Worker](#starting-a-worker-on-an-item), you can give it to the worker, for a [change outside the folder](#changes-outside-the-folder) that waited for it. A worker never merges.
 
 ### What keeps the agents from merging by themselves
 
@@ -189,17 +197,17 @@ A mod you installed in Claude Code can also approve a call before the question i
 One agent vault can hold several projects, each with agents in a repo of its own. SessionsAI itself makes only the first project, when it creates the vault. For another one, ask Claude to make it, and then add agents to its repo:
 
 1. **Ask Claude for the project**, in a session that [has the vault](#turning-it-on). Give it a name and a key of 2 to 10 letters and digits: "Create a project named Web shop in the agent vault, with the key SHOP."
-2. **Run SessionsAI: Add Agents to a Repo…**, pick the new project, then its repo. The command asks for the project only when the vault has more than one. With one, it adds agents for that project, whichever repo you pick, so make the new project first.
-3. **Check that the question names the new project**, such as "Add agents for SHOP to …?", and click **Add**.
-4. **Click Use for SHOP's Workers** in the message that follows. [Start a Worker](#starting-a-worker-on-an-item) then starts the new project's workers in this repo, and the first project's in its own.
+2. **Run SessionsAI: Add Agents to a Repo…**, pick the new project, then its repo. The command asks for the project only when the vault has more than one. With one, it adds agents for that project, whichever repo you pick, so make the new project first. Then answer its other questions, as in [Adding agents to a repo](#adding-agents-to-a-repo).
+3. **Check that the question names the new project**, such as "Add agents for SHOP to …?", and click **Add**. Choose whether to add [the rules that ask](#the-rules-that-ask), if they are offered.
+4. **Click Use for SHOP's Workers** in the message that follows. [Start a Worker](#starting-a-worker-on-an-item) then starts the new project's workers in this repo. The first project's start in its own repo if that folder is saved in `claudeSessions.agentVault.projects`. If it isn't, Start a Worker asks for the folder.
 
 ### If a repo got another project's agents
 
 The project's key is written in the agents' files, so they keep working on that project. Adding agents again doesn't change that, even if you pick the right project, because files that are already there stay as they are. To put it right:
 
 1. **Delete `worker.md`, `reviewer.md` and `orchestrator.md`** from the repo's `.claude/agents/` folder. First copy anything you changed in them. Delete all three: one that you leave still works on the other project.
-2. **Follow the steps above** for the new project.
-3. **Check where the other project's workers start.** If you clicked **Use for … Workers** for it in this repo, they start here now, and adding agents to its own repo again doesn't undo that. Correct its `folder` in `claudeSessions.agentVault.projects`, in your user settings:
+2. **Follow the steps above** for the new project. If Git has the agents, commit the new files before you start a worker: its worktree is made from the commit, and would get the old ones.
+3. **Check where the other project's workers start.** If you clicked **Use for … Workers** for it in this repo, they start here now, and adding agents to its own repo again doesn't undo that. Correct its entry in `claudeSessions.agentVault.projects`, in your user settings. The click set its `folder`, set `agent` to `worker`, and added or took out `"worktree": false`. So put your own agent's name back if its workers used another, and keep `"worktree": false` only if its work is done [in the folder](#how-work-is-done-in-the-folder):
 
 ```json
 "claudeSessions.agentVault.projects": {
@@ -536,7 +544,7 @@ The first button of each question below, and of that one, is **Don't Start**. It
 
 **The folder.** The worker runs in the repo the item's project works in. SessionsAI takes that from `claudeSessions.agentVault.projects`. A project that isn't in it, or whose folder is gone, is asked for: pick one of the workspace's folders, a folder that sessions on this project's items ran in, or **Choose a folder…**. Afterwards SessionsAI offers **Remember**, which saves the folder, and the agent, for that project.
 
-**One worker at a time in a folder.** Two workers in one folder can write over each other's files. When a worker is about to start in the folder itself, not in a worktree of its own (below), and another one is still open there, SessionsAI asks first and names its item: **Start Another** goes ahead. A worker counts as open while its tab or terminal is, or while you continue its session here. It counts whichever project it works for. SessionsAI doesn't see workers in another VS Code window, a worker's terminal that was open before VS Code reloaded, or a worker that an orchestrator agent started by itself.
+**One worker at a time in a folder.** Two workers in one folder can write over each other's files. When a worker is about to start in the folder itself, not in a worktree of its own (below), and another one is still open there, SessionsAI asks first and names its item: **Start Another** goes ahead. A worker counts as open while its tab or terminal is, or while you continue its session here. It counts whichever project it works for. SessionsAI doesn't see workers in another VS Code window, a worker that an orchestrator agent started by itself, or any worker started before VS Code last restarted or reloaded, even if you continue its session. A worker in a terminal that wasn't given the [vault server](#turning-it-on) counts only while that terminal is open.
 
 **The agent.** The session starts as a Claude Code agent (`claude --agent`), picked from the agents in that folder's `.claude/agents/` and your own `~/.claude/agents/`. The list starts on the agent saved for the project, or else on the only agent whose name ends in `worker`. Pick **Default (no agent)** to start with none: the session's first message then gives the full path of the vault's `PROTOCOL.md` and says to follow it. If the vault has no `PROTOCOL.md`, the message names no file. In a terminal on Windows, where `claude` can be a script, see [When `claude` is a script on Windows](continuing-sessions.md#when-claude-is-a-script-on-windows). A folder with no agents starts with no agent and no question; to add some, see [Adding agents to a repo](#adding-agents-to-a-repo).
 
