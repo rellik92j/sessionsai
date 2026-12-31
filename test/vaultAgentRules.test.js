@@ -7,7 +7,7 @@ const fs = require('node:fs');
 const fsp = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
-const { addRules, ALWAYS, publishCommands, ruleOffer, rulesFor, rulesJson, withRules } = require('../out/vaultAgentRules');
+const { addRules, githubCommands, publishCommands, ruleOffer, rulesFor, rulesJson, withRules } = require('../out/vaultAgentRules');
 
 const TEMP = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'sessionsai-vault-agent-rules-')));
 process.env.GIT_CONFIG_NOSYSTEM = '1';
@@ -36,7 +36,9 @@ function repoWith(files = { 'app.js': 'v1' }, later = {}) {
 const SETTINGS = '.claude/settings.json';
 const saved = () => false;
 const RULES = ['Bash(gh pr merge *)', 'PowerShell(gh pr merge *)'];
-const BASE = ALWAYS.flatMap(rulesFor);
+const BASE = githubCommands({ git: 'commits', remote: true }).flatMap(rulesFor);
+/** `repo` as a place with a remote, for which every rule fits. */
+const at = (repo) => ({ repo, git: 'commits', remote: true });
 
 // ------------------------------------------------------------------ which rules
 
@@ -56,15 +58,33 @@ test('the rules: merging and releasing for both tools, and publishing by what is
   ]) {
     const repo = repoWith(files);
     assert.deepEqual(await publishCommands(repo), commands, JSON.stringify(files));
-    const offer = await ruleOffer(repo, saved);
-    assert.deepEqual([offer.missing, offer.publishes, offer.isNew, offer.refused], [[...ALWAYS, ...commands].flatMap(rulesFor), commands.length > 0, true, undefined]);
+    const offer = await ruleOffer(at(repo), saved);
+    assert.deepEqual([offer.missing, offer.publishes, offer.isNew, offer.refused], [[...BASE, ...commands.flatMap(rulesFor)], commands.length > 0, true, undefined]);
+  }
+});
+
+test('the rules by place: no merge without a remote, and without Git only publishing, with Git not asked', async () => {
+  const repo = repoWith({ 'package.json': '{}' });
+  const commands = async (place) => (await ruleOffer({ repo, ...place }, saved)).missing.filter((r) => r.startsWith('Bash')).map((r) => r.slice(5, -3));
+  assert.deepEqual(await commands({ git: 'commits', remote: true }), ['gh pr merge', 'gh release create', 'npm publish']);
+  assert.deepEqual(await commands({ git: 'empty', remote: false }), ['gh release create', 'npm publish']);
+  assert.deepEqual(await commands({ git: 'none', remote: false }), ['npm publish']);
+  const plain = path.join(TEMP, `r${++made}`);
+  fs.mkdirSync(plain);
+  const { PATH } = process.env;
+  process.env.PATH = plain;
+  try {
+    const offer = await ruleOffer({ repo: plain, git: 'none', remote: false }, saved);
+    assert.deepEqual([offer.wanted, offer.missing, offer.git], [0, [], { kind: 'none' }]);
+  } finally {
+    process.env.PATH = PATH;
   }
 });
 
 test('a rule that is there in either settings file, also written with :*, is not offered again', async () => {
   const ask = (...rules) => JSON.stringify({ permissions: { ask: rules } });
   const missing = async (shared, local) => {
-    const offer = await ruleOffer(repoWith({ 'app.js': '' }, { ...(shared ? { [SETTINGS]: shared } : {}), ...(local ? { '.claude/settings.local.json': local } : {}) }), saved);
+    const offer = await ruleOffer(at(repoWith({ 'app.js': '' }, { ...(shared ? { [SETTINGS]: shared } : {}), ...(local ? { '.claude/settings.local.json': local } : {}) })), saved);
     return offer.missing;
   };
   assert.deepEqual(await missing(ask('Bash(gh pr merge:*)', 'PowerShell(gh pr merge *)', 'Bash(gh release create)')), BASE.slice(2), 'a rule for the bare command only is not the same');
@@ -169,7 +189,7 @@ test('a new file, and one that is there: written whole, with no other file left,
 
 test('the file is read again before the write: a rule or a setting that came in meanwhile stays, and one that broke is left alone', async () => {
   const repo = repoWith(undefined, { [SETTINGS]: '{\n  "a": 1\n}\n' });
-  const { file, missing } = await ruleOffer(repo, saved);
+  const { file, missing } = await ruleOffer(at(repo), saved);
   fs.writeFileSync(file, `{\n  "a": 2,\n  "permissions": {\n    "ask": [\n      "${BASE[1]}"\n    ]\n  }\n}\n`);
   assert.deepEqual(await addRules(file, missing, saved), { added: [BASE[0], BASE[2], BASE[3]] });
   assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')), { a: 2, permissions: { ask: [BASE[1], BASE[0], BASE[2], BASE[3]] } });
@@ -195,7 +215,7 @@ test('a file that can not be changed is refused in the offer and at the write, w
     const bytes = () => (fs.statSync(file).isFile() ? fs.readFileSync(file).toString('latin1') : 'a folder');
     const before = [bytes(), fs.readdirSync(path.dirname(file))];
     const unsaved = (f) => why === 'has changes in an editor' && f === file;
-    const offer = await ruleOffer(path.dirname(path.dirname(file)), unsaved);
+    const offer = await ruleOffer(at(path.dirname(path.dirname(file))), unsaved);
     assert.ok(offer.refused?.why.includes(why), `${why}: ${JSON.stringify(offer.refused)}`);
     assert.ok((await addRules(file, RULES, unsaved)).why?.includes(why), why);
     assert.deepEqual([bytes(), fs.readdirSync(path.dirname(file))], before, why);
@@ -233,7 +253,7 @@ test("the file keeps its mode", { skip: process.platform === 'win32' && 'Windows
 });
 
 test('what Git does with the file: tracked, a new file, ignored and by which rule, and tracked though a rule ignores it', async () => {
-  const inGit = async (repo) => (await ruleOffer(repo, saved)).git;
+  const inGit = async (repo) => (await ruleOffer(at(repo), saved)).git;
   assert.deepEqual(await inGit(repoWith({ [SETTINGS]: '{}' })), { kind: 'tracked' });
   assert.deepEqual(await inGit(repoWith()), { kind: 'untracked' });
   assert.deepEqual(await inGit(repoWith(undefined, { [SETTINGS]: '{}' })), { kind: 'untracked' });

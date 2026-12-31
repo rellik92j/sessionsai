@@ -10,8 +10,9 @@ file somewhere else, a message that gets sent.
 - **A way back counts only if it would bring back exactly what was there.** Make sure that it would before you make the
   change. One that wouldn't counts as none.
 - **If there is no way back, make one first,** such as a copy of what will be gone. If you can't make one, that change
-  waits for the user's yes: write the exact command and the check in the handoff, and that there is no way back. A copy
-  of live data isn't committed: say in the handoff where it is, and that the user decides when it goes.
+  waits for the user's yes. Write in the handoff the exact command, how things are now, the check, and that there is no
+  way back.
+- A copy of live data isn't committed. Say in the handoff where it is, and that the user decides when it goes.
 - After it, run the check. If it fails, take the way back, check again, and say so in the handoff.
 - If the permission check refuses a command, don't try another way to the same end. Leave the change undone, say in the
   handoff what was refused, and ask the user.

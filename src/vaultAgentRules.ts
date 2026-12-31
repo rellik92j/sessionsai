@@ -2,7 +2,7 @@ import { constants } from 'fs';
 import * as fs from 'fs/promises';
 import * as path from 'path';
 import { isDeepStrictEqual } from 'util';
-import { git, ignoredPaths, taken } from './vaultAgents';
+import { git, ignoredPaths, Place, taken } from './vaultAgents';
 
 /**
  * The permission rules that have Claude Code ask before a merge, release or publish (SA-600): which ones a repo gets, and
@@ -34,8 +34,14 @@ const textOf = (file: string) => fs.readFile(file, 'utf8').catch(() => undefined
 /** A command's rules, one for each tool that can run it. A trailing ` *` also matches the command with nothing after it. */
 export const rulesFor = (command: string): string[] => [`Bash(${command} *)`, `PowerShell(${command} *)`];
 
-/** The commands that merge or release on GitHub, whatever the repo holds. */
-export const ALWAYS: readonly string[] = ['gh pr merge', 'gh release create'];
+/**
+ * The commands that merge or release on GitHub, whatever the repo holds. With no remote there is no pull request to merge,
+ * and without Git nothing to release either.
+ */
+export const githubCommands = ({ git: has, remote }: Pick<Place, 'git' | 'remote'>): string[] => [
+  ...(remote ? ['gh pr merge'] : []),
+  ...(has === 'none' ? [] : ['gh release create']),
+];
 
 /**
  * The commands that publish what is at the repo's root: each puts a package on a public registry, which can't be fully
@@ -267,7 +273,7 @@ async function read(file: string, unsaved: Unsaved): Promise<{ text?: string } |
 
 /** What Git does with the settings file, for the offer. `rule` is where the one that ignores it is. */
 export interface InGit {
-  kind: 'tracked' | 'untracked' | 'ignored';
+  kind: 'tracked' | 'untracked' | 'ignored' | 'none';
   rule?: string;
 }
 
@@ -283,6 +289,8 @@ async function inGit(repo: string): Promise<InGit> {
 /** What there is to offer. `missing` are the rules in neither of the repo's two settings files; none: there is nothing to add. */
 export interface RuleOffer {
   file: string;
+  /** How many rules fit this place, there already or not. 0 without Git where nothing says how it publishes. */
+  wanted: number;
   /** Whether the file has to be made. */
   isNew: boolean;
   missing: string[];
@@ -293,15 +301,17 @@ export interface RuleOffer {
   refused?: Refusal;
 }
 
-/** What the offer for `repo`, a main checkout, says. Reads only. */
-export async function ruleOffer(repo: string, unsaved: Unsaved): Promise<RuleOffer> {
+/** What the offer for `place` says. Reads only. */
+export async function ruleOffer(place: Pick<Place, 'repo' | 'git' | 'remote'>, unsaved: Unsaved): Promise<RuleOffer> {
+  const { repo } = place;
   const file = path.join(repo, SETTINGS);
   const publish = await publishCommands(repo);
   // A rule the user keeps in the local file is theirs alone by choice, and works from there.
   const local = parsed(await textOf(path.join(repo, LOCAL_SETTINGS)));
   const shared = parsed(await textOf(file));
-  const missing = missingFrom(shared, missingFrom(local, [...ALWAYS, ...publish].flatMap(rulesFor)));
-  const offer: RuleOffer = { file, isNew: !taken(file), missing, publishes: publish.length > 0, git: await inGit(repo) };
+  const wanted = [...githubCommands(place), ...publish].flatMap(rulesFor);
+  const missing = missingFrom(shared, missingFrom(local, wanted));
+  const offer: RuleOffer = { file, wanted: wanted.length, isNew: !taken(file), missing, publishes: publish.length > 0, git: place.git === 'none' ? { kind: 'none' } : await inGit(repo) };
   if (!missing.length) {
     return offer;
   }

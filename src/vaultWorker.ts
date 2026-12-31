@@ -7,7 +7,10 @@ import * as path from 'path';
 
 /** The palette command, and what a row's or a panel's Start a Worker runs with the item's key. */
 export const START_WORKER_COMMAND = 'claudeSessions.vault.startWorker';
-/** `{ "<PROJECT>": { "folder": "<repo>", "agent": "<role>" } }`: where a project's workers start, and as whom. */
+/**
+ * `{ "<PROJECT>": { "folder": "<repo>", "agent": "<role>", "worktree": false } }`: where a project's workers start, and as
+ * whom. `worktree` is only ever `false`: its work is done in the folder itself, so its workers get none (SA-864).
+ */
 export const WORKER_PROJECTS_SETTING = 'agentVault.projects';
 /** 'chatHere' (a SessionsAI tab) or 'terminal'. */
 export const START_WORKER_IN_SETTING = 'agentVault.startWorkerIn';
@@ -119,24 +122,25 @@ export function workerRefusal(
   return undefined;
 }
 
-/** A project's entry in the projects setting: its folder and agent, each only when it is a non-empty string. */
-export function projectEntry(setting: unknown, project: string): { folder?: string; agent?: string } {
+/** A project's entry in the projects setting: its folder and agent, each only when it is a non-empty string, and `worktree` only when it is false. */
+export function projectEntry(setting: unknown, project: string): { folder?: string; agent?: string; worktree?: false } {
   const all = setting && typeof setting === 'object' && !Array.isArray(setting) ? (setting as Record<string, unknown>) : {};
   const e = all[project];
   if (!e || typeof e !== 'object' || Array.isArray(e)) {
     return {};
   }
-  const { folder, agent } = e as Record<string, unknown>;
+  const { folder, agent, worktree } = e as Record<string, unknown>;
   return {
     ...(typeof folder === 'string' && folder.trim() ? { folder: folder.trim() } : {}),
     ...(typeof agent === 'string' && agent.trim() ? { agent: agent.trim() } : {}),
+    ...(worktree === false ? { worktree } : {}),
   };
 }
 
 /** The projects setting with `project`'s entry set to `entry`, every other entry kept as it was. */
-export function withProjectEntry(setting: unknown, project: string, entry: { folder: string; agent?: string }): Record<string, unknown> {
+export function withProjectEntry(setting: unknown, project: string, entry: { folder: string; agent?: string; worktree?: false }): Record<string, unknown> {
   const all = setting && typeof setting === 'object' && !Array.isArray(setting) ? { ...(setting as Record<string, unknown>) } : {};
-  all[project] = { folder: entry.folder, ...(entry.agent ? { agent: entry.agent } : {}) };
+  all[project] = { folder: entry.folder, ...(entry.agent ? { agent: entry.agent } : {}), ...(entry.worktree === false ? { worktree: false } : {}) };
   return all;
 }
 

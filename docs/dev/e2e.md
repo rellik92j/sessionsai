@@ -1453,10 +1453,12 @@ the picker has it.
 
 | Name | What it checks |
 |---|---|
-| `vault-agents-add-and-start` | From the palette: the repo, the base branch and the test command filled in, a confirmation that names the three files, and nothing written before Add. Then the offer of the rules that ask before a merge, release or publish (SA-600), which names the file and each rule; only Add Rules writes them. The agent is saved for the project only on a click. A worker then starts from the view's button with `--agent worker`, and its `--settings` file has the rules. |
+| `vault-agents-add-and-start` | From the palette, in a repo with a remote: Pull requests is the first way of working, the base branch and the test command are filled in, a confirmation that names the three files and the way, and nothing written before Add. Then the offer of the rules that ask before a merge, release or publish (SA-600), which names the file and each rule; only Add Rules writes them. The agent is saved for the project only on a click. A worker then starts from the view's button with `--agent worker`, and its `--settings` file has the rules. |
+| `vault-agents-local-branches` | In a repo with no remote, Local branches is the first way of working and asking before each change the first choice for live systems. The confirmation says both, the three files hold both texts, and the rules offered have none for `gh pr merge`. |
+| `vault-agents-no-git` | In a folder with no Git: Pull requests is refused with the reason, and Choose Another Way goes back to the question. In the folder, the first way, asks for the checks and for no branch, writes the three files, and offers no rules. The click saves the agent with `"worktree": false`. |
 | `vault-agents-existing-kept` | From the view's **…** menu, with a `worker.md` in the repo: the confirmation says it stays, and it does; the other two are added. Not Now to the rules leaves no `settings.json`. Run again, it offers the rules once more, and after Escape says all three agents are there. |
-| `vault-agents-cancel` | Escape in the folder picker, Escape at the base branch, and Cancel in the confirmation: each writes nothing, no `settings.json` either. |
-| `vault-agents-refused` | The vault's folder, then after Pick Another Folder one in no Git repository: both are refused, saying why, with nothing written. |
+| `vault-agents-cancel` | Escape in the folder picker, at the way of working, at the live systems and at the base branch, and Cancel in the confirmation: each writes nothing, no `settings.json` either. |
+| `vault-agents-refused` | The vault's folder is refused, saying why, with nothing written. Pick Another Folder brings the picker back. |
 
 Area `vault-create`, `test/e2e/scenarios/vault-create.mjs`, the guide's "Getting started: creating an agent vault" (SA-499). It is
 an area of its own because the `vault` area's scenarios all start

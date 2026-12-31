@@ -549,11 +549,18 @@ writes three files into a repo's `.claude/agents/`, put together from the texts 
   - `{{KEY}}`, `{{BASE}}` and `{{TESTS}}` are filled in last, so what the user typed is never read as a blank.
   - The roles name the part's headings (**Starting an item**, **Checking**, **Handing it over**, **Reviewing**, **After the
     yes**, **What waits for the user**), so every way has each of them once.
-  - Add Agents asks nothing about this yet and always writes Pull requests.
+  - Add Agents asks which one (SA-864). The first way offered is what the folder shows (`waysFor`): a remote gives Pull
+    requests, Git without one Local branches, and no Git, or no commit yet, In the folder, since the other two can't be used
+    there. Ask first comes before Auto (user, in chat, 2026-12-30).
 - **Each role calls `vault_get_protocol` first and holds only what its role adds** to PROTOCOL.md, so the vault's rules are
   in one place. The text of a role is the user's once written. Its comment line has a template number; raise it in all
   three when a role or a way changes. `test/vaultAgents.test.js` checks every tool they name against the bundled server.
 - **A file that is there is never written over, not even after a yes.** Git may ignore it, and then nothing has the old text.
+- **Without Git, nothing asks Git about the folder.** `checkRepo` says what a folder has in `Place.git`, and everything after
+  it goes by that. Only a folder with no `.git` from it up counts as one without Git, also when Git can't be run. Git's own
+  message is the same for a damaged `.git`, which is refused.
+- **Work in the folder is saved as `"worktree": false`** in the project's entry in `agentVault.projects`. Only `false` means
+  anything. An entry without it goes by `agentVault.workerWorktree`.
 - **They go in the main checkout,** where Start a Worker looks. By Claude Code's docs a worktree with a `.claude/agents` of its
   own reads only that one, so in a repo with agents in Git these have to be committed first (SA-594 refuses the start otherwise).
 - **No model is set,** so a role runs on the session's own: a fixed one would spend a new user's plan without asking.
@@ -564,7 +571,7 @@ writes three files into a repo's `.claude/agents/`, put together from the texts 
 **Rules that ask before a merge, release or publish** are offered next (SA-600, `src/vaultAgentRules.ts`), and also when the
 agents were all there already. They go in the repo's `.claude/settings.json` (user, in chat, 2026-12-24).
 
-- **Which commands:** merging and releasing with `gh` always, and publishing by what is at the repo's root, so that a repo gets
+- **Which commands:** merging with `gh` where there is a remote, releasing with it where there is Git, and publishing by what is at the repo's root, so that a repo gets
   the few rules it can use and not all 28. `git push` is left out, since a worker has to push its branch.
 - **The file is edited as text, by insertion only,** and the result is parsed and compared before it is written. Claude Code
   2.1.357 drops a settings file with a comment, a comma too many or nothing in it whole (`get_settings`, 2026-12-24), so such a file is

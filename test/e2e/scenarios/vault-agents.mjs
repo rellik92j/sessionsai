@@ -24,7 +24,7 @@ const settingsFile = (repo) => path.join(repo, '.claude', 'settings.json');
 /** The box that offers the rules that ask before a merge, release or publish (SA-600). */
 const rulesOffer = (ctx) => modal(ctx, 'Also have Claude Code ask before a merge, release or publish?');
 const agentFiles = (repo) => (existsSync(agentsDir(repo)) ? readdirSync(agentsDir(repo)).sort() : []);
-/** What is in `dir`'s `.claude`, or that there is none: an earlier scenario can leave an empty one in the work folder. */
+/** What is in `dir`'s `.claude`, or that there is none. */
 const claudeFolder = (dir) => {
   const folder = path.join(dir, '.claude');
   return existsSync(folder) ? `[${readdirSync(folder, { recursive: true }).sort().join(', ')}]` : 'none';
@@ -43,11 +43,34 @@ async function pickFolder(ctx, folder) {
   await widget(ctx).locator('.quick-input-list .monaco-list-row', { hasText: path.basename(folder) }).first().click();
 }
 
+/** The labels of the open picker's rows, once its title has `title`. */
+async function rows(ctx, title) {
+  await box(ctx, title);
+  return waitFor(`the rows of "${title}"`, async () => {
+    const all = await widget(ctx).locator('.quick-input-list .monaco-list-row .quick-input-list-row:first-child .monaco-icon-label-container .label-name').allInnerTexts();
+    return all.length ? all.map((t) => t.replace(/\u00a0/g, ' ')) : null;
+  }, 10_000);
+}
+const WAY = 'how work is done';
+const LIVE = 'changes outside the folder';
+/** Checks that `first` is the first row of the picker titled `title`, and takes it with Enter. */
+async function takeFirst(ctx, title, first) {
+  const all = await rows(ctx, title);
+  assert(all[0] === first, `the first row of "${title}" is not ${first}: ${all}`);
+  await (await box(ctx, title)).press('Enter');
+}
+/** Picks the row labelled `label` in the picker titled `title`. */
+async function take(ctx, title, label) {
+  await rows(ctx, title);
+  await widget(ctx).locator('.quick-input-list .monaco-list-row', { hasText: label }).first().click();
+}
+
 /**
  * Runs `fn({ repo, vault, frame })` with a vault of one project and one ready item, DEMO-1, given to sessions, and a repo
- * with one commit, the project's saved folder unless `folder` is another. `files` are added to the repo, uncommitted.
+ * with one commit, the project's saved folder unless `folder` is another. `files` are added to the repo, uncommitted. With
+ * `remote` it has one, that nothing answers for; with `plain` it is a folder with one text file and no Git.
  */
-async function withRepo(ctx, fn, { files = {}, folder } = {}) {
+async function withRepo(ctx, fn, { files = {}, folder, remote, plain } = {}) {
   const dir = mkdtempSync(path.join(ctx.s.dir, 'add-agents-'));
   const vault = path.join(dir, 'vault');
   const repo = path.join(dir, 'demo-repo');
@@ -62,10 +85,15 @@ async function withRepo(ctx, fn, { files = {}, folder } = {}) {
   }
   writeFileSync(path.join(vault, 'PROTOCOL.md'), '# Synthetic protocol for the end-to-end tests\n');
   mkdirSync(repo);
-  writeFileSync(path.join(repo, 'package.json'), '{ "scripts": { "test": "node --test" } }\n');
-  git(repo, 'init', '-q', '-b', 'main');
-  git(repo, 'add', '.');
-  git(repo, 'commit', '-q', '-m', 'synthetic');
+  if (plain) {
+    writeFileSync(path.join(repo, 'notes.md'), 'Synthetic.\n');
+  } else {
+    writeFileSync(path.join(repo, 'package.json'), '{ "scripts": { "test": "node --test" } }\n');
+    git(repo, 'init', '-q', '-b', 'main');
+    git(repo, 'add', '.');
+    git(repo, 'commit', '-q', '-m', 'synthetic');
+    if (remote) git(repo, 'remote', 'add', 'origin', 'https://example.com/none.git');
+  }
   if (Object.keys(files).length) mkdirSync(agentsDir(repo), { recursive: true });
   for (const [name, text] of Object.entries(files)) writeFileSync(path.join(agentsDir(repo), name), text);
   try {
@@ -104,6 +132,7 @@ export default {
         await withRepo(ctx, async ({ repo, frame }) => {
           await runCommand(ctx, COMMAND);
           await pickFolder(ctx, repo);
+          await takeFirst(ctx, WAY, 'Pull requests');
           const base = await box(ctx, 'base branch');
           assert((await base.inputValue()) === 'main', `the base branch is ${await base.inputValue()}`);
           await base.press('Enter');
@@ -112,7 +141,7 @@ export default {
           await tests.press('Enter');
           const ask = await modal(ctx, 'Add agents for DEMO to');
           const text = await ask.innerText();
-          for (const part of [...FILES.map((f) => `${path.join('.claude', 'agents', f)} (new)`), 'project DEMO, start from the branch main, and test with npm test', 'Git will show the new files', 'no remote']) {
+          for (const part of [...FILES.map((f) => `${path.join('.claude', 'agents', f)} (new)`), 'project DEMO, and test with npm test', 'Pull requests. Each item gets a branch from main and a pull request into it.', 'Git will show the new files']) {
             assert(text.includes(part), `the confirmation has no "${part}": ${text}`);
           }
           assert(!agentFiles(repo).length, 'something was written before Add');
@@ -145,7 +174,77 @@ export default {
           // Nor is the settings file, which the worker's worktree doesn't have: its rules are passed on.
           const passed = args[args.indexOf('--settings') + 1];
           assert(args.includes('--settings') && asks(passed) === JSON.stringify(RULES), `the worker was given ${args.includes('--settings') ? asks(passed) : 'no settings'}`);
+        }, { remote: true });
+      },
+    },
+    {
+      name: 'vault-agents-local-branches',
+      prompt: 'E2E vault agents local branches',
+      async run(ctx) {
+        await withRepo(ctx, async ({ repo }) => {
+          await runCommand(ctx, COMMAND);
+          await pickFolder(ctx, repo);
+          await takeFirst(ctx, WAY, 'Local branches');
+          await takeFirst(ctx, LIVE, 'Ask before each change');
+          await (await box(ctx, 'base branch')).press('Enter');
+          await (await box(ctx, 'test command')).press('Enter');
+          const ask = await modal(ctx, 'Add agents for DEMO to');
+          const text = await ask.innerText();
+          for (const part of ['Local branches. Each item gets a branch from main on this computer, and is merged into main after your yes.', 'Before each change to anything outside the folder', 'they ask you']) {
+            assert(text.includes(part), `the confirmation has no "${part}": ${text}`);
+          }
+          assert(!agentFiles(repo).length, 'something was written before Add');
+          await button(ask, 'Add').click();
+          // Nothing to merge on GitHub without a remote.
+          const offer = await modal(ctx, 'Also have Claude Code ask before a release or publish?');
+          const rules = await offer.innerText();
+          assert(!rules.includes('gh pr merge') && rules.includes('Bash(npm publish *)'), `the offer is ${rules}`);
+          await button(offer, 'Not Now').click();
+          await waitFor('the files to be told', async () => (await toastText(ctx)).includes('Added worker.md, reviewer.md and orchestrator.md'), 10_000);
+          assert(JSON.stringify(agentFiles(repo)) === JSON.stringify(FILES), `the repo has ${agentFiles(repo)}`);
+          for (const f of FILES) {
+            const role = readFileSync(path.join(agentsDir(repo), f), 'utf8');
+            assert(role.includes('**Local branches.**') && role.includes("**A change waits for the user's yes.**"), `${f} has another text`);
+          }
         });
+      },
+    },
+    {
+      name: 'vault-agents-no-git',
+      prompt: 'E2E vault agents no git',
+      async run(ctx) {
+        await withRepo(
+          ctx,
+          async ({ repo }) => {
+            await runCommand(ctx, COMMAND);
+            await pickFolder(ctx, repo);
+            await take(ctx, WAY, 'Pull requests');
+            const refused = await modal(ctx, "Pull requests can't be used in");
+            const why = await refused.innerText();
+            assert(why.includes('It is in no Git repository') && why.includes('Nothing was changed.'), why);
+            await button(refused, 'Choose Another Way').click();
+            await takeFirst(ctx, WAY, 'In the folder');
+            await takeFirst(ctx, LIVE, 'Ask before each change');
+            await (await box(ctx, 'checks')).press('Enter');
+            const ask = await modal(ctx, 'Add agents for DEMO to');
+            const text = await ask.innerText();
+            for (const part of ['In the folder. Agents change the files in', 'The folder has no Git', 'they ask you']) assert(text.includes(part), `the confirmation has no "${part}": ${text}`);
+            await button(ask, 'Add').click();
+            // The message comes at once: nothing here merges, releases or publishes, so no rules are offered.
+            const toast = ctx.page.locator('.notification-toast', { hasText: 'Added worker.md, reviewer.md and orchestrator.md' });
+            await toast.waitFor({ state: 'visible', timeout: 10_000 });
+            assert(!(await ctx.page.locator('.monaco-dialog-box').count()), 'a box is open: the rules were offered');
+            for (const f of FILES) {
+              const role = readFileSync(path.join(agentsDir(repo), f), 'utf8');
+              assert(role.includes('**In the folder.**') && role.includes("**A change waits for the user's yes.**") && !role.includes('isolation:'), `${f} has another text`);
+            }
+            assert(!existsSync(settingsFile(repo)) && !existsSync(path.join(repo, '.git')), 'a settings file or a repo was made');
+            await button(toast, "Use for DEMO's Workers").click();
+            const saved = await waitFor('the agent to be saved', () => (settings(ctx)[PROJECTS].DEMO.agent ? settings(ctx)[PROJECTS].DEMO : null), 10_000);
+            assert(saved.agent === 'worker' && saved.worktree === false, `the setting is ${JSON.stringify(saved)}`);
+          },
+          { plain: true },
+        );
       },
     },
     {
@@ -163,6 +262,7 @@ export default {
               await pickFolder(ctx, repo);
             };
             await fromMenu();
+            await takeFirst(ctx, WAY, 'Pull requests');
             await (await box(ctx, 'base branch')).press('Enter');
             const tests = await box(ctx, 'test command');
             await tests.fill('');
@@ -189,7 +289,7 @@ export default {
             assert(!existsSync(settingsFile(repo)), 'Escape wrote the rules');
             assert(!(await widget(ctx).isVisible()), 'it went on to ask');
           },
-          { files: { 'worker.md': mine } },
+          { files: { 'worker.md': mine }, remote: true },
         );
       },
     },
@@ -208,10 +308,21 @@ export default {
           await nothing('the folder picker');
           await runCommand(ctx, COMMAND);
           await pickFolder(ctx, repo);
+          await (await box(ctx, WAY)).press('Escape');
+          await nothing('the way of working');
+          await runCommand(ctx, COMMAND);
+          await pickFolder(ctx, repo);
+          await takeFirst(ctx, WAY, 'Local branches');
+          await (await box(ctx, LIVE)).press('Escape');
+          await nothing('the live systems');
+          await runCommand(ctx, COMMAND);
+          await pickFolder(ctx, repo);
+          await take(ctx, WAY, 'Pull requests');
           await (await box(ctx, 'base branch')).press('Escape');
           await nothing('the base branch');
           await runCommand(ctx, COMMAND);
           await pickFolder(ctx, repo);
+          await take(ctx, WAY, 'Pull requests');
           await (await box(ctx, 'base branch')).press('Enter');
           await (await box(ctx, 'test command')).press('Enter');
           await button(await modal(ctx, 'Add agents for DEMO to'), 'Cancel').click();
@@ -226,20 +337,17 @@ export default {
         await withRepo(
           ctx,
           async ({ vault }) => {
-            const { work } = ctx.s;
-            const before = new Map([vault, work].map((dir) => [dir, claudeFolder(dir)]));
+            const before = claudeFolder(vault);
             await runCommand(ctx, COMMAND);
             await pickFolder(ctx, vault);
             const refused = await modal(ctx, "can't be used");
             assert((await refused.innerText()).includes('It is an agent vault'), await refused.innerText());
+            assert((await refused.innerText()).includes('Nothing was changed.'), 'the refusal does not say nothing was changed');
             await button(refused, 'Pick Another Folder').click();
-            // The window's own folder, which is in no repo.
-            await pickFolder(ctx, work);
-            const second = await modal(ctx, 'It is in no Git repository');
-            assert((await second.innerText()).includes('Nothing was changed.'), 'the refusal does not say nothing was changed');
-            await button(second, 'Cancel').click();
+            await pickFolder(ctx, vault);
+            await button(await modal(ctx, "can't be used"), 'Cancel').click();
             await waitFor('it to end', async () => !(await widget(ctx).isVisible()) && !(await ctx.page.locator('.monaco-dialog-box').count()), 5_000);
-            for (const [dir, was] of before) assert(claudeFolder(dir) === was, `the .claude folder in ${dir} was ${was} and is now ${claudeFolder(dir)}`);
+            assert(claudeFolder(vault) === before, `the .claude folder in ${vault} was ${before} and is now ${claudeFolder(vault)}`);
           },
           { folder: 'vault' },
         );

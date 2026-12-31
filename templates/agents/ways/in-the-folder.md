@@ -1,7 +1,7 @@
 ## How work is done here
 
-**In the folder.** Work is done here, in place. There is no branch, no worktree, no remote and no pull request: don't
-look for one, and don't set one up. There may be no Git at all, which is fine.
+**In the folder.** Work is done here, in place. There is no branch of your own, no worktree and no pull request, and
+nothing is pushed: don't set any of that up. There may be no Git at all, which is fine.
 
 **One worker at a time:** two would write over each other. The orchestrator starts the next one when the last has ended.
 
@@ -25,6 +25,8 @@ look for one, and don't set one up. There may be no Git at all, which is fine.
 - With Git, commit your own files by name (`git add <file>`), and nothing else. Without Git, list the files you made or
   changed in the handoff, and what a changed one said before.
 - The handoff holds the evidence. It is all that a reader has when nothing in the folder shows the work.
+- That is as far as a worker goes. It opens no pull request and pushes nothing, also when its first message asks for a
+  pull request.
 
 {{LIVE}}
 
