@@ -4,6 +4,50 @@ All notable changes to SessionsAI (published as Claude Sessions before 0.4.0) ar
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/).
 Numbers in parentheses are the pull requests that made each change. Each version heading links to its GitHub release, which has the release notes and the `.vsix` for installing that version with **Install from VSIX…**.
 
+## [0.6.106](https://github.com/rellik92j/sessionsai/releases/tag/v0.6.106) - 2026-12-30 (preview)
+
+You can now fork a Claude Code session into a new tab, and **Session details** and search count what a session's subagents changed. If **New Session (Chat Here)** opens an empty tab for you, or you let Claude write large files in Chat here, update to this version.
+
+### Added
+- **Fork a Claude Code session.** **Fork Session**, in a card's right-click menu and in the ⌄ next to **Continue in new session**, opens a new tab with the conversation so far, marked **Not started**. Your first message there starts the fork as a session of its own, and the original stays as it was. While Claude is replying in the original, the turn it is on is left out, and the tab says so. (#642)
+- **See where a fork came from.** The card and the transcript of a forked Claude Code session say **Forked from** and the original's title, and a click opens the original. The original's **Session details** lists its forks. Forks made by an older Claude Code, such as 2.1.296, have no label. (#626, #641)
+- **What a session's subagents changed.** **Session details** has a **By subagents** group with the files they changed and the commits they made. It is for Claude Code sessions, and it starts closed. (#651)
+- **Text you haven't sent or saved in a vault item's panel is kept** when you close the tab or reload the window, and is there when you open the item again. It is kept on this computer, not in the vault. (#657)
+
+### Changed
+- **Search counts what subagents did.** `file:`, `has:edits`, `has:commits` and **Search Sessions for This File** also find a Claude Code session by the files its subagents changed and the commits they made. (#646)
+- **An edit that you denied, or that failed, no longer counts as a changed file** in `file:`, `has:edits` and handoffs. (#664)
+- **A message for VS Code Chat waits in the chat's box when the session's folder isn't open in the window.** It was sent at once, so the agent worked in the wrong folder. A notice says what to do, and your text also stays in the transcript's box. Handoffs now name the folder the session ran in. (#618)
+- **The permission button decides in every Copilot CLI chat**, also for a session that runs with Allow All or Assisted permissions in the terminal. The terminal keeps its own setting. What you had Copilot CLI remember there still counts in every mode. (#655)
+- **Chat here follows Copilot CLI's own sandbox setting.** When the sandbox is on in your Copilot CLI settings, the chat runs in it with the same rules. The agent vault's server can't start in there; the guide says what to set. (#655)
+- **Copilot CLI installed with npm on Windows starts directly**, not through its `copilot.cmd` script, so a chat gets the agent vault server also when its config path has an `&`. In other scripts, such as pnpm's or Volta's, a command Copilot runs in cmd.exe now needs `.\` before the name of a script in the current folder. (#627)
+- **Transcripts draw faster**, most of all long ones with short messages. (#630)
+- **Sessions with large subagent logs load and update much faster.** They could hold up every extension for seconds while the session worked. (#631)
+
+### Fixed
+- **New Session (Chat Here) no longer opens an empty tab** when your PATH has a folder that your Windows account isn't allowed to read, such as one in another user's home folder. That folder is now passed over, and `claude` or `copilot` is looked for in the next one. (#627)
+- **Files that Claude writes in Chat here are saved exactly as asked.** In a large file, an accented letter, a Japanese character or an emoji could turn into `�` when you pressed **Allow**. The same could happen in a reply. (#650)
+- **A chat starts in the permission mode its session was last in.** A tab with no chat yet could keep an older one, such as accepting edits when the session had since gone to Plan. (#647)
+- **Your message comes back to the box when Claude Code can't resume the session**, for example because its log was deleted while the tab was open. It was lost. (#652)
+- **A handoff quotes your real last request**, also when you typed it while Claude was working. (#619)
+- **A handoff names the right files.** One from a VS Code Chat session in a folder with a space in its path listed none, and files changed on GitHub through a connector counted as changed on your computer. (#659)
+- **Copilot CLI sessions list every changed file** in **Session details** and handoffs, also when a GPT model changed it. A handoff also has the session's open to-dos and the skills it loaded. (#635)
+- **Copilot CLI sessions list the MCP servers they used** in **Session details** and handoffs. (#667)
+- **Session details lists every pull request of a session**, also those its subagents opened. (#644)
+- **A forked session shows the runs of the subagents it took over**, with **Open run**, and no longer shows the original's agent vault items as its own. (#658)
+- **The Overview and API spend count a request once** when a forked session's log repeats it, so your totals can be a little lower than before. (#620)
+- **The Overview keeps the projects you picked** when you switch between tools with the source chips. (#640)
+- **Plan usage is checked with the login that Chat here uses.** With an `apiKeyHelper`, an API key or a cloud provider in your Claude Code settings, the line went back and forth between **API spend** and an empty **Plan usage**. An `apiKeyHelper` now runs at each check and has up to 5 seconds to finish. (#660, #666)
+- **Last month's spend shows as reset** once a new month starts, for a Claude plan that is billed by usage. (#660)
+- **Search covers all of a long Copilot CLI or VS Code Chat session.** Only the first 200,000 characters were searched. (#621)
+- **Enter in the search box opens the first result of the words in the box.** It could open a result of the search before. (#639, #654)
+- **Search words are marked in new messages too** while a transcript you opened from a search is growing. (#639)
+- **The Sessions list no longer gets in your way when it updates.** A click in that moment did nothing, a group's header lost the keyboard, and groups you closed during a search opened again. The green dot of an active session now also goes out on time. (#654)
+- **Focus Session Search works before the Sessions view has been opened once.** (#654)
+- **A comment, summary or description that is being saved in a vault item's panel no longer comes back as unsent** when you switch to another tab and return. A comment was easily added twice that way. (#653, #665)
+- **A HANDOFF's "Next step" and the lines after it start at the left edge** in a transcript's **Session details** too. (#625)
+- **A worker always works in its own repo**, also when VS Code was started with Git variables such as `GIT_DIR` set. (#663)
+
 ## [0.6.105](https://github.com/rellik92j/sessionsai/releases/tag/v0.6.105) - 2026-12-29 (preview)
 
 GitHub Copilot CLI sessions can use skills and custom agents in Chat here, and you can pick an agent for one that starts in a terminal. The first time you chat in a folder that Copilot CLI doesn't already trust, the tab asks whether you trust it. The agent vault has a new look in the side bar, its editor tab and an item's panel.
