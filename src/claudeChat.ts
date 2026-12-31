@@ -6,6 +6,7 @@ import * as path from 'path';
 import { commandPathFolders } from './programs';
 import { ASK_SKIP_MESSAGE, DENY_MESSAGE, denyNoteMessage, ENDED_DENY_MESSAGE, MAX_DENY_NOTE_CHARS, ownDenyMessage, PLAN_DENY_MESSAGE, STOP_DENY_MESSAGE, USER_DENY_MESSAGE } from './denyMessages';
 import { onText } from './childOutput';
+import type { BackgroundTask } from './copilotBackground';
 import type { SessionApproval } from './copilotRuntime';
 import { KEPT_MESSAGE, type EditedAnswer, type FileProposal } from './proposedEdit';
 import { hookRun, hookText, type HookRun, isSessionStart } from './loggedHooks';
@@ -2864,6 +2865,10 @@ export interface ChatStatus {
   sendNow?: boolean;
   /** Permission cards waiting for the user's answer: the turn is held until they are answered. */
   awaiting?: number;
+  /** Copilot CLI only: the running turn is one it started itself, when something in the background ended. */
+  ownTurn?: boolean;
+  /** Copilot CLI only: what it has running in the background, which holds no message up. */
+  background?: BackgroundTask[];
   /**
    * The permission mode: a PermissionMode for Claude Code, a CopilotMode (copilotChat.ts) for Copilot CLI. A Claude Code
    * chat that follows its settings can also be in a mode the picker has no entry for (`dontAsk`, `bypassPermissions`),

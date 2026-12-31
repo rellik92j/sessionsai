@@ -84,9 +84,10 @@ import {
   unsafeCopilotModel,
   unsafeShellPath,
 } from './copilotChat';
+import { COPILOT_STOP_TIP, taskNames } from './copilotBackground';
 import { COPILOT_MODELS_MAX_BYTES, COPILOT_MODELS_TIMEOUT_MS, CopilotModelCatalog, type CopilotModelList } from './copilotModels';
 import { shortModelName } from './modelNames';
-import { killedWithTree, killTurnTree, turnSpawnOptions } from './copilotProcess';
+import { killCommandTrees, killedWithTree, killTurnTree, turnSpawnOptions } from './copilotProcess';
 import { CommandsProber } from './commandProbe';
 import { AppliedDefaults, DefaultsProber, ManagedSettings } from './defaultsProbe';
 import { lastUsedEffort, lastUsedMode, lastUsedModel } from './lastUsed';
@@ -3812,6 +3813,8 @@ export class TranscriptPanels {
               },
               launch: () => copilotLaunch(tab.session),
               spawn: spawnCopilot,
+              killTrees: (pids) => killCommandTrees(pids),
+              onLeftRunning: (text) => this.leftRunning(tab.session, text),
               // SA-395: one long-lived runtime process for the tab, or a process per message where it cannot be used.
               runtime: true,
             })
@@ -4690,6 +4693,23 @@ export class TranscriptPanels {
   }
 
   /**
+   * A Copilot CLI chat that has ended may have left something running: the session's tabs say so, and a message does too,
+   * since the tab may be closed, or go on to the terminal (Continue in terminal), whose own notice replaces it.
+   */
+  private leftRunning(session: SessionInfo, text: string): void {
+    if (this.windowClosing) {
+      return;
+    }
+    for (const t of this.tabs()) {
+      if (!t.run && !t.disposed && sessionKey(t.session) === sessionKey(session)) {
+        t.notice = text;
+        this.postChat(t);
+      }
+    }
+    void vscode.window.showWarningMessage(`The chat with "${session.title}" has ended. ${text}`);
+  }
+
+  /**
    * Reads the logs now that `chat`'s process has exited, and once that read is drawn takes what is left of the chat off
    * the tabs that kept it (`ended`): the logged reply has taken its place, or the log never got it. That holds too when
    * the log had not changed, could not be read, or was not drawn.
@@ -5095,6 +5115,12 @@ export class TranscriptPanels {
       panelPost(run, { type: 'runMessageUnsent', ...unsent });
     }
     dropped.forEach(logChat);
+  }
+
+  /** What the session's chat has running in the background, by name; empty when nothing does (Copilot CLI only). */
+  chatBackground(session: SessionInfo): string {
+    const key = sessionKey(session);
+    return taskNames(this.tabs().flatMap((t) => (!t.run && sessionKey(t.session) === key && t.chat?.status.background) || []));
   }
 
   /** Whether a chat with the session is in the middle of a reply: a tab's, or one ended and finishing its last turn. */
@@ -7551,9 +7577,9 @@ function renderComposer(session: SessionInfo, o: HtmlOptions): string {
   const chatBar = o.chat
     ? `${todos}<div class="chat-bar" id="chat-bar" hidden>
     <span class="chat-state" id="chat-state" aria-live="polite"></span>
-    <button class="btn" id="chat-stop" title="${copilot ? 'Stop the running turn: ends its Copilot CLI process' : 'Stop the running turn'}" hidden><i class="codicon codicon-debug-stop" aria-hidden="true"></i><span>Stop</span></button>
+    <button class="btn" id="chat-stop" title="${copilot ? COPILOT_STOP_TIP : 'Stop the running turn'}" hidden><i class="codicon codicon-debug-stop" aria-hidden="true"></i><span>Stop</span></button>
     ${copilot || o.draft ? '' : '<button class="btn chat-icon-btn" id="chat-remote" aria-label="Remote Control" aria-pressed="false" hidden><i class="codicon codicon-remote" aria-hidden="true"></i></button>'}
-    <button class="btn chat-icon-btn" id="chat-end" aria-label="End chat" title="End chat: closes the ${tool} process behind it" hidden><i class="codicon codicon-close" aria-hidden="true"></i></button>
+    <button class="btn chat-icon-btn" id="chat-end" aria-label="End chat" title="End chat: closes the ${tool} process behind it${copilot ? ' and stops everything it has running in the background' : ''}" hidden><i class="codicon codicon-close" aria-hidden="true"></i></button>
   </div>${copilot ? '' : '\n  <div class="chat-remote" id="chat-remote-info" role="status" hidden></div>'}`
     : '';
   // The pickers' toolbar along the bottom of the box, left of Send; hidden with the status row, when another target is picked.

@@ -1,0 +1,32 @@
+{"type":"session.start","data":{"sessionId":"sess-own","version":1,"producer":"copilot-agent","copilotVersion":"1.0.123","startTime":"2026-12-01T10:00:00.000Z","context":{"cwd":"/work/demo"}},"id":"o001","timestamp":"2026-12-01T10:00:00.000Z","parentId":null}
+{"type":"user.message","data":{"content":"Start the build","delivery":"idle"},"id":"o002","timestamp":"2026-12-01T10:00:01.000Z","parentId":"o001"}
+{"type":"assistant.turn_start","data":{"turnId":"0"},"id":"o003","timestamp":"2026-12-01T10:00:02.000Z","parentId":"o002"}
+{"type":"assistant.message","data":{"messageId":"m1","content":"","toolRequests":[{"toolCallId":"call-1","name":"powershell","arguments":{"command":"npm run build","mode":"async"}}]},"id":"o004","timestamp":"2026-12-01T10:00:04.000Z","parentId":"o003"}
+{"type":"session.usage_record","data":{"usage":{"accounting":{"sourceSessionId":"sess-own","sequence":1,"usageId":"usage-own-1"},"model":"example-model","initiator":"user","cost":1,"inputTokens":1000,"outputTokens":40,"copilotUsage":{"totalNanoAiu":100000000}}},"id":"o005","timestamp":"2026-12-01T10:00:04.000Z","parentId":"o004"}
+{"type":"tool.execution_start","data":{"toolCallId":"call-1","toolName":"powershell","arguments":{"command":"npm run build","mode":"async"}},"id":"o006","timestamp":"2026-12-01T10:00:04.000Z","parentId":"o005"}
+{"type":"tool.execution_complete","data":{"toolCallId":"call-1","success":true,"result":{"content":"<command started in background with shellId: 0>"}},"id":"o007","timestamp":"2026-12-01T10:00:05.000Z","parentId":"o006"}
+{"type":"assistant.turn_end","data":{"turnId":"0"},"id":"o008","timestamp":"2026-12-01T10:00:05.000Z","parentId":"o007"}
+{"type":"assistant.turn_start","data":{"turnId":"1"},"id":"o009","timestamp":"2026-12-01T10:00:06.000Z","parentId":"o008"}
+{"type":"assistant.message","data":{"messageId":"m2","content":"The build is running.","toolRequests":[]},"id":"o010","timestamp":"2026-12-01T10:00:09.000Z","parentId":"o009"}
+{"type":"session.usage_record","data":{"usage":{"accounting":{"sourceSessionId":"sess-own","sequence":2,"usageId":"usage-own-2"},"model":"example-model","initiator":"agent","cost":0,"inputTokens":1000,"outputTokens":10,"copilotUsage":{"totalNanoAiu":50000000}}},"id":"o011","timestamp":"2026-12-01T10:00:09.000Z","parentId":"o010"}
+{"type":"assistant.turn_end","data":{"turnId":"1"},"id":"o012","timestamp":"2026-12-01T10:00:09.000Z","parentId":"o011"}
+{"type":"system.notification","data":{"content":"<system_notification>\nShell command \"Build\" (shellId: 0) has completed successfully.\n</system_notification>","kind":{"type":"shell_completed","shellId":"0","exitCode":0,"description":"Build"}},"id":"o013","timestamp":"2026-12-01T10:03:09.000Z","parentId":"o012"}
+{"type":"assistant.message","data":{"messageId":"m3","content":"","toolRequests":[{"toolCallId":"call-2","name":"read_powershell","arguments":{"shellId":"0","delay":0}}]},"id":"o014","timestamp":"2026-12-01T10:03:09.000Z","parentId":"o013"}
+{"type":"tool.execution_start","data":{"toolCallId":"call-2","toolName":"read_powershell","arguments":{"shellId":"0","delay":0}},"id":"o015","timestamp":"2026-12-01T10:03:09.000Z","parentId":"o014"}
+{"type":"tool.execution_complete","data":{"toolCallId":"call-2","success":true,"result":{"content":"built"}},"id":"o016","timestamp":"2026-12-01T10:03:09.000Z","parentId":"o015"}
+{"type":"assistant.turn_start","data":{"turnId":"2"},"id":"o017","timestamp":"2026-12-01T10:03:09.000Z","parentId":"o016"}
+{"type":"assistant.message","data":{"messageId":"m4","content":"The build is done.","toolRequests":[]},"id":"o018","timestamp":"2026-12-01T10:03:12.000Z","parentId":"o017"}
+{"type":"session.usage_record","data":{"usage":{"accounting":{"sourceSessionId":"sess-own","sequence":3,"usageId":"usage-own-3"},"model":"example-model","initiator":"agent","cost":0,"inputTokens":1000,"outputTokens":5,"copilotUsage":{"totalNanoAiu":30000000}}},"id":"o019","timestamp":"2026-12-01T10:03:12.000Z","parentId":"o018"}
+{"type":"assistant.turn_end","data":{"turnId":"2"},"id":"o020","timestamp":"2026-12-01T10:03:12.000Z","parentId":"o019"}
+{"type":"user.message","data":{"content":"Run the tests as well","delivery":"idle"},"id":"o021","timestamp":"2026-12-01T10:05:00.000Z","parentId":"o020"}
+{"type":"assistant.turn_start","data":{"turnId":"3"},"id":"o022","timestamp":"2026-12-01T10:05:01.000Z","parentId":"o021"}
+{"type":"assistant.message","data":{"messageId":"m5","content":"","toolRequests":[{"toolCallId":"call-3","name":"powershell","arguments":{"command":"npm test"}}]},"id":"o023","timestamp":"2026-12-01T10:05:03.000Z","parentId":"o022"}
+{"type":"session.usage_record","data":{"usage":{"accounting":{"sourceSessionId":"sess-own","sequence":4,"usageId":"usage-own-4"},"model":"example-model","initiator":"user","cost":1,"inputTokens":1000,"outputTokens":20,"copilotUsage":{"totalNanoAiu":20000000}}},"id":"o024","timestamp":"2026-12-01T10:05:03.000Z","parentId":"o023"}
+{"type":"tool.execution_start","data":{"toolCallId":"call-3","toolName":"powershell","arguments":{"command":"npm test"}},"id":"o025","timestamp":"2026-12-01T10:05:03.000Z","parentId":"o024"}
+{"type":"tool.execution_complete","data":{"toolCallId":"call-3","success":true,"result":{"content":"ok"}},"id":"o026","timestamp":"2026-12-01T10:05:20.000Z","parentId":"o025"}
+{"type":"assistant.turn_end","data":{"turnId":"3"},"id":"o027","timestamp":"2026-12-01T10:05:20.000Z","parentId":"o026"}
+{"type":"system.notification","data":{"content":"<system_notification>\nShell command \"Build\" (shellId: 1) has completed successfully.\n</system_notification>","kind":{"type":"shell_completed","shellId":"1","exitCode":0,"description":"Build"}},"id":"o028","timestamp":"2026-12-01T10:05:20.000Z","parentId":"o027"}
+{"type":"assistant.turn_start","data":{"turnId":"4"},"id":"o029","timestamp":"2026-12-01T10:05:21.000Z","parentId":"o028"}
+{"type":"assistant.message","data":{"messageId":"m6","content":"All tests pass.","toolRequests":[]},"id":"o030","timestamp":"2026-12-01T10:05:24.000Z","parentId":"o029"}
+{"type":"session.usage_record","data":{"usage":{"accounting":{"sourceSessionId":"sess-own","sequence":5,"usageId":"usage-own-5"},"model":"example-model","initiator":"agent","cost":0,"inputTokens":1000,"outputTokens":8,"copilotUsage":{"totalNanoAiu":10000000}}},"id":"o031","timestamp":"2026-12-01T10:05:24.000Z","parentId":"o030"}
+{"type":"assistant.turn_end","data":{"turnId":"4"},"id":"o032","timestamp":"2026-12-01T10:05:24.000Z","parentId":"o031"}

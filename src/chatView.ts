@@ -25,6 +25,7 @@ import { COPILOT_MODES, CopilotMode } from './copilotChat';
 import { shortArgs, type SessionSource } from './sessionParser';
 import { escapeHtml, formatUsd } from './format';
 import { renderHookLine, renderStartHooks } from './loggedHooks';
+import { stillRunningText } from './copilotBackground';
 import { copilotCardDetail } from './copilotCard';
 import { diffFile } from './proposedEdit';
 import { Todo, TodoStatus, TodoTracker } from './insights';
@@ -723,6 +724,9 @@ export function chatStateMessage(
     busy: !!status?.busy,
     queued: status?.queued ?? 0,
     awaiting: status?.awaiting ?? 0,
+    // Copilot CLI only: a turn it started itself, and what it has running in the background.
+    ownTurn: !!status?.ownTurn,
+    background: status?.background?.length ? stillRunningText(status.background) : undefined,
     finishing: !!status?.finishing,
     stopping: !!status?.stopping,
     waiting,

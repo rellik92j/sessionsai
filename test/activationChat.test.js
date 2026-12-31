@@ -363,6 +363,145 @@ process.stdin.on('end', () => {
   }
 });
 
+test('End chat on a Copilot CLI session ends the processes of what it had in the background, which Copilot CLI itself leaves (SA-781)', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-copilot-background-'));
+  const repo = path.join(root, 'repo');
+  const copilotDir = path.join(root, 'copilot');
+  const ID = 'c0c0c0c0-2222-4222-8333-944455556666';
+  const sessionDir = path.join(copilotDir, 'session-state', ID);
+  const pidFile = path.join(root, 'server.pid');
+  // A stand-in for Copilot CLI's runtime. A message starts a detached process, listed as running. Asked to stop it, it says
+  // it has and leaves it: the real one ends a command's shell, and not what that ran.
+  const standIn = path.join(root, 'stand-in.js');
+  fs.writeFileSync(
+    standIn,
+    `const { spawn } = require('child_process');
+const write = (m) => { const b = JSON.stringify({ jsonrpc: '2.0', ...m }); process.stdout.write('Content-Length: ' + Buffer.byteLength(b) + '\\r\\n\\r\\n' + b); };
+const event = (type, data) => write({ method: 'session.event', params: { sessionId: ${JSON.stringify(ID)}, event: { type, id: type, data } } });
+let tasks = [];
+const answer = {
+  connect: () => ({ ok: true, protocolVersion: 4, version: '1.0.123' }),
+  'session.permissions.getMode': () => ({ mode: 'manual' }),
+  'session.permissions.folderTrust.isTrusted': () => ({ trusted: true }),
+  'user.settings.get': () => ({ settings: { sandbox: { value: { enabled: false }, default: { enabled: false }, isDefault: false } } }),
+  'session.sandbox.getState': () => ({ config: { enabled: false } }),
+  'session.tasks.list': () => ({ tasks }),
+  'session.tasks.cancel': () => ({ cancelled: true }),
+  'session.send': ({ prompt }) => {
+    const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], { detached: true, stdio: 'ignore', windowsHide: true });
+    child.unref();
+    require('fs').writeFileSync(${JSON.stringify(pidFile)}, String(child.pid));
+    tasks = [{ type: 'shell', id: '0', command: 'npm run dev', status: 'running', attachmentMode: 'detached', executionMode: 'background', pid: child.pid }];
+    setTimeout(() => {
+      event('user.message', { content: prompt });
+      event('assistant.message', { messageId: 'm', content: 'The server is up.', toolRequests: [] });
+      event('assistant.idle', {});
+    }, 20);
+    return { messageId: 'm-1' };
+  },
+  'runtime.shutdown': () => (setTimeout(() => process.exit(0), 50), null),
+};
+let input = Buffer.alloc(0);
+process.stdin.on('end', () => process.exit(0));
+process.stdin.on('data', (d) => {
+  input = Buffer.concat([input, d]);
+  for (;;) {
+    const head = input.indexOf('\\r\\n\\r\\n');
+    const length = head < 0 ? NaN : Number(/Content-Length: (\\d+)/i.exec(input.toString('utf8', 0, head))[1]);
+    if (!(input.length >= head + 4 + length)) return;
+    const m = JSON.parse(input.toString('utf8', head + 4, head + 4 + length));
+    input = input.subarray(head + 4 + length);
+    if (m.id !== undefined && m.method) write({ id: m.id, result: answer[m.method]?.(m.params) ?? {} });
+  }
+});
+`,
+  );
+  const cp = require('child_process');
+  const realSpawn = cp.spawn;
+  const spawned = [];
+  cp.spawn = (exe, args, opts) => {
+    if (exe !== process.execPath || !args.includes('--headless')) {
+      return realSpawn(exe, args, opts);
+    }
+    const child = realSpawn(process.execPath, [standIn], opts);
+    spawned.push(child);
+    return child;
+  };
+  const alive = (pid) => {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  let server;
+  try {
+    fs.mkdirSync(repo);
+    fs.mkdirSync(sessionDir, { recursive: true });
+    fs.writeFileSync(path.join(sessionDir, 'workspace.yaml'), `id: ${ID}\ncwd: ${repo}\nsummary: "Copilot background test"\n`);
+    const t0 = new Date(Date.now() - 120_000).toISOString();
+    fs.writeFileSync(
+      path.join(sessionDir, 'events.jsonl'),
+      [
+        { type: 'session.start', data: { sessionId: ID, version: 1, producer: 'copilot-agent', copilotVersion: '1.0.0', context: { cwd: repo } }, id: 'e-1', timestamp: t0 },
+        { type: 'user.message', data: { content: 'Start the Copilot background test' }, id: 'e-2', timestamp: t0 },
+      ]
+        .map((r) => JSON.stringify(r) + '\n')
+        .join(''),
+    );
+    // Written a while ago, so no other Copilot CLI has the session.
+    const old = new Date(Date.now() - 60_000);
+    fs.utimesSync(path.join(sessionDir, 'events.jsonl'), old, old);
+    const state = {
+      projectsDir: path.join(root, 'claude'),
+      config: { copilotDir, vscodeUserDir: path.join(root, 'none'), copilotCommand: process.execPath },
+      providers: {},
+      commands: {},
+      panels: [],
+      panelPosts: [],
+      errors: [],
+      terminals: [],
+      infos: [],
+    };
+    const { vscode } = await activateWithSidebar(state);
+    const warnings = [];
+    vscode.window.showWarningMessage = async (m) => (warnings.push(m), undefined);
+    await state.commands['claudeSessions.openTranscript']({ sessionKey: `copilot-cli:${ID}` });
+    const panel = state.panels[0];
+    const bar = () => state.panelPosts.filter((m) => m.type === 'chatState').at(-1);
+    await panel.onMessage({ command: 'chatSend', text: 'Start the server', permissionMode: 'all' });
+    await waitFor(() => /npm run dev/.test(bar()?.background ?? ''), 'the bar to name the server', 15_000);
+    server = Number(fs.readFileSync(pidFile, 'utf8'));
+    assert.ok(alive(server));
+    await panel.onMessage({ command: 'chatEnd' });
+    await waitFor(() => spawned[0].exitCode !== null, 'Copilot CLI to exit', 15_000);
+    await waitFor(() => !alive(server), 'the server to end', 5000);
+    assert.deepEqual(warnings, [], 'nothing is left to tell of');
+
+    // One whose process is gone while Copilot CLI still lists it is not ended by its id, and the tab and a message say so.
+    await waitFor(() => bar().running === false && !bar().finishing, 'the chat to have ended');
+    await panel.onMessage({ command: 'chatSend', text: 'Start it again', permissionMode: 'all' });
+    await waitFor(() => spawned.length === 2 && /npm run dev/.test(bar().background ?? ''), 'the bar to name the second server', 15_000);
+    server = Number(fs.readFileSync(pidFile, 'utf8'));
+    process.kill(server);
+    await waitFor(() => !alive(server), 'the second server to be gone', 5000);
+    await panel.onMessage({ command: 'chatEnd' });
+    await waitFor(() => warnings.length, 'the message', 15_000);
+    const said = 'This may still be running, and SessionsAI can no longer stop it: "npm run dev".';
+    assert.deepEqual(warnings, [`The chat with "Copilot background test" has ended. ${said}`]);
+    await waitFor(() => /may still be running.*npm run dev/.test(state.panelPosts.filter((m) => m.type === 'chatLive').at(-1)?.html ?? ''), 'the tab to say so');
+    await require(path.join(process.env.EXT_DIR || path.join(__dirname, '..'), 'dist', 'extension.js')).deactivate();
+    assert.deepEqual(state.errors, []);
+  } finally {
+    cp.spawn = realSpawn;
+    if (server && alive(server)) {
+      process.kill(server);
+    }
+    await stopStandInsAndRemove(root, spawned);
+  }
+});
+
 test('Chat here with a Copilot CLI session: the model picker lists help config, starts on the last model, and passes the pick as --model (SA-334)', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-copilot-model-'));
   const repo = path.join(root, 'repo');
