@@ -2915,7 +2915,8 @@ export class TranscriptPanels {
     } else if (!chat.nextMode) {
       this.modes.delete(key);
     }
-    if (this.modes.get(key)?.mode !== before) {
+    const now = this.modes.get(key);
+    if (now?.mode !== before || !!now?.picked !== !!ran?.picked) {
       this.followModes(key);
     }
   }
