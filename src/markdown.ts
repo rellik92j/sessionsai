@@ -57,12 +57,12 @@ for (const md of [assistantMd, userMd, vaultMd, vaultUserMd, vaultHandoffMd]) {
 }
 
 /**
- * The lines a HANDOFF is made of: the five of the vault protocol's template, then the ones agents often add. Each may be
- * bold, or have a note in brackets before its colon. A list of names, not any "Word:", since a bullet's second line can
- * start that way too.
+ * The lines a HANDOFF is made of: the five of the vault protocol's template, whose last was `Branch/PR` before template 3
+ * and still is in older vaults, then the ones agents often add. Each may be bold, or have a note in brackets before its
+ * colon. A list of names, not any "Word:", since a bullet's second line can start that way too.
  */
 const HANDOFF_LINE =
-  /^(?:\*\*)?(?:State|Done this session|Next steps?|Open questions?|Branch\/PR|Not verified|Not checked|Not run|Results|Tests|Plan usage)(?: \([^)]*\))?(?:\*\*)?:/;
+  /^(?:\*\*)?(?:State|Done this session|Next steps?|Open questions?|Where the work is|Branch\/PR|Not verified|Not checked|Not run|Results|Tests|Plan usage)(?: \([^)]*\))?(?:\*\*)?:/;
 
 // The template has no blank line after the bullets of "Done this session:", and markdown takes a line straight after a
 // bullet as more of it. So in a HANDOFF one of its own lines, at the very start of a line, ends the list (SA-660). The

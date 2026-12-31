@@ -167,7 +167,7 @@ export class AgentAdder {
     if (!blanks) {
       return;
     }
-    const texts = await roleTexts(this.deps.extensionRoot, blanks);
+    const texts = await roleTexts(this.deps.extensionRoot, blanks, { way: 'pull-requests' });
     const [state, gh] = await Promise.all([repoState(repo, dir, this.deps.userAgents()), defaults.remote ? this.deps.gh(['--version'], repo).then(() => true, () => false) : false]);
     const answer = await vscode.window.showInformationMessage(
       `Add agents for ${project} to ${repo}?`,

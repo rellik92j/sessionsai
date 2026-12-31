@@ -15,12 +15,24 @@ import { codeSpan, mainCheckoutFrom } from './vaultWorker';
  * A file that is there is never written over, not even after a yes: Git may ignore it, and then nothing has its old text.
  */
 
-/** The role files' templates, relative to the extension's folder. */
+/**
+ * The role files' templates, relative to the extension's folder. `ways/` there has the part named "How work is done here":
+ * `<way>.md`, and `<way>-live-<live>.md` for a way that has a text about live systems.
+ */
 export const AGENT_TEMPLATES_PATH = 'templates/agents';
 
 /** The roles in the order they are written: the orchestrator's file names the other two, so it goes last. */
 export const ROLES = ['worker', 'reviewer', 'orchestrator'] as const;
 export type Role = (typeof ROLES)[number];
+
+/** How work is done in the folder the agents go in. It is one text, the same in all three roles. */
+export const WAYS = ['pull-requests', 'local-branches', 'in-the-folder'] as const;
+export type Way = (typeof WAYS)[number];
+/** Whether a change to something in use outside the folder waits for the user, or is left to Claude Code's permission mode. */
+export const LIVE_CHOICES = ['ask', 'auto'] as const;
+export type Live = (typeof LIVE_CHOICES)[number];
+/** What is chosen of the two. Pull requests has no text about live systems. */
+export type HowWork = { way: 'pull-requests' } | { way: Exclude<Way, 'pull-requests'>; live: Live };
 
 const AGENTS_DIR = path.join('.claude', 'agents');
 
@@ -161,20 +173,37 @@ export function baseProblem(typed: string, branches: ReadonlySet<string>): strin
 /** The templates' blanks. */
 export interface Blanks {
   key: string;
+  /** '' for work in the folder, which has no branch. */
   base: string;
   /** '' for none given. */
   tests: string;
 }
 
-/** `template` with its blanks filled in, and LF line ends. */
-export function fillIn(template: string, blanks: Blanks): string {
+/** The texts for the chosen way: "How work is done here", and what goes in it about live systems, '' for none. */
+export interface WayTexts {
+  way: string;
+  live: string;
+}
+
+const lf = (text: string): string => text.replace(/\r\n/g, '\n');
+const NO_TESTS = "not set here. Find them in the repo's own instructions, and say what you ran.";
+const NO_CHECKS = 'none set here. Check as **Checking** says, and say what you ran or compared.';
+
+/** `template` with the chosen way put in and its blanks filled in, and LF line ends. */
+export function fillIn(template: string, blanks: Blanks, how: HowWork, texts: WayTexts): string {
+  const inFolder = how.way === 'in-the-folder';
+  const whole = lf(template)
+    // Started by another agent, a role with this line gets a worktree, or fails to start where Git can't make one (SA-857).
+    .replace('{{FRONTMATTER}}\n', inFolder ? '' : 'isolation: worktree\n')
+    .replace('{{WAY}}', () => lf(texts.way).trimEnd())
+    .replace('{{LIVE}}', () => lf(texts.live).trimEnd());
   const values: Record<string, string> = {
     KEY: blanks.key,
     BASE: codeSpan(blanks.base),
-    TESTS: blanks.tests ? codeSpan(blanks.tests) : "not set here. Find them in the repo's own instructions, and say what you ran.",
+    TESTS: blanks.tests ? codeSpan(blanks.tests) : inFolder ? NO_CHECKS : NO_TESTS,
   };
-  // In one pass, so a value with a blank's name in it stays as it is.
-  return template.replace(/\r\n/g, '\n').replace(/\{\{([A-Z]+)\}\}/g, (all, name: string) => values[name] ?? all);
+  // In one pass and after the texts above, so a value with a blank's name in it stays as it is.
+  return whole.replace(/\{\{([A-Z]+)\}\}/g, (all, name: string) => values[name] ?? all);
 }
 
 export interface RoleFile {
@@ -299,11 +328,16 @@ export async function writeRoles(dir: string, roles: readonly Role[], texts: Rec
   return out;
 }
 
-/** The templates, filled in. Each must be an agent of its role's name, or nothing is written. */
-export async function roleTexts(extensionRoot: string, blanks: Blanks): Promise<Record<Role, string>> {
+/** The templates for `how` work is done, filled in. Each must be an agent of its role's name, or nothing is written. */
+export async function roleTexts(extensionRoot: string, blanks: Blanks, how: HowWork): Promise<Record<Role, string>> {
+  const read = (name: string) => fs.readFile(path.join(extensionRoot, AGENT_TEMPLATES_PATH, `${name}.md`), 'utf8');
+  const wayTexts: WayTexts = {
+    way: await read(`ways/${how.way}`),
+    live: how.way === 'pull-requests' ? '' : await read(`ways/${how.way}-live-${how.live}`),
+  };
   const texts = await Promise.all(
     ROLES.map(async (role) => {
-      const text = fillIn(await fs.readFile(path.join(extensionRoot, AGENT_TEMPLATES_PATH, `${role}.md`), 'utf8'), blanks);
+      const text = fillIn(await read(role), blanks, how, wayTexts);
       if (parseAgentFrontmatter(text)?.name !== role) {
         throw new Error(`The template for ${role} is not an agent file.`);
       }
