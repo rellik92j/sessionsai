@@ -24,6 +24,7 @@ const {
   ONE_SHOT_ARGS,
   ONE_SHOT_DENY_MESSAGE,
   PLAN_DENY_MESSAGE,
+  RESTART_DENY_MESSAGE,
   isPlanApproveMode,
   planApproveModes,
   planModeGrants,
@@ -2453,6 +2454,183 @@ test('a card never hangs the turn: Stop, ending the chat, switching to decline, 
   assert.match(renderLive(e.chat.live.pieces, false), /Denied\. Claude Code exited before it was answered/);
 });
 
+// ---- A subagent's card outlives the turn (doc section 6, SA-892)
+
+const agentCards = readStream('background-agent-cards.jsonl');
+const [AGENT, FORK_AGENT] = ['a0000000000000001', 'a0000000000000002'];
+const agentAsk = agentCards.find((e) => e.request_id === 'req-agent');
+const forkAsk = agentCards.find((e) => e.request_id === 'req-fork');
+const agentWithdrawn = agentCards.find((e) => e.type === 'control_cancel_request');
+const agentStopped = agentCards.find((e) => e.subtype === 'task_notification');
+/** What the main session itself asks: the same request with no `agent_id`. */
+const mainAsk = { type: 'control_request', request_id: 'req-main', request: { subtype: 'can_use_tool', tool_name: 'Bash', input: { command: 'echo hi' }, tool_use_id: 'toolu_M1' } };
+const waitingIds = (live) => live.pendingPermissions().map((c) => c.requestId);
+const cardWhy = (live, id) => live.pieces.find((p) => p.kind === 'permission' && p.requestId === id)?.why;
+
+/** A chat whose first turn has started, with `asks` on cards; `over`: and ended. */
+async function askingChat(asks, over = true, overrides = {}) {
+  const made = makeChat(overrides);
+  made.chat.send('start the agents');
+  await tick();
+  made.child = made.spawns[0].child;
+  made.child.say(...asks);
+  if (over) {
+    made.child.say(result());
+    await tick();
+  }
+  return made;
+}
+
+test("a turn's end leaves a subagent's permission card and a fork's question card; the main session's closes", async () => {
+  for (const end of [result(), result({ is_error: true, subtype: 'success', result: 'API Error: made up' })]) {
+    const { chat, child } = await askingChat([mainAsk, agentAsk, forkAsk], false);
+    assert.equal(chat.status.awaiting, 3);
+    child.say(end);
+    await tick();
+    assert.deepEqual(waitingIds(chat.live), ['req-agent', 'req-fork']);
+    assert.equal(cardWhy(chat.live, 'req-main'), 'The turn ended before it was answered.');
+    // The turn is over, and the chat says that it waits for the user.
+    assert.equal(chat.status.busy, false);
+    assert.equal(chatStateMessage(chat.status, 'ask').awaiting, 2);
+    // Another turn runs beside them.
+    chat.send('and another thing');
+    await tick();
+    assert.deepEqual(child.users(), ['start the agents', 'and another thing'], 'sent at once');
+    child.say(result());
+    await tick();
+    assert.deepEqual(waitingIds(chat.live), ['req-agent', 'req-fork']);
+    assert.deepEqual(child.controls(), [], 'nothing answered for the user');
+    // The answers go to the agents.
+    assert.equal(chat.answer('req-agent', true), true);
+    assert.equal(chat.answerQuestions('req-fork', [{ options: [1] }]), true);
+    assert.deepEqual(
+      child.controls().map((c) => [c.response.request_id, c.response.response.behavior]),
+      [['req-agent', 'allow'], ['req-fork', 'allow']],
+    );
+    assert.deepEqual(child.controls()[1].response.response.updatedInput.answers, { 'Which colour?': 'Blue' });
+    assert.equal(chat.status.awaiting, undefined);
+  }
+});
+
+test("a card of the main session that waits behind a subagent's shows once that one is answered", async () => {
+  const { chat, child } = await askingChat([agentAsk]);
+  chat.send('run a command');
+  await tick();
+  child.say(mainAsk);
+  let html = renderLive(chat.live.pieces, true);
+  assert.match(html, /data-perm="allow" data-request="req-agent"/);
+  assert.doesNotMatch(html, /data-perm="allow" data-request="req-main"/);
+  assert.match(html, /Waiting: answer the request above first/);
+  assert.equal(chat.answer('req-main', true), false, 'not before the one above it');
+  assert.equal(chat.answer('req-agent', false), true);
+  html = renderLive(chat.live.pieces, true);
+  assert.match(html, /data-perm="allow" data-request="req-main"/);
+  assert.equal(chat.answer('req-main', true), true);
+  assert.deepEqual(child.controls().map((c) => [c.response.request_id, c.response.response.behavior]), [['req-agent', 'deny'], ['req-main', 'allow']]);
+});
+
+test("a log read leaves a subagent's card while it waits, and drops it once it is answered", async () => {
+  const { chat } = await askingChat([agentAsk]);
+  chat.live.forget('');
+  assert.deepEqual(waitingIds(chat.live), ['req-agent']);
+  chat.answer('req-agent', true);
+  assert.equal(chat.live.forget(''), true);
+  assert.ok(!chat.live.pieces.some((p) => p.kind === 'permission'));
+});
+
+test("a subagent's card closes when Claude Code withdraws it, or says that this agent ended", async () => {
+  // Withdrawn, as when the agent is stopped: nothing is written, and it says why. The other one stays.
+  const a = await askingChat([agentAsk, forkAsk]);
+  a.child.say(agentWithdrawn, agentStopped);
+  assert.deepEqual(waitingIds(a.chat.live), ['req-fork']);
+  assert.equal(cardWhy(a.chat.live, 'req-agent'), 'What asked for it was stopped first.');
+  assert.equal(a.chat.answer('req-agent', true), false);
+  assert.deepEqual(a.child.controls(), []);
+
+  // The notification alone does too, whatever its status, but only for the agent's own card: a background subagent goes
+  // on when the one that started it has ended.
+  for (const [status, why] of [['stopped', 'What asked for it was stopped first.'], ['killed', 'What asked for it was stopped first.'], ['completed', 'The subagent that asked ended first.'], ['failed', 'The subagent that asked ended first.']]) {
+    const b = await askingChat([agentAsk, forkAsk]);
+    b.child.say({ ...agentStopped, task_id: 'a00000000000parent', status });
+    assert.deepEqual(waitingIds(b.chat.live), ['req-agent', 'req-fork'], status);
+    const changes = b.changes();
+    b.child.say({ ...agentStopped, task_id: FORK_AGENT, status });
+    assert.deepEqual(waitingIds(b.chat.live), ['req-agent'], status);
+    assert.equal(cardWhy(b.chat.live, 'req-fork'), why);
+    assert.ok(b.changes() > changes, 'the page is told');
+  }
+});
+
+test('with Remote Control on, a withdrawn card says it was answered there, unless its agent was stopped', (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 });
+  const live = new LiveChat();
+  live.remoteOn = () => true;
+  live.apply(agentAsk);
+  live.apply(agentWithdrawn);
+  assert.equal(cardWhy(live, 'req-agent'), 'Answered through Remote Control.');
+  // The agent's own notification, right after: it was stopped. Another's says nothing about it.
+  live.apply({ ...agentStopped, task_id: FORK_AGENT });
+  assert.equal(cardWhy(live, 'req-agent'), 'Answered through Remote Control.');
+  assert.equal(live.apply(agentStopped).changed, true);
+  assert.equal(cardWhy(live, 'req-agent'), 'What asked for it was stopped first.');
+
+  // Answered there, and the agent ended or was stopped only later.
+  for (const [status, ms] of [['completed', 0], ['stopped', 60_000]]) {
+    const later = new LiveChat();
+    later.remoteOn = () => true;
+    later.apply(agentAsk);
+    later.apply(agentWithdrawn);
+    t.mock.timers.setTime(Date.now() + ms);
+    later.apply({ ...agentStopped, status });
+    assert.equal(cardWhy(later, 'req-agent'), 'Answered through Remote Control.', status);
+  }
+});
+
+test("Stop during a turn, End chat, Decline prompts, a restart and Claude Code exiting each close a subagent's card", async () => {
+  const deny = (id, message) => JSON.parse(denyLine(id, message));
+
+  const stop = await askingChat([agentAsk], false);
+  stop.chat.interrupt();
+  assert.deepEqual(stop.child.controls()[0], deny('req-agent', STOP_DENY_MESSAGE));
+  assert.equal(stop.child.controls()[1].request.subtype, 'interrupt');
+
+  // With no turn running there is nothing to stop.
+  const idle = await askingChat([agentAsk]);
+  idle.chat.interrupt();
+  assert.deepEqual(waitingIds(idle.chat.live), ['req-agent']);
+  assert.deepEqual(idle.child.controls(), []);
+
+  const ended = await askingChat([agentAsk]);
+  const done = ended.chat.end();
+  assert.deepEqual(ended.child.controls(), [deny('req-agent', ENDED_DENY_MESSAGE)]);
+  await done;
+  assert.equal(cardWhy(ended.chat.live, 'req-agent'), 'The chat was ended before it was answered.');
+
+  const declined = await askingChat([agentAsk]);
+  declined.chat.setMode('deny');
+  assert.deepEqual(declined.child.controls(), [deny('req-agent', DENY_MESSAGE)]);
+  assert.equal(declined.spawns.length, 1);
+
+  // A mode that takes a new process: denied while the old one still reads, since it can't be answered afterwards.
+  const restarted = await askingChat([agentAsk]);
+  restarted.chat.setMode('acceptEdits');
+  assert.deepEqual(restarted.child.controls(), [deny('req-agent', RESTART_DENY_MESSAGE)]);
+  assert.equal(cardWhy(restarted.chat.live, 'req-agent'), 'Claude Code was restarted before it was answered.');
+  assert.equal(restarted.chat.answer('req-agent', true), false);
+
+  // The same after a turn: the card stays until the turn is over.
+  const later = await askingChat([agentAsk], false);
+  later.chat.setMode('acceptEdits');
+  assert.deepEqual(waitingIds(later.chat.live), ['req-agent']);
+  later.child.say(result());
+  assert.deepEqual(later.child.controls(), [deny('req-agent', RESTART_DENY_MESSAGE)]);
+
+  const exited = await askingChat([agentAsk]);
+  exited.child.emit('exit', 1, null);
+  assert.equal(exited.chat.status.awaiting, undefined);
+  assert.equal(cardWhy(exited.chat.live, 'req-agent'), 'Claude Code exited before it was answered.');
+});
+
 test('a card shows what the call does: the command, the file and its content or diff, or the input', () => {
   assert.match(permissionDetail('Bash', { command: 'rm -rf <out>' }), /<pre class="perm-pre">rm -rf &lt;out&gt;<\/pre>/);
   const write = permissionDetail('Write', { file_path: '/work/a.txt', content: Array.from({ length: 30 }, (_, i) => `line ${i + 1}`).join('\n') });
@@ -2804,6 +2982,7 @@ test('a /clear stream: conversation_reset and the new session\'s init and empty 
 
 test('Remote Control stream: the reply, an error reply, bridge_state and control_cancel_request, from the fixture', () => {
   const live = new LiveChat();
+  live.remoteOn = () => true;
   const results = rcFixture.map((ev) => live.apply(ev));
   // bridge_state is status; background_tasks_changed and post_turn_summary are skipped.
   assert.deepEqual(results[0], { changed: false, bridge: 'ready' });

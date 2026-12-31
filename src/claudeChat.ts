@@ -4,7 +4,7 @@
 
 import * as path from 'path';
 import { commandPathFolders } from './programs';
-import { ASK_SKIP_MESSAGE, DENY_MESSAGE, denyNoteMessage, ENDED_DENY_MESSAGE, MAX_DENY_NOTE_CHARS, ownDenyMessage, PLAN_DENY_MESSAGE, STOP_DENY_MESSAGE, USER_DENY_MESSAGE } from './denyMessages';
+import { ASK_SKIP_MESSAGE, DENY_MESSAGE, denyNoteMessage, ENDED_DENY_MESSAGE, MAX_DENY_NOTE_CHARS, ownDenyMessage, PLAN_DENY_MESSAGE, RESTART_DENY_MESSAGE, STOP_DENY_MESSAGE, USER_DENY_MESSAGE } from './denyMessages';
 import { onText } from './childOutput';
 import type { BackgroundTask } from './copilotBackground';
 import type { SessionApproval } from './copilotRuntime';
@@ -150,6 +150,7 @@ export {
   MAX_DENY_NOTE_CHARS,
   PLAN_DENY_MESSAGE,
   PLAN_DENY_NOTE_PREFIX,
+  RESTART_DENY_MESSAGE,
   STOP_DENY_MESSAGE,
   USER_DENY_MESSAGE,
   USER_DENY_NOTE_PREFIX,
@@ -594,6 +595,15 @@ export function stopTaskLine(requestId: string, taskId: string): string {
 
 /** How long `stopTask` waits for the task's `task_notification` before it takes the task for one not running. */
 export const STOP_TASK_WAIT_MS = 5000;
+
+/** Whether a `task_notification`'s status says the task was stopped, not that it ended by itself. */
+const stoppedStatus = (status: string): boolean => status === 'stopped' || status === 'killed';
+
+/** Why a card closed when the subagent (or the turn) that asked was stopped, as a Copilot CLI card says it. */
+const ASKER_STOPPED = 'What asked for it was stopped first.';
+
+/** How soon after Claude Code withdraws a stopped subagent's request the notification that it stopped comes, at most. */
+const STOP_NOTICE_MS = 2000;
 
 /** How a `stopTask` went: the task's notification said it stopped, or none came (it had ended, or was never there). */
 export type StopTaskResult = 'stopped' | 'not-running';
@@ -1137,6 +1147,11 @@ export interface PermissionPiece {
   /** The tool's input as the request gave it; Allow sends it back unchanged as `updatedInput`. */
   input: Record<string, unknown>;
   toolUseId?: string;
+  /**
+   * The Claude Code subagent that asks, by its task id: none for the main session. It can run on in the background, so
+   * its card stays when the turn ends (doc section 6).
+   */
+  agentId?: string;
   /** Claude Code's own one-line description of the call, when it gives one. */
   description?: string;
   /** A path outside what the session may touch, when that is why it asks. */
@@ -1160,8 +1175,13 @@ export interface PermissionPiece {
   planModes?: PlanApproveMode[];
   /** The mode a plan card approved the plan into. */
   approvedMode?: PlanApproveMode;
-  /** `cancelled`: Claude Code withdrew the request (`control_cancel_request`), answered on the Remote Control side. */
+  /**
+   * `cancelled`: Claude Code withdrew the request (`control_cancel_request`), answered on the Remote Control side or
+   * because what asked was stopped. Or its subagent ended with the request still open.
+   */
   state: 'pending' | 'allowed' | 'denied' | 'cancelled';
+  /** When Claude Code withdrew it (ms). */
+  withdrawnAt?: number;
   /** Allowed with its grants, for the rest of the process. */
   forSession?: boolean;
   /** Allowed with its `saveRules`, which Claude Code saves to the project's settings.local.json. */
@@ -1516,6 +1536,8 @@ export class LiveChat {
    * whether Claude Code offers Auto; without it, Ask me comes first and every choice is offered.
    */
   planModes?: () => PlanApproveMode[];
+  /** Whether Remote Control is on, so that a withdrawn request may have been answered there. ClaudeChat sets it. */
+  remoteOn?: () => boolean;
 
   /** The cards still waiting for an answer, oldest first. Only the first can be answered: requests go in order. */
   pendingPermissions(): PermissionPiece[] {
@@ -1651,9 +1673,12 @@ export class LiveChat {
     });
   }
 
-  /** The process is gone, or the turn ended without an answer: open cards can no longer be answered. */
-  abandonPending(why: string): boolean {
-    const open = this.pendingPermissions();
+  /**
+   * The process is gone, or the turn ended without an answer: open cards can no longer be answered. `mainOnly` leaves
+   * those of subagents, which can outlive the turn.
+   */
+  abandonPending(why: string, mainOnly = false): boolean {
+    const open = this.pendingPermissions().filter((card) => !mainOnly || !card.agentId);
     for (const card of open) {
       card.state = 'denied';
       card.why = why;
@@ -2009,10 +2034,10 @@ export class LiveChat {
       return { changed: this.cancelRequest(str(ev.request_id)) };
     }
     if (ev.type === 'system' && ev.subtype === 'task_notification') {
-      // Whoever's task it was (a subagent's own subagent too): only stopTask waits on it, by its id.
+      // Whoever's task it was (a subagent's own subagent too): stopTask waits on it by its id, and so do its cards.
       const taskId = str(ev.task_id);
       const status = str(ev.status);
-      return taskId && status ? { changed: false, taskEnded: { taskId, status } } : none;
+      return taskId && status ? { changed: this.agentEnded(taskId, stoppedStatus(status)), taskEnded: { taskId, status } } : none;
     }
     // A subagent's own stream: its records go to its own log, not this session's.
     if (ev.parent_tool_use_id) {
@@ -2280,6 +2305,7 @@ export class LiveChat {
       toolName: name,
       input: obj(request.input) ?? {},
       toolUseId,
+      agentId: str(request.agent_id) || undefined,
       description: str(request.description),
       blockedPath: str(request.blocked_path),
       grants: grants.length ? grants : undefined,
@@ -2292,8 +2318,9 @@ export class LiveChat {
   }
 
   /**
-   * Claude Code withdrew a permission request (`control_cancel_request`): with Remote Control on, the other side
-   * answered it first (doc section 10). Its card closes and is never answered from here. True when a card closed.
+   * Claude Code withdrew a permission request (`control_cancel_request`): what asked was stopped (doc section 6) or, with
+   * Remote Control on, the other side answered it first (doc section 10). Its card closes and is never answered from
+   * here. True when a card closed.
    */
   private cancelRequest(requestId: string | undefined): boolean {
     const card = this.pendingPermissions().find((p) => p.requestId === requestId);
@@ -2301,8 +2328,33 @@ export class LiveChat {
       return false;
     }
     card.state = 'cancelled';
-    card.why = 'Answered through Remote Control.';
+    // With Remote Control on it can be either: the notification of a stopped agent, which follows, says so (agentEnded).
+    card.why = this.remoteOn?.() ? 'Answered through Remote Control.' : ASKER_STOPPED;
+    card.withdrawnAt = Date.now();
     return true;
+  }
+
+  /**
+   * A task ended (`task_notification`). If it was a subagent with a card still open, nothing waits for the answer any
+   * more: Claude Code withdraws the request first as far as seen, and this is for when it doesn't. A card withdrawn just
+   * before because its agent was stopped was not answered through Remote Control. True when a card changed.
+   */
+  private agentEnded(agentId: string, stopped: boolean): boolean {
+    let changed = false;
+    for (const card of this.pieces) {
+      if (card.kind !== 'permission' || card.agentId !== agentId) {
+        continue;
+      }
+      if (card.state === 'pending') {
+        card.state = 'cancelled';
+        card.why = stopped ? ASKER_STOPPED : 'The subagent that asked ended first.';
+        changed = true;
+      } else if (stopped && card.withdrawnAt !== undefined && card.why !== ASKER_STOPPED && Date.now() - card.withdrawnAt < STOP_NOTICE_MS) {
+        card.why = ASKER_STOPPED;
+        changed = true;
+      }
+    }
+    return changed;
   }
 
   /** Marks a tool call declined, and says so; the log records it only as a failed tool result. */
@@ -2418,15 +2470,18 @@ export class LiveChat {
       ...(unsure ? { unsure } : {}),
       ...(interrupted && !unsure && !foreign && waiting && !waiting.uuid && !ordinary && !log?.record ? { unread: true } : {}),
     };
-    // Claude Code is no longer waiting on a card still open (an interrupted turn): it can no longer be answered.
-    this.abandonPending('The turn ended before it was answered.');
+    // Claude Code is no longer waiting on a card of the main session's still open: it can no longer be answered. A
+    // subagent's stays, since one in the background goes on without the turn and still waits for the answer. Claude Code
+    // withdraws the request when the agent is stopped, with the turn or by itself (doc section 6).
+    this.abandonPending('The turn ended before it was answered.', true);
     // A late replay of a message taken as answered comes, if at all, before the next turn ends.
     this.settled = [];
     for (const p of this.pieces) {
       if ('streaming' in p) {
         p.streaming = false;
       }
-      // What never got a uuid goes at the next log read: the log has the turn by then. So do the turn's cards. A
+      // What never got a uuid goes at the next log read: the log has the turn by then. So do its answered cards, and a
+      // subagent's once it is answered (forget). A
       // SessionStart row goes with its bubble, not here (startHook), unless it has none.
       if (
         p.kind === 'permission' ||
@@ -2919,7 +2974,7 @@ export interface ChatStatus {
   queued: number;
   /** Send now is offered on queued messages (Claude Code only, while a turn runs; SA-136). */
   sendNow?: boolean;
-  /** Permission cards waiting for the user's answer: the turn is held until they are answered. */
+  /** Permission cards waiting for the user's answer. What asked is held until then: the turn, or a background subagent. */
   awaiting?: number;
   /** Copilot CLI only: the running turn is one it started itself, when something in the background ended. */
   ownTurn?: boolean;
@@ -3057,8 +3112,10 @@ export const EFFORT_REPLY_WAIT_MS = 10_000;
  */
 export const REWIND_REPLY_WAIT_MS = 20_000;
 
-/** Why Rewind is not offered while a turn runs or a card waits: the CLI is never asked mid-turn. */
+/** Why Rewind is not offered while a turn runs: the CLI is never asked mid-turn. */
 export const REWIND_BUSY_REASON = 'Wait for Claude to finish, or press Stop';
+/** Why Rewind is not offered while a background subagent's card waits, with no turn running and so no Stop. */
+export const REWIND_CARD_REASON = 'Answer the card that waits first';
 /** Why Rewind is not offered while messages wait to be sent: a rewind would put them on a branch they were not typed on. */
 export const REWIND_QUEUED_REASON = 'Send or remove the queued messages first';
 /** Why Rewind is not offered while another one is under way. */
@@ -3290,6 +3347,7 @@ export class ClaudeChat implements SessionChat {
     this.live.declineAlways = opts.declineAll;
     this.beforePlan = opts.beforePlan;
     this.live.planModes = () => planApproveModes(this.beforePlan, !this.autoRefused);
+    this.live.remoteOn = () => this.remote.state !== 'off';
   }
 
   get status(): ChatStatus {
@@ -3705,7 +3763,7 @@ export class ClaudeChat implements SessionChat {
 
   /** A task's notification: a stop waiting on it is settled, stopped or not (it ended by itself first). */
   private taskEnded(taskId: string, status: string): void {
-    this.stops.get(taskId)?.settle(status === 'stopped' || status === 'killed' ? 'stopped' : 'not-running');
+    this.stops.get(taskId)?.settle(stoppedStatus(status) ? 'stopped' : 'not-running');
   }
 
   /**
@@ -3718,8 +3776,11 @@ export class ClaudeChat implements SessionChat {
     if (this.disposed || this.closing) {
       return REWIND_ENDING_REASON;
     }
-    if (this.busy || this.live.pendingPermissions().length) {
+    if (this.busy) {
       return REWIND_BUSY_REASON;
+    }
+    if (this.live.pendingPermissions().length) {
+      return REWIND_CARD_REASON;
     }
     if (this.queue.length || this.earlyWait || this.pendingEarly().length) {
       return REWIND_QUEUED_REASON;
@@ -5062,6 +5123,9 @@ export class ClaudeChat implements SessionChat {
     if (this.closing) {
       return this.closing;
     }
+    // A background subagent's card can still be open between turns. After this nothing reads an answer, and the agent ends
+    // with the process. (An ended chat has denied its cards already: end.)
+    this.denyPending(RESTART_DENY_MESSAGE, 'Claude Code was restarted before it was answered.');
     if (this.busy && !finishTurn) {
       // Closing stdin alone lets the running turn finish (doc section 4), so it is interrupted first.
       this.sendInterrupt();

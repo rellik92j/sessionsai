@@ -13,6 +13,7 @@ const {
   rewindFilesReply,
   rewindConversationReply,
   REWIND_BUSY_REASON,
+  REWIND_CARD_REASON,
   REWIND_IN_FLIGHT_REASON,
 } = require('../out/claudeChat');
 const {
@@ -168,6 +169,21 @@ test('refused, never queued, while a turn runs or a card waits; nothing is writt
   // A card waiting with the turn: still refused.
   child.say({ type: 'control_request', request_id: 'perm-1', request: { subtype: 'can_use_tool', tool_name: 'Bash', input: { command: 'ls' }, tool_use_id: 'toolu_1' } });
   assert.equal(chat.rewindRefusal(), REWIND_BUSY_REASON);
+});
+
+test("refused while a background subagent's card waits with the turn over, where there is no Stop to press", async () => {
+  const { chat, spawns } = makeChat();
+  chat.send('Start an agent.');
+  await tick();
+  const child = spawns[0].child;
+  child.say({ type: 'control_request', request_id: 'perm-1', request: { subtype: 'can_use_tool', tool_name: 'Bash', input: { command: 'ls' }, tool_use_id: 'toolu_1', agent_id: 'a0000000000000001' } });
+  child.say({ type: 'result', subtype: 'success', is_error: false, result: 'ok', duration_ms: 10 });
+  assert.equal(chat.rewindRefusal(), REWIND_CARD_REASON);
+  const r = await chat.rewindConversation(PROMPT, LATEST);
+  assert.match(r.error, /Answer the card that waits first/);
+  assert.equal(child.requests('rewind_conversation').length, 0);
+  chat.answer('perm-1', true);
+  assert.equal(chat.rewindRefusal(), undefined);
 });
 
 test('refused while a message waits behind the turn; the queue is kept as it was', async () => {
