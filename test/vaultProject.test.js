@@ -10,6 +10,7 @@ const path = require('node:path');
 const Module = require('module');
 require('./helpers/gitAnswers');
 const { BriefVaultService } = require('./helpers/briefVault');
+const { sessionFolders, sessionsOn } = require('../out/vaultFolderUse');
 const { AGENT_TEMPLATES_PATH, checkRepo, ROLES, roleTexts } = require('../out/vaultAgents');
 const { AgentVaultHost, BUNDLED_HOST_PATH, BUNDLED_RULES_PATH } = require('../out/vaultHost');
 
@@ -625,8 +626,10 @@ test('Add Agents, whose the folder is: every case of what the setting and the fi
 
   // An archived project's folder, or its agents.
   for (const [saved, files, text, first] of [
-    [['ARC'], {}, 'is the folder of the archived project ARC.', 'take the folder out of the claudeSessions.agentVault.projects setting, then'],
-    [['ARC'], ARCHIVED, 'is the folder of the archived project ARC.', 'rename worker.md there so that it no longer ends in .md and take the folder out of the'],
+    [['ARC'], {}, 'is the folder of the archived project ARC.', 'take the entry for ARC out of the claudeSessions.agentVault.projects setting, then'],
+    [['ARC'], ARCHIVED, 'is the folder of the archived project ARC.', 'rename worker.md there so that it no longer ends in .md and take the entry for ARC out of the claudeSessions.agentVault.projects setting, then'],
+    // Saved for one in use too: only the archived one's entry is to go.
+    [['AAA', 'ARC'], ARCHIVED, 'is the folder of AAA and the archived project ARC.', 'rename worker.md there so that it no longer ends in .md and take the entry for ARC out of the claudeSessions.agentVault.projects setting, then'],
     [[], ARCHIVED, 'has the agents of the archived project ARC.', 'rename worker.md there so that it no longer ends in .md, then'],
   ]) {
     const stop = await run(saved, files);
@@ -687,6 +690,25 @@ test("Add Agents' folder picker: the window's folders, free ones first, then the
     [ran, "sessions on AAA and BBB's items ran here"],
     ['the repo or folder the agents work in', undefined],
   ]);
+});
+
+test('the folders where sessions ran: a project with many sessions does not hide the folder of another one', () => {
+  const at = (...parts) => path.join(TEMP, ...parts);
+  const [busy, quiet] = [at('busy'), at('quiet')];
+  const on = (time, folder, ...items) => ({ time, folder, items });
+  // Not in order, some in worktrees of the repo, and the newest one on an item of both.
+  const many = Array.from({ length: 30 }, (_, i) => on(100 + i, i % 2 ? at('busy', '.claude', 'worktrees', `w${i}`) : busy, `AAA-${i}`));
+  const sessions = [on(1, quiet, 'BBB-1'), ...many, on(500, busy, 'AAA-1', 'BBB-2'), on(600, undefined, 'AAA-1'), on(700, at('other'), 'ARC-1', 'AAAB-1'), on(800, at('none'))];
+  assert.deepEqual(sessionFolders(sessions, ['AAA', 'BBB']), [{ folder: busy, project: 'AAA' }, { folder: busy, project: 'BBB' }, { folder: quiet, project: 'BBB' }]);
+
+  // 20 folders at most, the newest, and each with every project that worked there.
+  const folders = Array.from({ length: 25 }, (_, i) => on(i, at(`r${i}`), `AAA-${i}`));
+  const found = sessionFolders([...folders, on(0, at('r24'), 'BBB-1')], ['AAA', 'BBB']);
+  assert.deepEqual(found.map((f) => path.basename(f.folder)), ['r24', 'r24', ...Array.from({ length: 19 }, (_, i) => `r${23 - i}`)]);
+  assert.deepEqual(found.slice(0, 2).map((f) => f.project), ['AAA', 'BBB']);
+
+  // Start a Worker counts the sessions of its one project.
+  assert.deepEqual(sessionsOn(sessions, ['AAA']).map((f) => f.folder), [busy, ...many.map((s) => s.folder).reverse()]);
 });
 
 test('New project for this folder…: with one project in another repo it is the first row, and goes on to agents with the new key; the first project stays as it was', async () => {

@@ -69,6 +69,7 @@ import { gh, registerWorkerWorktrees, workerGit, worktreeRecords } from './worke
 import { OPEN_VAULT_ITEM_COMMAND, VAULT_ROW_MENU } from './vaultRowMenu';
 import { ADD_AGENTS_COMMAND, ADD_PROJECT_COMMAND, AgentAdder } from './vaultAgentsCommand';
 import { ProjectAdder } from './vaultProjectCommand';
+import { sessionFolders, sessionsOn, VaultSession } from './vaultFolderUse';
 import { AgentTailor, TAILOR_AGENTS_COMMAND } from './vaultTailorCommand';
 import { CREATE_VAULT_COMMAND, VaultCreator } from './vaultCreateCommand';
 import { OPEN_VAULT_TAB_COMMAND, VaultTab } from './vaultTab';
@@ -1427,22 +1428,9 @@ export function activate(context: vscode.ExtensionContext): void {
     record: e2eRecord,
   });
   const workspaceFolders = (): string[] => (vscode.workspace.workspaceFolders ?? []).filter((f) => f.uri.scheme === 'file').map((f) => f.uri.fsPath);
-  /** The folders of loaded sessions that worked on items of `projects`, each with the project: newest first, 20 at most. */
-  const sessionFolders = (projects: string[]): Array<{ folder: string; project: string }> =>
-    model.allSessions
-      .map((s) => {
-        const { owned } = vaultLinks.items(s);
-        return { s, keys: projects.filter((p) => owned.some((o) => o.key.startsWith(`${p}-`))) };
-      })
-      .filter(({ keys }) => keys.length)
-      .sort((a, b) => sortTime(b.s) - sortTime(a.s))
-      .flatMap(({ s, keys }) => {
-        const folder = projectPath(s);
-        return folder ? keys.map((project) => ({ folder, project })) : [];
-      })
-      .slice(0, 20);
-  /** The folders a project's repo may be: the workspace's, then those of loaded sessions that worked on its items. */
-  const projectFolders = (project: string): string[] => [...workspaceFolders(), ...sessionFolders([project]).map((f) => f.folder)];
+  const vaultSessions = (): VaultSession[] => model.allSessions.map((s) => ({ folder: projectPath(s), time: sortTime(s), items: vaultLinks.items(s).owned.map((o) => o.key) }));
+  /** The folders a project's repo may be: the workspace's, then those of the 20 newest loaded sessions that worked on its items. */
+  const projectFolders = (project: string): string[] => [...workspaceFolders(), ...sessionsOn(vaultSessions(), [project]).slice(0, 20).map((s) => s.folder)];
   // Add Agents to a Repo… (SA-500): the role files Start a Worker then offers.
   const agentAdder: AgentAdder = new AgentAdder({
     extensionRoot: context.extensionUri.fsPath,
@@ -1450,7 +1438,7 @@ export function activate(context: vscode.ExtensionContext): void {
     probe: vaultProbe,
     userAgents: () => userAgentsDir(),
     workspaceFolders,
-    sessionFolders,
+    sessionFolders: (projects) => sessionFolders(vaultSessions(), projects),
     newProject: (root, place) => projectAdder.forFolder(root, place),
     gh,
     tailor: (repo) => agentTailor.tryRun(repo),

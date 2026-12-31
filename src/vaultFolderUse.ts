@@ -66,6 +66,43 @@ export function aboutFolder(rows: readonly FolderRow[]): (folder: string) => str
   return (folder) => about.get(at(folder));
 }
 
+/** A loaded session, as far as its folder counts here. */
+export interface VaultSession {
+  folder?: string;
+  time: number;
+  /** The keys of the items it worked on. */
+  items: readonly string[];
+}
+
+/** A folder where a session worked on an item of `project`. */
+export interface SessionFolder {
+  folder: string;
+  project: string;
+}
+
+/** The folders of the sessions that worked on items of `projects`, newest first: one for each session and project. */
+export function sessionsOn(sessions: readonly VaultSession[], projects: readonly string[]): SessionFolder[] {
+  return [...sessions]
+    .sort((a, b) => b.time - a.time)
+    .flatMap(({ folder, items }) => (folder ? projects.filter((p) => items.some((key) => key.startsWith(`${p}-`))).map((project) => ({ folder, project })) : []));
+}
+
+/**
+ * The newest 20 of those folders, each once for a project. A repo and its worktrees are one folder. It is the folders
+ * that are counted and not the sessions, so a project with many sessions doesn't hide where another one works.
+ */
+export function sessionFolders(sessions: readonly VaultSession[], projects: readonly string[]): SessionFolder[] {
+  const found = new Map<string, SessionFolder[]>();
+  for (const s of sessionsOn(sessions, projects)) {
+    const at = normalizePath(mainCheckoutOf(s.folder));
+    const there = found.get(at) ?? [];
+    if (!there.some((t) => t.project === s.project)) {
+      found.set(at, [...there, s]);
+    }
+  }
+  return [...found.values()].slice(0, 20).flat();
+}
+
 export interface FolderUsesDeps {
   host: Pick<AgentVaultHost, 'projects'>;
   probe: FolderProbe;
@@ -209,7 +246,8 @@ function mixed(repo: string, { saved, unknown, files }: FolderUse, keys: string[
 /** Why the folder of an archived project gets no agents. */
 function archived(repo: string, use: FolderUse): { text: string; detail: string } {
   const named = use.files.filter((f) => f.keys.length);
-  const first = [...(named.length ? [`rename ${fileNames(named)} there so that ${named.length > 1 ? 'they no longer end' : 'it no longer ends'} in .md`] : []), ...(use.saved.length ? [`take the folder out of the ${SETTING} setting`] : [])];
+  const entries = use.saved.filter((p) => p.hidden).map((p) => p.key);
+  const first = [...(named.length ? [`rename ${fileNames(named)} there so that ${named.length > 1 ? 'they no longer end' : 'it no longer ends'} in .md`] : []), ...(entries.length ? [`take the ${entries.length > 1 ? 'entries' : 'entry'} for ${list(entries)} out of the ${SETTING} setting`] : [])];
   return {
     text: `${inUse(repo, use)}.`,
     detail: `No agents are added for an archived project. If the folder is for another project now, ${first.join(' and ')}, then run ${ADD_AGENTS} again. Nothing was changed.`,
