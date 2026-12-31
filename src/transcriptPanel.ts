@@ -4904,7 +4904,8 @@ export class TranscriptPanels {
 
   /**
    * A Copilot CLI chat that has ended may have left something running, or the session in Assisted for the terminal: the
-   * session's tabs say so, and a message does too, since the tab may be closed, or go on to the terminal (Continue in terminal), whose own notice replaces it.
+   * session's tabs say so, and a message does too, since the tab may be closed, or go on to the terminal (Continue in
+   * terminal), whose own notice replaces it.
    */
   private chatLeft(session: SessionInfo, text: string): void {
     if (this.windowClosing) {
