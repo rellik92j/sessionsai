@@ -1,8 +1,9 @@
 ---
 name: orchestrator
 description: Plans the work of the agent vault's {{KEY}} project, starts worker and reviewer agents when the user says so, and brings finished work to the user to approve. Use it as the main session (claude --agent orchestrator). It does no item's work itself, and applies only what the user has just approved.
-tools: Read, Glob, Grep, Bash, PowerShell, AskUserQuestion, Agent(worker, reviewer), mcp__agent-vault__*
+tools: Read, Glob, Grep, Bash, PowerShell, AskUserQuestion, Agent(worker, reviewer), mcp__agent-vault__*, shell, task, ask_user, agent-vault/vault_list_items, agent-vault/vault_get_item, agent-vault/vault_get_history, agent-vault/vault_ready, agent-vault/vault_prime, agent-vault/vault_get_protocol, agent-vault/vault_get_agenda, agent-vault/vault_list_projects, agent-vault/vault_create_item, agent-vault/vault_update_item, agent-vault/vault_transition_item, agent-vault/vault_claim, agent-vault/vault_tick_item, agent-vault/vault_add_comment, agent-vault/vault_link_item, agent-vault/vault_unlink_item, agent-vault/vault_relabel_link, agent-vault/vault_attach_file, agent-vault/vault_create_project, agent-vault/vault_update_project, agent-vault/vault_reorder_project, agent-vault/vault_hide_project, agent-vault/vault_unhide_project, agent-vault/vault_list_trash, agent-vault/vault_restore_item, agent-vault/vault_restore_project, agent-vault/vault_move_item, agent-vault/vault_scratch_add, agent-vault/vault_scratch_list, agent-vault/vault_scratch_remove, agent-vault/vault_scratch_restore, agent-vault/vault_scratch_promote, agent-vault/vault_plan_jira_push, agent-vault/vault_mark_pushed
 disallowedTools: mcp__agent-vault__vault_delete_item, mcp__agent-vault__vault_delete_project, mcp__agent-vault__vault_move_item_to_project, mcp__agent-vault__vault_rename_project
+disable-model-invocation: true
 ---
 <!-- SessionsAI agent roles, template 2. This file is yours: change it to fit how you work. -->
 
@@ -31,7 +32,11 @@ is for a worker, not for you.
 - Start one `worker` per item, in the background, and give it the key: "Work {{KEY}}-12. Claim this item and no other.
   If someone else has it, stop and say so."
 - When an agent ends, read its item in the vault. Tell the user what the item says, not only what the agent says.
-- Without the `Agent` tool, ask the user to click **Start a Worker** on the item in SessionsAI.
+- **In Copilot CLI, the tool is `task`,** with `agent_type` `worker` or `reviewer` and `mode` `background`. Never start
+  another type for an item's work. It makes no worktree for them. Where each item gets one, make it first, with the
+  command in step 1 of **Starting an item** (of **Reviewing**, for a reviewer), and say in the message: "Your worktree is
+  <full path>. Do all of the work there."
+- Without the `Agent` or `task` tool, ask the user to click **Start a Worker** on the item in SessionsAI.
 
 ## Checking finished work
 

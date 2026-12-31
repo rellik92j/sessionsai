@@ -1632,6 +1632,8 @@ test('Copilot CLI agents: an agent step on both routes and when resuming, typed 
     agent(path.join(repo, '.github', 'agents'), 'a&calc.md');
     agent(path.join(repo, '.github', 'agents'), 'broken.md', 'description: Use when: broken');
     agent(path.join(repo, '.claude', 'agents'), 'reviewer.md', 'name: reviewer\ndescription: Reviews a diff.\ntools: Read, Bash');
+    // Written for both tools, as Add Agents does (SA-881).
+    agent(path.join(repo, '.claude', 'agents'), 'worker.md', 'name: worker\ndescription: Does an item.\ntools: Read, Bash, mcp__vault__*, shell, vault/get_item');
     agent(path.join(process.env.COPILOT_HOME, 'agents'), 'mine.md');
     agent(path.join(process.env.CLAUDE_CONFIG_DIR, 'agents'), 'claude-only.md', 'name: claude-only');
     const t0 = new Date(Date.now() - 600_000).toISOString();
@@ -1701,6 +1703,7 @@ test('Copilot CLI agents: an agent step on both routes and when resuming, typed 
       ['docs', '.github/agents', 'Docs Writer · Writes the docs.'],
       ['two words', '.github/agents', 'Does a job.'],
       ['reviewer', CLAUDE_ROW, 'Reviews a diff.'],
+      ['worker', '.claude/agents', 'Does an item.'],
     ];
     const listed = () => shown.at(-1).items.map((i) => [i.value, i.description, i.detail]);
 
@@ -1791,7 +1794,7 @@ test('Copilot CLI agents: an agent step on both routes and when resuming, typed 
       state.config.copilotCommand = own;
       r = await run(cont, ['copilot-cli', undefined, undefined, OTHER], 'two words');
       assert.equal(r.ok, false);
-      assert.deepEqual(listed().slice(1, -1).map(([v]) => v), ['mine', 'docs', 'reviewer']);
+      assert.deepEqual(listed().slice(1, -1).map(([v]) => v), ['mine', 'docs', 'reviewer', 'worker']);
       assert.match(boxes[0].validateInput('two words'), /^An agent's name can't have a space here/);
       assert.match(state.errors.pop(), /^The agent "two words" is not put on a command line.* can't have a space here/);
       state.config.copilotCommand = 'copilot';

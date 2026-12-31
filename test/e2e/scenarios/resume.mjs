@@ -49,13 +49,16 @@ function withAgents(run) {
 }
 
 const COPILOT_CLAUDE_NOTE = '.claude/agents · written for Claude Code, some tools may not work';
+/** The frontmatter of the worker Add Agents writes, which names its tools for both (SA-881). */
+const ADDED_WORKER = /^---\r?\n([\s\S]*?)\r?\n\{\{FRONTMATTER\}\}/.exec(readFileSync(path.join(ROOT, 'templates', 'agents', 'worker.md'), 'utf8'))[1];
 
 /**
  * The same for the agents Copilot CLI finds (SA-676): two of the project's, one of the user's in COPILOT_HOME, and one that
  * is not offered. Copilot CLI looks in the parents of a folder too, up to a repository's root, so the work folder has a
- * `.git` meanwhile: without one the list would go on into the real home folder.
+ * `.git` meanwhile: without one the list would go on into the real home folder. `more` has further ones for `.claude/agents`,
+ * each file's frontmatter by its name.
  */
-function withCopilotAgents(run) {
+function withCopilotAgents(run, more = {}) {
   return async (ctx) => {
     const git = path.join(ctx.s.work, '.git');
     const github = path.join(ctx.s.work, '.github');
@@ -68,6 +71,7 @@ function withCopilotAgents(run) {
     const files = [
       agent(path.join(ctx.s.work, '.claude', 'agents', 'e2e-role.md'), 'name: another-name\ndescription: A synthetic role written for Claude Code.'),
       agent(path.join(ctx.s.copilot, 'agents', 'e2e-mine.md'), 'description: A synthetic personal agent.'),
+      ...Object.entries(more).map(([name, front]) => agent(path.join(ctx.s.work, '.claude', 'agents', name), front)),
     ];
     agent(path.join(github, 'agents', 'e2e-docs.agent.md'), 'description: Writes the docs (a synthetic project agent).');
     agent(path.join(github, 'agents', 'e2e-quiet.md'), 'description: Not offered.\nuser-invocable: false');
@@ -859,6 +863,7 @@ export default {
           ['e2e-mine', 'personal agent'],
           ['e2e-docs', '.github/agents'],
           ['e2e-role', COPILOT_CLAUDE_NOTE],
+          ['e2e-worker', '.claude/agents'],
           ['Enter an agent name…', 'any agent Copilot CLI knows, as for copilot --agent'],
         ];
         assert(same(rows.map((r) => [r.label, r.description]), wanted), `the agent picker lists ${JSON.stringify(rows)}`);
@@ -873,7 +878,7 @@ export default {
         assert(valueOf(ev.argv, '--reasoning-effort') === 'low' && !ev.argv.includes('--model'), `not the effort alone: ${JSON.stringify(ev.argv)}`);
         assert(valueOf(ev.argv, '--name') === `Continued: ${ctx.title}`, `the session is not named Continued: ${JSON.stringify(ev.argv)}`);
         assertInWorkFolder(ctx, ev);
-      }),
+      }, { 'e2e-worker.md': ADDED_WORKER }),
     },
     {
       // SA-676: Copilot CLI in a terminal has the COPILOT_HOME of VS Code's terminal setting, so its personal agents are there.
