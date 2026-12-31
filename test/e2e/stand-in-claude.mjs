@@ -37,6 +37,10 @@
 //                 foreground subagent" has that subagent first start one of its own in the foreground, which runs
 //                 those long Bash steps (spawn depth 2, its meta file naming its parent) before the outer one goes on
 //                 (SA-295)
+//   "background agent" an Agent call with `run_in_background: true` that reports back a while after the turn has ended,
+//                 in a turn of the stand-in's own (SA-233); "background agent that asks": its agent asks for permission
+//                 while the turn runs, and "background fork that asks": it asks a question instead. Either goes on, and
+//                 reports back, only once it is answered, however long after the turn's end (SA-892)
 //   "messageable agent" a background Agent call whose agent keeps running (a Bash step every MESSAGEABLE_STEP_MS)
 //                 after the turn ends, takes in messages passed on to it, and ends by itself later ("quick": sooner)
 //   "background shells" two Bash calls with `run_in_background: true` (SA-294), each launched as Claude Code 2.1.337
@@ -1960,9 +1964,10 @@ const BACKGROUND_AGENT_MS = 2500;
  * A "background agent" turn (SA-233): an Agent call with `run_in_background: true`, whose result says it was launched,
  * and a short reply that ends the turn. BACKGROUND_AGENT_MS later the agent reports back, and Claude Code starts a turn
  * of its own for the report, ahead of any line written meanwhile (handbackTurn). With `held` ("until released" in the
- * message, SA-466), that turn holds after its first line until the scenario releases it.
+ * message, SA-466), that turn holds after its first line until the scenario releases it. With `asks` (`permission` or
+ * `question`), the agent asks at once and reports back when it has its answer instead (agentAsks).
  */
-async function backgroundAgentReply(started, n, held = false) {
+async function backgroundAgentReply(started, n, held = false, asks = undefined) {
   const toolUseId = `toolu_e2e_${n}`;
   const agentId = `ae2e${sessionId.replace(/[^a-f0-9]/g, '').slice(-8)}${String(n).padStart(4, '0')}`;
   const launched = toolCall(
@@ -1974,11 +1979,49 @@ async function backgroundAgentReply(started, n, held = false) {
     { log: { toolUseResult: { status: 'async_launched', agentId } }, out: { tool_use_result: { status: 'async_launched', agentId } } },
   );
   launched();
-  setTimeout(() => {
+  const report = () => {
     queue.unshift({ handback: { agentId, toolUseId: `toolu_e2e_${n}_back`, held } });
     void pump();
-  }, BACKGROUND_AGENT_MS).unref?.();
+  };
+  if (asks) {
+    agentAsks(agentId, n, asks, report);
+  } else {
+    setTimeout(report, BACKGROUND_AGENT_MS).unref?.();
+  }
   return closingText(started, `msg_e2e_${n}b`, ['The agent is counting the notes in the background.']);
+}
+
+/** What the background agents ask, by request id: how each takes its answer. They outlive the turn (SA-892). */
+const agentAnswers = new Map();
+
+/**
+ * A background agent asks for permission to run a command, or a fork asks a question: the `can_use_tool` request with the
+ * agent's `agent_id`, as Claude Code 2.1.358 sends it (doc section 6). It waits however many turns end meanwhile. Noted as
+ * `agent-asked` and `agent-answered`. Once answered, the agent ends and reports back.
+ */
+function agentAsks(agentId, n, asks, report) {
+  const requestId = `req-e2e-${n}-agent`;
+  const input = asks === 'question' ? { questions: [QUESTIONS[0]] } : { command: 'echo agent', description: 'Print a word for the agent' };
+  const tool = asks === 'question' ? 'AskUserQuestion' : 'Bash';
+  agentAnswers.set(requestId, (response) => {
+    note('agent-answered', { agentId, behavior: response.behavior, answers: response.updatedInput?.answers });
+    out({ type: 'system', subtype: 'task_notification', task_id: agentId, status: 'completed', summary: 'done', uuid: randomUUID(), session_id: sessionId });
+    report();
+  });
+  out({
+    type: 'control_request',
+    request_id: requestId,
+    request: {
+      subtype: 'can_use_tool',
+      tool_name: tool,
+      display_name: tool,
+      input,
+      ...(asks === 'question' ? { requires_user_interaction: true } : { description: input.description, permission_suggestions: [] }),
+      tool_use_id: `toolu_e2e_${n}_agent`,
+      agent_id: agentId,
+    },
+  });
+  note('agent-asked', { requestId, agentId });
 }
 
 /**
@@ -2424,8 +2467,9 @@ async function runTurn(text, blocks, composed = false) {
       /\bnested foreground subagent\b/i.test(text),
       /\bwith a type\b/i.test(text),
     );
-  } else if (/\bbackground agent\b/i.test(text)) {
-    await backgroundAgentReply(started, n, /\buntil released\b/i.test(text));
+  } else if (/\bbackground (?:agent|fork)\b/i.test(text)) {
+    const asks = /\bbackground (agent|fork) that asks\b/i.exec(text)?.[1].toLowerCase();
+    await backgroundAgentReply(started, n, /\buntil released\b/i.test(text), asks && (asks === 'fork' ? 'question' : 'permission'));
   } else if (/\bmessageable agent\b/i.test(text)) {
     await messageableAgentReply(started, n, /\bquick\b/i.test(text));
   } else if (/\bbackground shells\b/i.test(text)) {
@@ -2642,6 +2686,10 @@ function onLine(line) {
       turn.answer.resolve(r.response ?? {});
     } else if (turn?.first && r?.request_id === turn.first.requestId) {
       turn.first.resolve(r.response ?? {});
+    } else if (agentAnswers.has(r?.request_id)) {
+      const answered = agentAnswers.get(r.request_id);
+      agentAnswers.delete(r.request_id);
+      answered(r.response ?? {});
     }
   }
 }
