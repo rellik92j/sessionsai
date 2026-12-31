@@ -125,7 +125,8 @@ A message you sent while Claude was working, which Claude read during that turn 
 
 Rewind is greyed out, and its tooltip says why, while:
 
-- Claude is working, or a permission card waits for your answer. Press **Stop**, or wait for the turn to end.
+- Claude is working. Press **Stop**, or wait for the turn to end.
+- a card from a background subagent waits for your answer. Answer it first.
 - messages are queued, or wait for an ended chat. Send or remove them first. A rewind never drops or reorders them.
 - the session is open in a terminal (use `/rewind` there) or in another Claude Code process.
 - another rewind is under way. Messages you send meanwhile stay in the box, and so does a message typed in a subagent's own view, whose box is greyed out until the rewind has finished.
@@ -194,7 +195,9 @@ In every mode but Decline prompts, a tool call that needs approval shows a card 
 - **Deny** declines it, and Claude carries on without it.
 - **Deny with note…** tells Claude why, or what to do instead: type in the box that opens and press Enter (or the box's **Deny**). Claude gets your note with the denial and can change course. Escape or **Cancel** closes the box without answering.
 
-When Claude asks for several at once, the cards are answered in order.
+When several cards wait, they are answered in order: a later one can't be answered until you've answered the one above it.
+
+A subagent working in the background can ask too. Its card stays when Claude's turn ends, and you can send messages while it waits. The subagent goes on once you answer.
 
 A call you denied stays declined in the [transcript](transcripts.md#reading-a-session) once it is in the session log, with your note under it if you gave one.
 
@@ -248,6 +251,8 @@ Once Claude has your answers, the card moves up into the conversation, where Cla
 ### Cards nobody can answer
 
 A card still open is denied if you press **Stop**, end the chat or close the tab, and closed if Claude Code exits, so a turn never waits on a card nobody can answer.
+
+A background subagent's card is also denied if you switch to another permission mode. It closes by itself if the subagent is stopped.
 
 ### Decline prompts
 
