@@ -3954,6 +3954,12 @@ export class TranscriptPanels {
                 }
               },
               mode: isCopilotMode(mode) ? mode : DEFAULT_COPILOT_MODE,
+              onNoAssisted: () => {
+                // The tab's next chat must not start on it either.
+                if (tab.chatMode === 'assisted') {
+                  tab.chatMode = DEFAULT_COPILOT_MODE;
+                }
+              },
               // SA-334: the model picked in the tab, else the one the session was last set to; none is Default.
               model: chatModelFlag(tab),
               // SA-338: the level picked in the tab; never seeded from the log, so none is Default.

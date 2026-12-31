@@ -43,7 +43,8 @@ the `~/.copilot/logs/process-*.log` files the runs wrote, all deleted afterwards
   with a `permission.requested` event, **reads included**, even of a file in the session's folder (prompt mode allows those
   by rule). The chat answers with `session.permissions.handlePendingPermissionRequest` by the mode it is in at that moment
   (`permissionAnswer`). In Ask me, the default, it approves reads inside the folder and shows a card for everything else
-  (see "Approval cards"). In the other three: reads inside the folder always; writes inside the folder in Allow edits and
+  (see "Approval cards"). Assisted does the same, but lets Copilot CLI's judge answer first (see "Assisted"). In the other
+  three: reads inside the folder always; writes inside the folder in Allow edits and
   Allow all tools; shell commands whose `possiblePaths` are all inside the folder, MCP, custom tools and memory in Allow all
   tools. URLs, hooks, extensions, unknown kinds and anything with `managedApprovalRequired` are declined in all three, and
   so is a request to leave the sandbox, whatever its kind (see "The sandbox"). A mode change therefore applies to the next
@@ -193,9 +194,9 @@ that broke. So a build that prints often stops, and a quiet server does not.
 A Copilot CLI session has a permission mode of its own: `manual` (Manual Approval), `assisted` or `allow-all`. In
 `allow-all` the runtime asks the chat about no tool call, and in `assisted` a request comes with a model's advice on it. The
 permission button answers plain requests, so `followModeButton` has the session in `manual` before **every** message, new
-sessions included:
+sessions included (or in `assisted` while that is picked, see "Assisted"):
 
-1. `session.permissions.getMode { sessionId }`. On `manual`, done.
+1. `session.permissions.getMode { sessionId }`. On `manual`, done. On `assisted` with Assisted picked, done too.
 2. On anything else, or no answer: `session.permissions.clearResumeEscalation { sessionId }`, then `getMode` again.
 3. Still not `manual`: the message is not sent. It goes back to the box and the tab says why. The next one tries again.
 
@@ -427,7 +428,7 @@ resumed sessions and for skill folders the user added, with a stand-in model. It
 
 ### Approval cards (SA-390)
 
-In Ask me a `permission.requested` the mode does not answer itself becomes a card in the tab, the same card Claude Code's
+In Ask me and Assisted a `permission.requested` the mode does not answer itself becomes a card in the tab, the same card Claude Code's
 requests use (`PermissionPiece` with `copilot` set; its body is `src/copilotCard.ts`). A kind or a shape not known there
 shows as JSON, so nothing is approved unseen. The request shapes below come from the type files of the installed
 1.0.123 (1.0.116 has `fileEdits` and `approvedInteractively` too). "Seen" marks what 1.0.123 did with real requests, on
@@ -472,7 +473,10 @@ Windows: edits of an existing file (`test/fixtures/copilot-runtime/edit-rejected
   `\\wsl.localhost\…` or `\\wsl$\…`, where `Proj` and `proj` are two folders. `/mnt/c/…` in such a path keeps its case
   too, and the two host names do not match each other: either may decline a file that is inside, never approve one that
   is not. A drive letter mapped to WSL looks like any other drive, so there case is still ignored.
-- **Closing a card.** A mode picked while it waits answers it by that mode. Stop sends `session.abort`, then a bare
+- **Who answered** (SA-880) goes with it as `decisionContext` (`DECISION_CONTEXT`): Deny and Deny with note are labelled as a
+  person's, the judge's yes as the judge's, and anything the chat answers by itself has no label. **Allow has none either**,
+  see "Assisted".
+- **Closing a card.** A mode picked while it waits answers it by that mode, but Ask me and Assisted leave it. Stop sends `session.abort`, then a bare
   `reject`, also for a request that comes after it, in every mode. End chat rejects it with `ENDED_DENY_MESSAGE`, so the
   running turn can finish; a request after that is declined with `user-not-available`. A `permission.completed` for a waiting card closes it as
   answered elsewhere, or as no longer needed when its `result.kind` is `cancelled`. The end of a turn closes the main
@@ -501,7 +505,8 @@ Seen with 1.0.129, and the same answers and endings with 1.0.116 and 1.0.123, on
   The runtime drops the schema's `required` and limits. A field is a choice (`enum` with `enumNames`, or `oneOf`), check boxes
   (`array`), yes or no, a number or text; one of another type is shown as a text box.
 - **The answer** is `session.ui.handlePendingElicitation` with `accept` and the `content`. Fields can be left out, and text is
-  taken for any field, so each question can be skipped and a choice can have an answer of the user's own.
+  taken for any field, so each question can be skipped and a choice can have an answer of the user's own. An `accept` is
+  always the user's own Send answers, so it alone is labelled as a person's (`decisionContext`, SA-880).
 - **Skip** of the whole card is `cancel`. The model gets "User cancelled the request." and may end its turn, as it did in the
   one real turn that was skipped. `decline` says that nobody is available, and to work on alone.
 - **How a card ends.** Stop sends only `session.abort`, which closes the form: a `cancel` before it could let the model go on.
@@ -522,6 +527,76 @@ With a process per message there is no `ask_user`, so no card.
 `node scripts/check-copilot-questions.mjs` goes through all of this against a real `copilot`, with a stand-in model: each
 permission mode, Skip, Stop, End chat, a session opened again, the log, and `askUser: false`. `--real <model>` runs one short
 turn with a real model instead.
+
+### Assisted (SA-880)
+
+Copilot CLI's `assisted` mode has a model, the judge, look at each permission request. GitHub describes it in
+[Allowing safe commands](https://docs.github.com/en/copilot/concepts/customizations/allowing-safe-commands) and, for a run with
+nobody there, in [Autopilot](https://docs.github.com/en/copilot/how-tos/copilot-cli/use-copilot-cli/use-autopilot-mode). They say
+1.0.104 or later; a chat needs **1.0.129**, the first whose requests carry `approvalPolicy`. What follows was seen with 1.0.129
+on Windows, with a stand-in judge unless it says otherwise.
+
+In a chat the runtime does nothing on the judge's word. It sends `permission.requested` as always, with the verdict
+(`assistedApprovalAssessment`) and whether that may be used (`approvalPolicy.canAcceptAssistedApproval`):
+
+| Case | Assessment | May be used |
+|---|---|---|
+| Yes | `completed`, `approve`, sometimes a `rationale` | **true** |
+| No | `completed`, `requireApproval`, with the `rationale` | false |
+| Unclear answer | `failed`, `parse_error` | false |
+| Empty answer | `failed`, `empty_response`, after a second try | false |
+| No answer | `failed`, `timeout`, after 45 s | false |
+| Model error | `failed`, `model_error`, after 15 s of retries on a 500 | false |
+| Leaving the sandbox | `excluded`, `sandbox-bypass`, judge not called | false |
+| Policy wants a person | `excluded`, `managed-approval-required`, judge not called | false |
+| Asked before Assisted was on | `not-run`, `inactive` | false |
+
+- **What the chat does** (`answerPermission`): reads inside the folder and what Allow for this session covers are approved,
+  whatever the judge says. Then `judgeAllows`: `canAcceptAssistedApproval` must be exactly `true`. Everything else is a card,
+  with `judgeText` saying why.
+- **`hostAutoApprovalAllowed` is not an approval.** It is `true` for a no as well.
+- **A hook's question** (`kind: "hook"`) is judged too, and a yes to it comes as usable. It is a card all the same: whoever
+  wrote the hook wants a person asked.
+- **Only the button at that moment counts.** A yes that arrives after Ask me was picked is a card. Copilot CLI doesn't ask
+  again about a card that waits, so picking Assisted leaves it.
+- **Allow is not labelled as a person's.** With `decisionContext.source: "human_response"` on an approval, the runtime
+  approves the same file edit (same path, same text) by itself from then on in Assisted, with no request, also when the judge
+  says no or can't be reached. The other fields of the label make no difference. An edit with another text or path is asked
+  about, and so was the same shell command. With no label, or the judge's, it asks each time. A labelled Deny has no such
+  effect. The cost: the judge is shown an Allow as `unknown`.
+- **Reads inside the folder** would each be a paid review. `session.permissions.configure { hostPolicyPreCheck: { enabled:
+  true, policyRevision } }` has the runtime send the client a `hostPolicy.preCheck` request first. `preCheckAnswer` says
+  `approve` to such a read, and `defer` to anything else. 1.0.116 and 1.0.123 take the call too.
+- **Runs with no request:** commands Copilot CLI knows only read, such as `Get-Date`, as in `manual`.
+- **A path outside** gives two requests for one call and one review. A no gives two cards (SA-696).
+- **Cost.** Reviews are not in the session's usage records or total. GitHub says about 0.1 AI credits or less each. In one
+  real turn they took 0.3 to 3.4 s.
+
+**Turning it on and off** (`syncAssisted`, one change at a time):
+
+- `session.permissions.setMode { mode: "assisted" }` is the last step before the message, or goes at once for a pick during a
+  turn. Unlike the clearing call it writes `session.permissions_changed`, so the terminal has the session in Assisted too.
+- Picking another mode, ending the chat or closing the tab sets `manual`, which writes a record. It has to be the first
+  change: `setMode` writes nothing for a mode the session is in already, so clearing first would leave Assisted in the log.
+- A session in Allow All in the terminal goes back to `manual` as well: something still running in the background could
+  otherwise run unasked. The tab says so (`terminalModeLost`).
+- A session in Assisted in the terminal is left in it, and only cleared on leaving, so nothing is written.
+- When VS Code is killed the log keeps Assisted.
+
+**Where it can't be had:**
+
+- Policy (`permissions.disableAssistedPermissionsMode`; the user's own `settings.json` doesn't count): `setMode` answers
+  `success: false`. So the chat goes to Ask me and the tab says why, as when `getMode` doesn't say `assisted` afterwards.
+- Before 1.0.129 there is no `approvalPolicy`: the first request is a card, in Ask me, and the tab says what it needs.
+- With a process per message the chat goes to Read only, as from Ask me.
+
+`defaultPermissionMode: "assisted"` does nothing for a chat.
+
+`node scripts/check-copilot-permissions.mjs --assisted` goes through all of this against a real `copilot` with a stand-in judge,
+but for leaving the sandbox, a request a policy keeps for a person, and versions before 1.0.129. It costs nothing.
+
+**Not checked:** a no from the real judge, a real organization's policy, an MCP server's requests, whether an edit allowed in the
+terminal runs again unasked here in Assisted, and macOS and Linux.
 
 ## One process per message (the fallback)
 
@@ -1408,8 +1483,8 @@ own model is Auto. Continue in terminal does not pass the level (SA-388).
 ## Permissions
 
 This section is the per-message fallback; the long-lived chat answers each request instead (see "Long-lived chat"),
-mapping the same three modes and adding Ask me. Ask me cannot work here, so a chat that falls back in it goes to Read
-only and says so. In prompt mode Copilot CLI cannot ask. A tool call no rule allows is declined at once: the log records
+mapping the same three modes and adding Ask me and Assisted. Those two cannot work here, so a chat that falls back in one
+goes to Read only and says so. In prompt mode Copilot CLI cannot ask. A tool call no rule allows is declined at once: the log records
 `permission.requested`, then `permission.completed` with `"kind": "denied-no-approval-rule-and-could-not-request-from-user"`
 (neither is on stdout), and stdout has `tool.execution_complete` with `success: false` and `error.code: "denied"`. The
 model carries on without it.

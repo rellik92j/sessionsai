@@ -21,12 +21,19 @@ import { BackgroundTask, endedWithStopText, leftRunningText, runningTasks } from
 import { GROUP_KILL_GRACE_MS, processRunning } from './copilotProcess';
 import { isAgentMessage, isHiddenSkillMessage, refusesModel } from './copilotCliParser';
 import { ASKS_USER, COPILOT_ASK_TOOL, CopilotForm, copilotForm, formReply, FormReply } from './copilotQuestions';
+import { judgeText } from './copilotCard';
 import {
+  AnsweredBy,
+  asksOnCard,
   CopilotRuntime,
+  DECISION_CONTEXT,
+  judgeAllows,
   outsidePath,
   PermissionAnswer,
   permissionAnswer,
   PermissionAsk,
+  PRE_CHECK_REVISION,
+  preCheckAnswer,
   RUNTIME_ARGS,
   sessionApproval,
   TESTED_PROTOCOL_VERSIONS,
@@ -56,11 +63,12 @@ import { copilotFiles } from './proposedEdit';
  *   ask    reading and searching in the session's folder runs, and anything else asks the user on a card (SA-390). Only
  *          the long-lived runtime can ask. A process per message declines a request with no rule at once
  *          ("denied-no-approval-rule-and-could-not-request-from-user"), so a chat that falls back to it goes to read.
+ *   assisted  as ask, but Copilot CLI has a model judge each request first, and one it approves runs with no card (SA-880)
  *   read   nothing granted: reading and searching in the session's folder still runs, edits and commands are declined
  *   edits  --allow-tool=write: file edits run as well; shell commands are still declined
  *   all    --allow-all-tools: everything runs without asking, shell commands included (paths stay limited to the folder)
  */
-export const COPILOT_MODES = ['ask', 'read', 'edits', 'all'] as const;
+export const COPILOT_MODES = ['ask', 'assisted', 'read', 'edits', 'all'] as const;
 export type CopilotMode = (typeof COPILOT_MODES)[number];
 
 export const isCopilotMode = (v: unknown): v is CopilotMode => typeof v === 'string' && (COPILOT_MODES as readonly string[]).includes(v);
@@ -68,7 +76,7 @@ export const isCopilotMode = (v: unknown): v is CopilotMode => typeof v === 'str
 /** Ask me (SA-390), as Claude Code's own default is; SA-396 is to make it follow a setting. */
 export const DEFAULT_COPILOT_MODE: CopilotMode = 'ask';
 
-/** The tool allowances a mode passes to a process per message. Ask me grants nothing, as read only does. */
+/** The tool allowances a mode passes to a process per message. Ask me and Assisted grant nothing, as read only does. */
 export function copilotModeArgs(mode: CopilotMode): string[] {
   return mode === 'all' ? ['--allow-all-tools'] : mode === 'edits' ? ['--allow-tool=write'] : [];
 }
@@ -466,21 +474,32 @@ export function unsafeCopilotSessionId(sessionId: string): string | undefined {
   );
 }
 
-/** What the tab says when Ask me cannot work, since the chat runs a process per message, which has no way to ask. */
-const NO_ASKING = "Copilot CLI can't ask for approval that way: Ask me is not available, and this chat is in Read only.";
+/** What the tab says when `mode` cannot work, since the chat runs a process per message, which has no way to ask. */
+const noAsking = (mode: CopilotMode): string =>
+  `Copilot CLI can't ask for approval that way: ${mode === 'assisted' ? 'Assisted' : 'Ask me'} is not available, and this chat is in Read only.`;
 /** What a session that stays as it was opened has of the user's and the repository's (openRuntimeSession). */
 const OWN_ONLY = 'so this chat has only your own skills and custom agents.';
 /** The permission mode in which Copilot CLI asks about each tool call, so that the permission button answers it. */
 const ASKING_MODE = 'manual';
+/** The one in which it has a model judge each of them first, and still asks. */
+const ASSISTED_MODE = 'assisted';
 /** Its other modes, as its terminal names them. */
 const TERMINAL_MODES: Record<string, string> = { 'allow-all': 'Allow All', assisted: 'Assisted' };
 /** `mode` is undefined when Copilot CLI didn't say which one the session was in before it was cleared. */
+const inTerminal = (mode: string | undefined): string =>
+  `In the terminal, this session ${mode ? `runs with ${TERMINAL_MODES[mode] ?? 'its own'} permissions` : 'may run with permissions of its own'}.`;
 const terminalModeNote = (mode: string | undefined): string =>
-  `In the terminal, this session ${mode ? `runs with ${TERMINAL_MODES[mode] ?? 'its own'} permissions` : 'may run with permissions of its own'}. Here, the permission button decides what Copilot asks you. The terminal keeps its setting.`;
+  `${inTerminal(mode)} Here, the permission button decides what Copilot asks you. The terminal keeps its setting.`;
+/** The same once Assisted has been used here, which the session's log keeps: the terminal's own mode is not put back. */
+const terminalModeLost = (mode: string | undefined): string =>
+  `${inTerminal(mode)} Using Assisted here changes that: once you pick another mode or end this chat, the session asks about everything there too, until you change it with /permissions.`;
+const ASSISTED_REFUSED =
+  "Copilot CLI didn't turn on Assisted permissions for this session. Your organization's policy may not allow them. This chat is in Ask me instead.";
+const ASSISTED_TOO_OLD = 'Assisted needs Copilot CLI 1.0.129 or later. This chat is in Ask me instead.';
 const NOT_SWITCHED =
   "Copilot CLI didn't switch this session to the permission button's setting, so your message wasn't sent. " +
   'Type /permissions manual in the session in a terminal, or update Copilot CLI, then send it again.';
-const NO_ASKING_PICKED = `Each message of this chat runs in a Copilot CLI process of its own. ${NO_ASKING}`;
+const noAskingPicked = (mode: CopilotMode): string => `Each message of this chat runs in a Copilot CLI process of its own. ${noAsking(mode)}`;
 
 export const COPILOT_EXECUTABLE: ExecutableSpec = {
   base: 'copilot',
@@ -500,7 +519,7 @@ export const COPILOT_EXECUTABLE: ExecutableSpec = {
 function declinedText(tool: string, mode: CopilotMode, asks: boolean): string {
   if (asks) {
     const why =
-      mode === 'ask'
+      asksOnCard(mode)
         ? 'Copilot CLI asked in a way the chat could not show on a card.'
         : mode === 'read'
           ? 'Read only does not allow it. "Ask me" asks you first; "Allow edits" lets file edits run; "Allow all tools" lets commands run too. A change applies from the next tool call.'
@@ -1019,6 +1038,8 @@ export interface CopilotChatOptions {
    * without an answer. Without it nobody is asked, and such a folder stays untrusted.
    */
   askTrust?: (folder: string) => Promise<TrustAnswer | undefined>;
+  /** Assisted can't be had here: the chat is in Ask me now, and the tab's next chat should start there too. */
+  onNoAssisted?: () => void;
   /** `folder` was added to Copilot CLI's own list of trusted folders, as the user answered. */
   onRemembered?: (folder: string) => void;
   /**
@@ -1288,9 +1309,22 @@ export class CopilotChat implements SessionChat {
     skillFolders: readonly string[];
     sandbox?: SandboxConfig;
     wanted?: WantedSandbox;
+    /** The mode a resume in the terminal brings back, but for wroteAssisted: `unknown` when Copilot CLI didn't say. */
+    ownMode?: string;
+    /** This chat has put it in Assisted, or may have (syncAssisted). */
+    assisted?: boolean;
   };
+  /**
+   * The log says Assisted because this chat did, over another mode: `manual` has to go back (leaveAssisted). Kept past a
+   * runtime that exited, as the session comes back in Assisted then.
+   */
+  private wroteAssisted = false;
+  /** The change to or from Assisted under way, and the ones after it (syncAssisted). */
+  private syncing: Promise<void> = Promise.resolve();
   /** The tab has said that the session's mode in the terminal is not the one here (followModeButton). */
   private modeNoted = false;
+  /** The same of a mode the terminal does not get back (terminalModeLost). */
+  private modeLostNoted = false;
   /** The sandbox the user's settings have turned on and this chat's last message ran in, also in an earlier process. */
   private sandbox?: SandboxConfig;
   /** What the tab last said of the sandbox, and of a change to it that waits (followSandbox). */
@@ -1467,7 +1501,7 @@ export class CopilotChat implements SessionChat {
     }
     const session = card.copilot?.session;
     if (!allow) {
-      this.replyCard(card, { kind: 'reject', feedback: COPILOT_DENY_FEEDBACK });
+      this.replyCard(card, { kind: 'reject', feedback: COPILOT_DENY_FEEDBACK }, {}, 'person');
     } else if (session && (scope === 'session' || scope === true)) {
       session.keys.forEach((k) => this.sessionAllowed.add(k));
       this.replyCard(card, { kind: 'approve-once', approvedInteractively: true }, { forSession: true });
@@ -1493,7 +1527,7 @@ export class CopilotChat implements SessionChat {
       return false;
     }
     const text = typeof note === 'string' ? note.trim().slice(0, MAX_DENY_NOTE_CHARS) : '';
-    this.replyCard(card, { kind: 'reject', feedback: text || COPILOT_DENY_FEEDBACK }, text ? { note: text } : {});
+    this.replyCard(card, { kind: 'reject', feedback: text || COPILOT_DENY_FEEDBACK }, text ? { note: text } : {}, 'person');
     this.opts.onChange();
     return true;
   }
@@ -1527,9 +1561,11 @@ export class CopilotChat implements SessionChat {
     }
   }
 
+  /** Only a filled in form is an answer of the user's: the chat never sends one by itself. */
   private sendFormResult(proc: RuntimeProc, sessionId: string, requestId: string, result: FormResult): void {
     this.opts.log(`Question: ${result.action}`);
-    proc.rt.request('session.ui.handlePendingElicitation', { sessionId, requestId, result }).then(
+    const by = result.action === 'accept' ? { decisionContext: DECISION_CONTEXT.person } : {};
+    proc.rt.request('session.ui.handlePendingElicitation', { sessionId, requestId, result, ...by }).then(
       (reply) => {
         if (obj(reply)?.success !== true) {
           this.opts.log('Question: it was over before the answer came.');
@@ -1539,20 +1575,24 @@ export class CopilotChat implements SessionChat {
     );
   }
 
-  /** Answers a card's request and settles the card. A runtime that has gone since it asked is told nothing. */
-  private replyCard(card: PermissionPiece, answer: PermissionAnswer, extra: Partial<PermissionPiece> = {}): void {
+  /**
+   * Answers a card's request and settles the card. A runtime that has gone since it asked is told nothing. `by` is only
+   * given for the user's own Deny on this card: an Allow goes without it (AnsweredBy).
+   */
+  private replyCard(card: PermissionPiece, answer: PermissionAnswer, extra: Partial<PermissionPiece> = {}, by?: 'person'): void {
     const asked = this.asked.get(card.requestId);
     this.asked.delete(card.requestId);
     this.live.settleCard(card, answer.kind === 'approve-once', extra);
     if (asked && this.proc === asked.proc) {
-      this.sendAnswer(asked.proc, asked.sessionId, card.requestId, asked.ask, answer);
+      this.sendAnswer(asked.proc, asked.sessionId, card.requestId, asked.ask, answer, by);
     }
   }
 
-  private sendAnswer(proc: RuntimeProc, sessionId: string, requestId: string, ask: PermissionAsk, answer: PermissionAnswer): void {
-    this.opts.log(`Permission ${String(ask.kind)} (${this.mode}): ${answer.kind}`);
+  private sendAnswer(proc: RuntimeProc, sessionId: string, requestId: string, ask: PermissionAsk, answer: PermissionAnswer, by?: AnsweredBy): void {
+    this.opts.log(`Permission ${String(ask.kind)} (${this.mode}): ${answer.kind}${by === 'judge' ? ", by Copilot CLI's check" : ''}`);
+    const context = by ? { decisionContext: DECISION_CONTEXT[by] } : {};
     proc.rt
-      .request('session.permissions.handlePendingPermissionRequest', { sessionId, requestId, result: wireAnswer(ask.kind, answer) })
+      .request('session.permissions.handlePendingPermissionRequest', { sessionId, requestId, result: wireAnswer(ask.kind, answer), ...context })
       .catch((err: Error) => this.opts.log(`Permission answer: ${err.message}`));
   }
 
@@ -1620,18 +1660,20 @@ export class CopilotChat implements SessionChat {
 
   /**
    * With a process per message, applies from the next message: each turn is a new process with its own allowances.
-   * There Ask me cannot work, so picking it goes to read only and says so. With the runtime, applies at once: the chat
-   * answers each permission request by the mode it is in then, the cards still waiting included, and what "Allow for
-   * this session" allowed ends, as on a Claude Code card. A question is no permission: its card waits on.
+   * There Ask me and Assisted cannot work, so picking one goes to read only and says so. With the runtime, applies at once:
+   * the chat answers each permission request by the mode it is in then, and what "Allow for this session" allowed ends, as
+   * on a Claude Code card. The cards still waiting are answered too, but not by Ask me or Assisted: Copilot CLI has its
+   * judge look at a request only as it comes. A question is no permission: its card waits on.
    */
   setMode(mode: string): void {
     if (!isCopilotMode(mode)) {
       return;
     }
-    if (mode === 'ask' && this.perMessage) {
+    if (asksOnCard(mode) && this.perMessage) {
       this.mode = 'read';
-      if (!this.live.pieces.some((p) => p.kind === 'notice' && p.text === NO_ASKING_PICKED)) {
-        this.live.notice(NO_ASKING_PICKED, 'info');
+      const text = noAskingPicked(mode);
+      if (!this.live.pieces.some((p) => p.kind === 'notice' && p.text === text)) {
+        this.live.notice(text, 'info');
       }
       this.opts.onChange();
       return;
@@ -1643,12 +1685,16 @@ export class CopilotChat implements SessionChat {
     this.sessionAllowed.clear();
     if (this.useRuntime) {
       this.live.mode = mode;
-      for (const card of mode === 'ask' ? [] : this.live.pendingPermissions()) {
+      for (const card of asksOnCard(mode) ? [] : this.live.pendingPermissions()) {
         const asked = this.asked.get(card.requestId);
         const answer = asked && permissionAnswer(mode, asked.ask, (p) => isInFolder(asked.proc.cwd, p));
         if (answer && answer !== 'ask' && card.copilot) {
           this.replyCard(card, answer, { copilot: { ...card.copilot, byMode: mode } });
         }
+      }
+      // A turn being set up does this itself, just before its message goes.
+      if (!this.busy || this.rtSent) {
+        void this.syncAssisted();
       }
     }
     this.opts.onChange();
@@ -1697,6 +1743,9 @@ export class CopilotChat implements SessionChat {
         this.stopTurn();
       } else if (this.proc && !this.busy) {
         this.closeRuntime(this.proc);
+      } else {
+        // A turn that still runs needs no more reviews: nobody is left for the judge to spare a question.
+        void this.syncAssisted();
       }
       this.opts.onChange();
     }
@@ -2310,6 +2359,7 @@ export class CopilotChat implements SessionChat {
           this.onRuntimeEvent(sessionId, event);
         }
       },
+      onRequest: (method, params) => (method === 'hostPolicy.preCheck' ? this.preCheck(proc, params) : undefined),
       log: this.opts.log,
     });
     const proc: RuntimeProc = {
@@ -2397,11 +2447,11 @@ export class CopilotChat implements SessionChat {
     }
     const tail = this.tail.length ? ` ${this.tail.join(' ')}` : '';
     this.tail = [];
-    const asking = this.mode === 'ask';
+    const asking = asksOnCard(this.mode) ? ` ${noAsking(this.mode)}` : '';
     if (asking) {
       this.mode = 'read';
     }
-    const text = `${reason}, so each message runs in a Copilot CLI process of its own.${asking ? ` ${NO_ASKING}` : ''}`;
+    const text = `${reason}, so each message runs in a Copilot CLI process of its own.${asking}`;
     this.opts.log(`${text}${tail}`);
     this.live.notice(text, 'info');
     this.opts.onChange();
@@ -2436,8 +2486,8 @@ export class CopilotChat implements SessionChat {
   /**
    * One turn on the runtime: the session opened (resumed, or for a new session's tab created) if this process has not
    * yet, Copilot CLI asking the chat about each tool call, the sandbox as the user's settings have it, the folder's trust,
-   * the picked model and effort set if they changed, then `session.send`. The turn goes on until `assistant.idle`
-   * (onMainIdle).
+   * the picked model and effort set if they changed, Assisted if that is picked, then `session.send`. The turn goes on until
+   * `assistant.idle` (onMainIdle).
    */
   private async runtimeTurn(proc: RuntimeProc, text: string): Promise<void> {
     const turn = this.turns;
@@ -2453,6 +2503,9 @@ export class CopilotChat implements SessionChat {
       }
       if (current() && !this.stopping) {
         await this.setRuntimeModel(proc, sessionId);
+      }
+      if (current() && !this.stopping) {
+        await this.syncAssisted();
       }
       if (!current()) {
         return;
@@ -2565,24 +2618,37 @@ export class CopilotChat implements SessionChat {
    * Has Copilot CLI ask about each tool call, so that the permission button decides. A session keeps the permission mode
    * it was given in a terminal, and a resume brings it back. It is cleared for the session as it is open here, which
    * writes nothing to the log, so the terminal keeps it. Checked before every message, and before followFolderTrust,
-   * which can start the repository's servers and hooks. The message is sent only once the runtime says `manual`.
+   * which can start the repository's servers and hooks. The message is sent only once the runtime says `manual`, or
+   * `assisted` while that is picked, whoever put the session in it: it asks the chat about each call too.
    */
   private async followModeButton(proc: RuntimeProc, sessionId: string): Promise<void> {
-    const request = async (name: string): Promise<Record<string, unknown> | undefined> => {
-      try {
-        return obj(await this.requestWithin(proc, `session.permissions.${name}`, { sessionId }, MODE_WAIT_MS));
-      } catch (err) {
-        this.opts.log(`Permission mode: ${err instanceof Error ? err.message : String(err)}`);
-        return undefined;
-      }
-    };
-    const modeNow = async () => str((await request('getMode'))?.mode);
-    const found = await modeNow();
-    if (found === ASKING_MODE || this.stopping) {
+    // A pick just before the message may still be on its way.
+    await this.syncing;
+    const session = this.rtSession;
+    const found = await this.modeNow(proc, sessionId);
+    if (!session || this.rtSession !== session) {
       return;
     }
-    await request('clearResumeEscalation');
-    const now = this.stopping ? undefined : await modeNow();
+    // One this chat left in Assisted, in a runtime that has exited since, was not the session's own.
+    this.wroteAssisted &&= found === ASSISTED_MODE || found === undefined;
+    const ours = !!session.assisted || this.wroteAssisted;
+    session.ownMode = ours || found === ASKING_MODE ? (session.ownMode ?? ASKING_MODE) : (found ?? 'unknown');
+    if (found === ASKING_MODE) {
+      session.assisted = false;
+      return;
+    }
+    if (this.stopping) {
+      return;
+    }
+    if (found === ASSISTED_MODE && this.mode === 'assisted') {
+      if (!session.assisted) {
+        session.assisted = true;
+        await this.skipFolderReads(proc, sessionId);
+      }
+      return;
+    }
+    await this.leaveAssisted(proc, sessionId);
+    const now = this.stopping ? undefined : await this.modeNow(proc, sessionId);
     if (this.stopping) {
       return;
     }
@@ -2590,11 +2656,128 @@ export class CopilotChat implements SessionChat {
     if (now !== ASKING_MODE) {
       throw new NotSent(NOT_SWITCHED);
     }
-    if (!this.modeNoted) {
+    session.assisted = false;
+    this.noteTerminalMode(session.ownMode);
+  }
+
+  /**
+   * Says once that the session has a mode of its own in the terminal, which it keeps. Not with Assisted picked: what the
+   * terminal gets then is only known once it is on (enterAssisted).
+   */
+  private noteTerminalMode(own: string | undefined): void {
+    if (this.mode !== 'assisted' && !this.modeNoted && own !== undefined && own !== ASKING_MODE) {
       this.modeNoted = true;
-      this.live.notice(terminalModeNote(found), 'info');
+      this.live.notice(terminalModeNote(own === 'unknown' ? undefined : own), 'info');
       this.opts.onChange();
     }
+  }
+
+  /** A request about the session's permission mode; undefined, and logged, when it fails. */
+  private async modeRequest(proc: RuntimeProc, sessionId: string, name: string, params: Record<string, unknown> = {}): Promise<Record<string, unknown> | undefined> {
+    try {
+      return obj(await this.requestWithin(proc, `session.permissions.${name}`, { sessionId, ...params }, MODE_WAIT_MS));
+    } catch (err) {
+      this.opts.log(`Permission mode: ${err instanceof Error ? err.message : String(err)}`);
+      return undefined;
+    }
+  }
+
+  private async modeNow(proc: RuntimeProc, sessionId: string): Promise<string | undefined> {
+    return str((await this.modeRequest(proc, sessionId, 'getMode'))?.mode);
+  }
+
+  /**
+   * Has the open session in Copilot CLI's Assisted mode while that is picked, and out of it otherwise, also once the chat
+   * has ended. One change at a time, each by what is picked when its turn comes. Whatever the session is in, the chat
+   * answers by its own mode (answerPermission), so nothing depends on how fast this goes.
+   */
+  private syncAssisted(): Promise<void> {
+    const proc = this.proc;
+    const session = this.rtSession;
+    if (proc && session) {
+      this.syncing = this.syncing.then(async () => {
+        const wanted = () => this.mode === 'assisted' && !this.disposed;
+        if (this.rtSession !== session || wanted() === !!session.assisted) {
+          return;
+        }
+        if (!session.assisted) {
+          await this.enterAssisted(proc, session);
+        }
+        if (session.assisted && !wanted()) {
+          await this.leaveAssisted(proc, session.id);
+          // One the terminal has in Assisted stays so there.
+          if (!session.assisted && !this.disposed) {
+            this.noteTerminalMode(session.ownMode);
+          }
+        }
+      });
+    }
+    return this.syncing;
+  }
+
+  /**
+   * `setMode` writes to the session's log, so the terminal gets the session in Assisted too, until leaveAssisted. Refused
+   * by policy, or not in Assisted afterwards, the chat goes to Ask me.
+   */
+  private async enterAssisted(proc: RuntimeProc, session: NonNullable<CopilotChat['rtSession']>): Promise<void> {
+    await this.skipFolderReads(proc, session.id);
+    const reply = await this.modeRequest(proc, session.id, 'setMode', { mode: ASSISTED_MODE });
+    if (reply?.success !== false) {
+      session.assisted = true;
+      this.wroteAssisted ||= session.ownMode !== ASSISTED_MODE;
+    }
+    const now = reply?.success === true ? await this.modeNow(proc, session.id) : undefined;
+    this.opts.log(`Permission mode: Assisted ${now === ASSISTED_MODE ? 'is on' : 'was not turned on'}.`);
+    if (this.rtSession !== session) {
+      return;
+    }
+    if (now !== ASSISTED_MODE) {
+      this.noAssisted(ASSISTED_REFUSED);
+      if (!session.assisted) {
+        this.noteTerminalMode(session.ownMode);
+      }
+    } else if (this.wroteAssisted && session.ownMode !== ASKING_MODE && !this.modeLostNoted) {
+      this.modeLostNoted = true;
+      this.live.notice(terminalModeLost(session.ownMode === 'unknown' ? undefined : session.ownMode), 'info');
+      this.opts.onChange();
+    }
+  }
+
+  /**
+   * Has the session ask about everything again. One this chat put in Assisted gets `manual` in its log too, so that the
+   * terminal doesn't find it in Assisted. That has to be the first change: from `manual`, the runtime writes nothing. One
+   * that was in Assisted or Allow All before is only cleared, which writes nothing.
+   */
+  private async leaveAssisted(proc: RuntimeProc, sessionId: string): Promise<void> {
+    const session = this.rtSession;
+    const reply = await (this.wroteAssisted ? this.modeRequest(proc, sessionId, 'setMode', { mode: ASKING_MODE }) : this.modeRequest(proc, sessionId, 'clearResumeEscalation'));
+    if (reply?.success === true && session) {
+      session.assisted = false;
+      if (this.wroteAssisted) {
+        this.wroteAssisted = false;
+        session.ownMode = ASKING_MODE;
+      }
+    }
+  }
+
+  /** Has the judge not look at what the chat approves anyway (preCheck). A runtime without it goes on: it only saves reviews. */
+  private async skipFolderReads(proc: RuntimeProc, sessionId: string): Promise<void> {
+    await this.modeRequest(proc, sessionId, 'configure', { hostPolicyPreCheck: { enabled: true, policyRevision: PRE_CHECK_REVISION } });
+  }
+
+  /** Assisted can't be had, for the reason `why`: the chat asks the user instead, as if Ask me had been picked. */
+  private noAssisted(why: string): void {
+    if (this.mode === 'assisted') {
+      this.live.notice(why, 'info');
+      this.setMode('ask');
+      this.opts.onNoAssisted?.();
+    }
+  }
+
+  /** The runtime asks, before it has its judge look at a request, whether the chat approves it anyway (preCheckAnswer). */
+  private preCheck(proc: RuntimeProc, params: unknown): unknown {
+    const mine = this.proc === proc && !this.stopping && !proc.closing && !!this.rtSession && obj(params)?.sessionId === this.rtSession.id;
+    return preCheckAnswer(params, (p) => mine && isInFolder(proc.cwd, p));
   }
 
   /** The user's Copilot CLI settings, read again (copilotTrust.userSettings). */
@@ -3184,8 +3367,10 @@ export class CopilotChat implements SessionChat {
 
   /**
    * Answers a permission request by the mode the chat is in now (permissionAnswer). In Ask me the user answers it, on a
-   * card (SA-390), unless "Allow for this session" covers it. Nobody is there to answer once the chat has ended, so it
-   * is declined then. One that arrives while the turn is being stopped is rejected with it, in every mode.
+   * card (SA-390), unless "Allow for this session" covers it. So it is in Assisted, unless Copilot CLI says that its
+   * judge's yes may be used (judgeAllows), which it never may for a hook's question. Nobody is there to answer once the
+   * chat has ended, so it is declined then. One that arrives while the turn is being stopped is rejected with it, in
+   * every mode.
    */
   private answerPermission(sessionId: string | undefined, data: Record<string, unknown> | undefined, subagent: boolean): void {
     const requestId = str(data?.requestId);
@@ -3203,7 +3388,7 @@ export class CopilotChat implements SessionChat {
     const answer = permissionAnswer(this.mode, ask, inFolder);
     if (answer !== 'ask') {
       reply(answer);
-      if (this.mode !== 'ask' && asksToLeave(ask)) {
+      if (!asksOnCard(this.mode) && asksToLeave(ask)) {
         this.live.noteKeptIn(ask);
         this.opts.onChange();
       }
@@ -3218,8 +3403,23 @@ export class CopilotChat implements SessionChat {
       reply({ kind: 'approve-once' });
       return;
     }
+    if (this.mode === 'assisted' && !obj(data?.approvalPolicy)) {
+      // Copilot CLI before 1.0.129 has the judge, but not its own word on whether the yes may be used.
+      this.noAssisted(ASSISTED_TOO_OLD);
+    }
+    if (this.mode === 'assisted' && judgeAllows(data)) {
+      this.sendAnswer(proc, sessionId, requestId, ask, { kind: 'approve-once' }, 'judge');
+      return;
+    }
     const files = copilotFiles(ask);
-    const card: CopilotCard = { kind: String(ask.kind), ...(session ? { session } : {}), ...(files ? { files } : {}), ...(subagent ? { subagent } : {}) };
+    const judge = this.mode === 'assisted' ? judgeText(data?.assistedApprovalAssessment, ask.kind) : undefined;
+    const card: CopilotCard = {
+      kind: String(ask.kind),
+      ...(session ? { session } : {}),
+      ...(files ? { files } : {}),
+      ...(subagent ? { subagent } : {}),
+      ...(judge ? { judge } : {}),
+    };
     if (this.live.addCard(requestId, ask, card, outsidePath(ask, inFolder))) {
       this.asked.set(requestId, { proc, sessionId, ask });
       this.opts.log(`Permission ${String(ask.kind)} (${this.mode}): asking the user`);
@@ -3317,6 +3517,7 @@ export class CopilotChat implements SessionChat {
       // would (resuming it would keep a refused model as its own, SA-357).
       const dropped = this.rtSession.id;
       this.rtSession = undefined;
+      this.wroteAssisted = false;
       this.proc?.rt.request('session.detach', { sessionId: dropped }).catch(() => undefined);
     }
     if (failed && !this.ownTurn) {
@@ -3456,7 +3657,8 @@ export class CopilotChat implements SessionChat {
     if (proc.exited) {
       return;
     }
-    void (sessionId ? proc.rt.request('session.detach', { sessionId }) : Promise.resolve())
+    void this.syncAssisted()
+      .then(() => (sessionId ? proc.rt.request('session.detach', { sessionId }) : undefined))
       .catch(() => undefined)
       .then(() => {
         const shutdown = proc.rt.request('runtime.shutdown', {});

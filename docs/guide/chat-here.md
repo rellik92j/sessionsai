@@ -500,7 +500,7 @@ You are asked once per folder. Other Copilot CLI chats on that folder use the sa
 
 ### When the long-lived mode can't be used
 
-If your Copilot CLI speaks a version of its long-lived mode that SessionsAI hasn't been tested with, or that mode doesn't start, the tab says so once and the chat carries on the way older versions of SessionsAI ran it: each message runs one `copilot --resume=<id> --output-format json` process of its own, with your message on its standard input. Everything below works the same, with five exceptions. Chat here can't ask you about a folder, so Copilot CLI's own rules for one you haven't trusted apply. Copilot CLI has no way to ask you for approval then, so **Ask me** is not available: the chat goes to **Read only**, and the tab says so. Copilot's questions come in its reply, not on a card. A change of permission mode applies from the next message. And between turns no process holds the session, so Resume works without ending anything.
+If your Copilot CLI speaks a version of its long-lived mode that SessionsAI hasn't been tested with, or that mode doesn't start, the tab says so once and the chat carries on the way older versions of SessionsAI ran it: each message runs one `copilot --resume=<id> --output-format json` process of its own, with your message on its standard input. Everything below works the same, with five exceptions. Chat here can't ask you about a folder, so Copilot CLI's own rules for one you haven't trusted apply. Copilot CLI has no way to ask you for approval then, so **Ask me** and **Assisted** are not available: the chat goes to **Read only**, and the tab says so. Copilot's questions come in its reply, not on a card. A change of permission mode applies from the next message. And between turns no process holds the session, so Resume works without ending anything.
 
 Images can't be sent to a Copilot CLI session from here: pasting or dropping one shows a note in the box, and only Claude Code sessions take them.
 
@@ -511,22 +511,23 @@ Images can't be sent to a Copilot CLI session from here: pasting or dropping one
 The permission button in the message box picks what Copilot may do, and whether it asks you first:
 
 - **Ask me** (the default): reading and searching files in the session's folder runs. Anything else, such as a file edit, a shell command, a web address, an MCP tool or a file outside the folder, shows a card for you to answer.
+- **Assisted**: as **Ask me**, but a model checks each request first, and what it judges safe runs without a card. See [Assisted](#assisted) before you use it.
 - **Read only**: reading and searching files in the session's folder, nothing else.
 - **Allow edits** (as `--allow-tool=write`): file edits in the session's folder too, still no shell commands.
 - **Allow all tools** (as `--allow-all-tools`): shell commands too; paths stay limited to the session's folder.
 
-Only **Ask me** asks for your permission. In the other three, a tool call the mode does not allow is declined, with a note in the tab naming the mode that would let it run, and Copilot carries on without it. A change applies at once, to the next tool call, even while Copilot is replying. Permission cards that are waiting when you pick another mode are answered by that mode.
+Only **Ask me** and **Assisted** ask for your permission. In the other three, a tool call the mode does not allow is declined, with a note in the tab naming the mode that would let it run, and Copilot carries on without it. A change applies at once, to the next tool call, even while Copilot is replying. Permission cards that are waiting when you pick another mode are answered by that mode. When you pick **Ask me** or **Assisted**, they wait on for you.
 
 [Copilot's own questions](#when-copilot-asks-you-a-question) aren't permissions, so they show a card in every mode.
 
-The button also decides for a session that runs with Allow All or Assisted permissions in the terminal. The tab says so once, and the terminal keeps its own setting. If Copilot CLI doesn't switch the session to the button's setting, your message isn't sent: it goes back in the box, and the tab says what to do.
+The button also decides for a session that runs with Allow All or Assisted permissions in the terminal. The tab says so once, and the terminal keeps its own setting, unless you use **Assisted** here. If Copilot CLI doesn't switch the session to the button's setting, your message isn't sent: it goes back in the box, and the tab says what to do.
 
 What you had Copilot CLI remember in the terminal counts in every mode here, **Read only** included. That is what you answered with "don't ask again … in this repo", and the paths and folders you let it use for the session. For file edits, the answer for the repo covers the session's folder and your computer's Temp folder, not files elsewhere. `/reset-allowed-tools` in the terminal clears the approvals saved for the repo.
 
 **Copilot CLI's sandbox** is on in Chat here when it's on in your Copilot CLI settings, which `/sandbox enable` in the terminal does, with the same rules. The tab says so once.
 
 - **When a change counts:** from your next message, and the tab tells you when the sandbox goes on or off. If Copilot can change your Copilot CLI settings file from inside the sandbox, as in a chat on your home folder, turning the sandbox off or changing its rules counts only once you end the chat and start it again. The tab says that too.
-- **Leaving the sandbox:** Copilot can ask to run something outside it. With **Ask me** you get a card that says so, for that one call. The other three decline it, with a note in the tab. **Allow for this session** and what you had Copilot CLI remember never cover it.
+- **Leaving the sandbox:** Copilot can ask to run something outside it. With **Ask me** and **Assisted** you get a card that says so, for that one call. The other three decline it, with a note in the tab. **Allow for this session** and what you had Copilot CLI remember never cover it.
 - **Commands that go on running by themselves,** such as a dev server Copilot starts detached, can only run outside the sandbox, so they need your approval each time.
 - **MCP servers** run in the sandbox too, unless you turned that off in Copilot CLI. The [agent vault](agent-vault.md) server that SessionsAI gives a session can't start in there, so the chat has no vault tools. With `"sandboxMcpServers": false` under `sandbox` in your Copilot CLI settings it works, but then all your MCP servers run outside the sandbox.
 - **If the setting can't be read,** or Copilot CLI doesn't apply it, your message isn't sent: it goes back in the box, and the tab says what to do.
@@ -542,6 +543,21 @@ A card shows what Copilot wants to do: the whole command, or the file with its c
 - **View diff**, on a file edit, opens a diff of the file as it is now against the file with Copilot's change, one for each file when there are several. The button is missing when Copilot CLI doesn't send the files' whole text. There is no **Edit, then allow**, because Copilot CLI doesn't take a changed version of its edit.
 
 There is no **Always allow** either: nothing you answer here is saved to your Copilot CLI settings. **Stop** while a card waits declines it and stops the turn.
+
+### Assisted
+
+With **Assisted**, Copilot CLI has a model check each thing Copilot asks to do. When the model judges it safe, it runs and you see no card. Anything else shows a card, as in **Ask me**.
+
+**It is not a security boundary.** The model can be wrong, and text in a file or on a web page can mislead it. It can also approve things outside the session's folder: one wrong yes could read or change any file that you can. Use **Ask me** when that matters.
+
+- **The card says why** the model didn't approve, or that the check couldn't run. When the check gets no answer, it can take up to 45 seconds before the card appears.
+- **Always a card:** a request to leave the sandbox, a question from one of your hooks, and anything your organization's policy wants a person to approve.
+- **Never checked:** reading a file in the session's folder, which runs as in **Ask me**, and what **Allow for this session** covers, which runs even when the model would say no.
+- **It uses AI credits.** Each check is a request to a model. Copilot CLI doesn't record what the checks cost, so SessionsAI's [cost figures](usage-and-cost.md#copilot-cli-sessions) leave them out.
+- **It needs Copilot CLI 1.0.129 or later,** and your organization's policy can turn it off. When it isn't available, the tab says so, the chat goes to **Ask me**, and your message is sent.
+- **In the terminal,** the session is in Assisted too while you use it here. When you pick another mode or end the chat, it goes back to asking about everything. That is also so for a session that ran with Allow All there: the tab tells you, and `/permissions` in the terminal turns Allow All on again. A session that was in Assisted in the terminal stays in it. If VS Code closes unexpectedly, the session stays in Assisted in the terminal until you change it.
+
+GitHub describes the mode in [Allowing safe commands](https://docs.github.com/en/copilot/concepts/customizations/allowing-safe-commands).
 
 ### When Copilot asks you a question
 

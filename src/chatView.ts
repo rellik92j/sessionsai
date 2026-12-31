@@ -58,14 +58,19 @@ export const MODE_LABELS: Record<PermissionMode, { label: string; title: string;
 const REMEMBERED = 'What you told Copilot CLI not to ask about again in this repo still runs.';
 
 /**
- * Copilot CLI's modes (copilotChat.ts): Ask me shows a card for what needs approval (SA-390), and the others say up front
- * what runs. A change applies from the next tool call.
+ * Copilot CLI's modes (copilotChat.ts): Ask me shows a card for what needs approval (SA-390), Assisted for what Copilot
+ * CLI's judge doesn't approve (SA-880), and the others say up front what runs. A change applies from the next tool call.
  */
 export const COPILOT_MODE_LABELS: Record<CopilotMode, { label: string; title: string; note: string }> = {
   ask: {
     label: MODE_NAMES.ask,
     title: `Copilot can read and search files in the session folder. File edits, shell commands and anything else show a card here, to allow or deny. ${REMEMBERED}`,
     note: 'tools that need approval ask you here first.',
+  },
+  assisted: {
+    label: 'Assisted',
+    title: `A model checks each request and lets it run if it judges it safe, also outside the session folder. Anything else shows a card here. The model can be wrong: this is not a security boundary. Each check uses AI credits. ${REMEMBERED}`,
+    note: 'a model checks each request, and what it does not approve asks you here.',
   },
   read: {
     label: 'Read only',

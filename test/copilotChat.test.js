@@ -49,10 +49,11 @@ test('each turn resumes the session by id, in JSON with streaming; the message g
   assert.deepEqual(copilotChatArgs(id, 'all').slice(-1), ['--allow-all-tools']);
   assert.deepEqual(copilotModeArgs('read'), []);
   assert.deepEqual(copilotModeArgs('ask'), [], 'Ask me grants nothing up front');
-  assert.ok(isCopilotMode('ask') && isCopilotMode('read') && isCopilotMode('edits') && isCopilotMode('all'));
+  assert.deepEqual(copilotModeArgs('assisted'), [], 'nor does Assisted');
+  assert.ok(isCopilotMode('ask') && isCopilotMode('assisted') && isCopilotMode('read') && isCopilotMode('edits') && isCopilotMode('all'));
   assert.ok(!isCopilotMode('plan') && !isCopilotMode('auto') && !isCopilotMode(undefined));
-  // The picker offers the four, Ask me first, and starts on it (SA-390).
-  assert.deepEqual(chatModes('copilot-cli').map((m) => m.id), ['ask', 'read', 'edits', 'all']);
+  // The picker offers the five, Ask me first, and starts on it (SA-390).
+  assert.deepEqual(chatModes('copilot-cli').map((m) => m.id), ['ask', 'assisted', 'read', 'edits', 'all']);
   assert.equal(DEFAULT_COPILOT_MODE, 'ask');
   assert.ok(chatModes('copilot-cli').every((m) => m.label && m.title && m.note));
   assert.deepEqual(chatModes().map((m) => m.id), ['ask', 'acceptEdits', 'plan', 'auto', 'deny']);

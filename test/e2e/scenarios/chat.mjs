@@ -2316,6 +2316,11 @@ const allowAllInTerminal = (prompt) => ({
   },
 });
 const modeRecords = (ctx) => logText(ctx.s, ctx.id, COPILOT).split('\n').filter((l) => l.includes('"type":"session.permissions_changed"')).length;
+/** The permission mode the session's log ends in, as Copilot CLI writes it: `off` (Manual), `auto` (Assisted), `on` (Allow All). */
+const lastLoggedMode = (ctx) => {
+  const last = logText(ctx.s, ctx.id, COPILOT).split('\n').findLast((l) => l.includes('"type":"session.permissions_changed"'));
+  return last && JSON.parse(last).data.allowAllPermissionMode;
+};
 /** Runs `fn` with `put`, which writes what the user's Copilot CLI settings have under `sandbox`; it is gone afterwards. */
 async function withSandboxSetting(ctx, fn) {
   const file = path.join(ctx.s.copilot, 'settings.json');
@@ -3947,7 +3952,7 @@ const COPILOT_SCENARIOS = [
       const frame = await openTranscript(ctx);
       await chatHere(frame);
       const modes = (await chatPickerEntries(frame, 'mode')).map((o) => o.text);
-      assert(JSON.stringify(modes) === JSON.stringify(['Ask me', 'Read only', 'Allow edits', 'Allow all tools']), `the picker offers ${JSON.stringify(modes)}`);
+      assert(JSON.stringify(modes) === JSON.stringify(['Ask me', 'Assisted', 'Read only', 'Allow edits', 'Allow all tools']), `the picker offers ${JSON.stringify(modes)}`);
       const shown = await chatPicker(frame, 'mode');
       assert(shown.value === 'ask' && shown.name === 'Tool permissions: Ask me', `Ask me is not the default: ${JSON.stringify(shown)}`);
       // Copilot CLI has the permission, model (SA-334) and effort (SA-338) pickers.
@@ -4036,6 +4041,103 @@ const COPILOT_SCENARIOS = [
       await click(ctx, '#chat-live .chat-permission.active button[data-perm="deny"]');
       await waitFor('the turn to end', () => turnEnds(ctx) === 1, 30_000);
       assert(JSON.stringify(copilotUsers(ctx).slice(1)) === JSON.stringify([TEXT]), `the session log has ${JSON.stringify(copilotUsers(ctx))}`);
+    },
+  },
+  {
+    // SA-880: in Assisted, a request Copilot CLI's judge approves runs with no card and is answered as the judge's. Another
+    // mode picked then has the next request ask, and the session's log goes back to Manual for the terminal.
+    name: 'copilot-assisted-approved',
+    source: COPILOT,
+    prompt: 'E2E Copilot Assisted approves an edit',
+    async run(ctx) {
+      const card = '#chat-live .chat-permission.active';
+      const notes = path.join(ctx.s.work, `stand-in-notes-${ctx.id}.txt`);
+      const frame = await openTranscript(ctx);
+      await chatHere(frame);
+      await pickChatOption(frame, 'mode', 'assisted');
+      assert((await chatPicker(await transcript(ctx), 'mode')).name === 'Tool permissions: Assisted', 'the button is not on Assisted');
+      assert(modeRecords(ctx) === 0, 'the session changed before a message was sent');
+      await send(await transcript(ctx), 'Change notes, please, quick reply.');
+      const first = await waitEvent(ctx.s, ctx.id, 'tool', undefined, 15_000);
+      assert(first.allowed === true && first.by === 'assisted_approval' && !first.interactive, `the write was answered ${JSON.stringify(first)}`);
+      assert(readFileSync(notes, 'utf8').includes('hello world'), 'the file did not change');
+      assert(lastLoggedMode(ctx) === 'auto', `the log has the mode ${lastLoggedMode(ctx)}`);
+      await waitEvent(ctx.s, ctx.id, 'turn-end', undefined, 30_000);
+      assert(!(await (await transcript(ctx)).$('#chat-live .chat-permission')), 'the approved write got a card');
+
+      await pickChatOption(await transcript(ctx), 'mode', 'ask');
+      await waitFor('the log to have Manual again', () => lastLoggedMode(ctx) === 'off', 10_000);
+      await send(await transcript(ctx), 'Change notes again, quick reply.');
+      await waitInTranscript(ctx, `${card} button[data-perm="allow"]`, 'the card in Ask me');
+      assert(!/Copilot's check/.test(await (await transcript(ctx)).$eval(card, (el) => el.textContent || '')), 'the card in Ask me names the check');
+      await click(ctx, `${card} button[data-perm="allow"]`);
+      await waitFor('the second write to be answered', () => toolNotes(ctx).length === 2, 5_000);
+      assert(toolNotes(ctx)[1].interactive === true && !toolNotes(ctx)[1].by, `the click was answered ${JSON.stringify(toolNotes(ctx)[1])}`);
+      await waitFor('the second turn to end', () => turnEnds(ctx) === 2, 30_000);
+      assert(modeRecords(ctx) === 2, `the log has ${modeRecords(ctx)} records of the mode`);
+    },
+  },
+  {
+    // SA-880: what the judge doesn't approve shows a card with its reason, and nothing runs before the click. Another mode
+    // that asks leaves the card. Ending the chat puts the session's log back to Manual.
+    name: 'copilot-assisted-card',
+    source: COPILOT,
+    prompt: 'E2E Copilot Assisted asks about a risky edit',
+    async run(ctx) {
+      const card = '#chat-live .chat-permission.active';
+      const notes = path.join(ctx.s.work, `stand-in-notes-${ctx.id}.txt`);
+      const changed = () => readFileSync(notes, 'utf8').includes('hello world');
+      const frame = await openTranscript(ctx);
+      await chatHere(frame);
+      await pickChatOption(frame, 'mode', 'assisted');
+      await send(await transcript(ctx), 'A risky one: change notes, quick reply.');
+      await waitInTranscript(ctx, `${card} button[data-perm="allow"]`, 'the card');
+      const says = async () => (await transcript(ctx)).$eval(card, (el) => el.textContent || '');
+      const text = await says();
+      assert(text.includes("Copilot's check didn't approve this: It could change <files> outside the project."), `the card says: ${text}`);
+      assert(!!(await (await transcript(ctx)).$(`${card} button[data-perm="session"]`)), 'the card has no Allow for this session');
+      for (const mode of ['ask', 'assisted']) {
+        await pickChatOption(await transcript(ctx), 'mode', mode);
+        await waitFor(`the log to follow ${mode}`, () => lastLoggedMode(ctx) === { ask: 'off', assisted: 'auto' }[mode], 10_000);
+        assert((await says()) === text && !toolNotes(ctx).length && !changed(), `${mode} answered the card`);
+      }
+      await click(ctx, `${card} button[data-perm="allow"]`);
+      const tool = await waitEvent(ctx.s, ctx.id, 'tool', undefined, 5_000);
+      assert(tool.allowed === true && tool.interactive === true && !tool.by && changed(), `the write was answered ${JSON.stringify(tool)}`);
+      await waitEvent(ctx.s, ctx.id, 'turn-end', undefined, 30_000);
+      await click(ctx, '#chat-end');
+      await waitEvent(ctx.s, ctx.id, 'exit', undefined, 10_000);
+      assert(lastLoggedMode(ctx) === 'off', `after End chat the log has the mode ${lastLoggedMode(ctx)}`);
+    },
+  },
+  {
+    // SA-880: where Copilot CLI refuses Assisted, the tab says so, the button goes to Ask me, and the message goes with
+    // every request on a card.
+    name: 'copilot-assisted-not-available',
+    source: COPILOT,
+    prompt: 'E2E Copilot Assisted is refused',
+    async run(ctx) {
+      const card = '#chat-live .chat-permission.active';
+      const file = path.join(ctx.s.copilot, 'e2e-assisted-refused.txt');
+      writeFileSync(file, '');
+      try {
+        const frame = await openTranscript(ctx);
+        await chatHere(frame);
+        await pickChatOption(frame, 'mode', 'assisted');
+        await send(await transcript(ctx), 'Change notes, please, quick reply.');
+        await waitInTranscript(ctx, `${card} button[data-perm="deny"]`, 'the card');
+        const said = await liveText(ctx);
+        assert(said.split("Copilot CLI didn't turn on Assisted permissions for this session.").length === 2 && said.includes('This chat is in Ask me instead.'), `the tab says: ${said}`);
+        assert((await chatPicker(await transcript(ctx), 'mode')).value === 'ask', 'the button is not on Ask me');
+        assert(!toolNotes(ctx).length, 'the write was answered before the click');
+        await click(ctx, `${card} button[data-perm="deny"]`);
+        const tool = await waitEvent(ctx.s, ctx.id, 'tool', undefined, 5_000);
+        assert(tool.allowed === false && tool.by === 'human_response', `the write was answered ${JSON.stringify(tool)}`);
+        await waitFor('the turn to end', () => turnEnds(ctx) === 1, 30_000);
+        assert(modeRecords(ctx) === 0, 'the log has a record of the mode');
+      } finally {
+        rmSync(file, { force: true });
+      }
     },
   },
   {
@@ -4181,7 +4283,7 @@ const COPILOT_SCENARIOS = [
       assert(!toolNotes(ctx).length, 'the call ran before it was allowed');
       await click(ctx, `${card} button[data-perm="allow"]`);
       const tool = await waitEvent(ctx.s, ctx.id, 'tool', undefined, 5_000);
-      assert(tool.allowed === true && tool.interactive === true, `the write was answered ${JSON.stringify(tool)}`);
+      assert(tool.allowed === true && tool.interactive === true && !tool.by, `the write was answered ${JSON.stringify(tool)}`);
       await waitFor('Allow to close the diff tab', async () => (await diffTab.count()) === 0, 10_000);
       await waitEvent(ctx.s, ctx.id, 'turn-end', undefined, 30_000);
       await waitFor('the answered card to leave for the logged call', async () => !(await (await transcript(ctx)).$('#chat-live .chat-permission')), 10_000);
@@ -4254,7 +4356,7 @@ const COPILOT_SCENARIOS = [
       await waitInTranscript(ctx, `${card} button[data-perm="allow"]`, 'the card');
       await pickChatOption(await transcript(ctx), 'mode', 'edits');
       const tool = await waitEvent(ctx.s, ctx.id, 'tool', undefined, 5_000);
-      assert(tool.allowed === true && !tool.interactive, `the write was answered ${JSON.stringify(tool)}`);
+      assert(tool.allowed === true && !tool.interactive && !tool.by, `the write was answered ${JSON.stringify(tool)}`);
       await waitFor('no card to wait any more', async () => !(await (await transcript(ctx)).$(card)), 5_000);
       await waitEvent(ctx.s, ctx.id, 'turn-end', undefined, 30_000);
 
@@ -4304,7 +4406,7 @@ const COPILOT_SCENARIOS = [
       assert(!events(ctx.s, ctx.id).some((e) => e.event === 'question-answered'), 'something answered before Send answers');
       await (await transcript(ctx)).press(name, 'Enter');
       const answer = await waitEvent(ctx.s, ctx.id, 'question-answered', undefined, 5_000);
-      assert(answer.action === 'accept' && JSON.stringify(answer.content) === JSON.stringify({ storage: 'json', features: ['tags', 'Export'], name: 'Plum' }), `the stand-in got ${JSON.stringify(answer)}`);
+      assert(answer.action === 'accept' && JSON.stringify(answer.content) === JSON.stringify({ storage: 'json', features: ['tags', 'Export'], name: 'Plum' }) && answer.by === 'human_response', `the stand-in got ${JSON.stringify(answer)}`);
       await waitEvent(ctx.s, ctx.id, 'turn-end', undefined, 30_000);
       await waitFor('the logged card with the answers, and no live one', async () => {
         const seen = (await readingOrder(ctx)).filter((l) => / card /.test(l));
