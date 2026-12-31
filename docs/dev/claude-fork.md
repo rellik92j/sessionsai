@@ -107,6 +107,9 @@ that the message itself and everything after it are left out (stand-in, each poi
 | The first prompt after a `/compact` | the `user` record | the summary and the last reply it kept |
 | A prompt kept by a rewind | the `user` record | the turns before it, without the cut ones |
 | **The first prompt** | its `parentUuid` is null | there is no point to name |
+| A prompt with images; one after it (SA-739) | the `user` record | the turns before it; the image is in the later fork, whole |
+| A prompt that was rewound to, with or without a turn since (SA-739) | the `user` record, which the rewind cut; its parent was kept | the turns before it |
+| **The last prompt before an automatic compaction**, or a line sent mid-turn before one (SA-739) | its record; its parent was kept by the compaction | **the summary** and what was kept up to there, **not the turns before it** |
 
 What does not work or needs care:
 
@@ -117,13 +120,25 @@ What does not work or needs care:
   a `goal_status` attachment there. The test is whether an earlier prompt is on the chain, not whether there is a
   parent.
 - **A point inside a rewound cut** is refused with `No message found`. The transcript does not show those messages.
-- **The last reply before the latest compaction** is a special case: the compaction keeps it, so naming it gives the
-  summary and that reply, not the full history. No prompt has it as its parent unless one was logged before an automatic
-  compaction in its own turn (inferred, not run).
+- **A record that a later compaction kept** is a special case: naming it gives the summary and what was kept up to it, not
+  the full history. The compact boundary lists them in `compactMetadata.preservedMessages`. A `/compact` keeps the last
+  reply, which no prompt follows on from. An automatic one comes between a prompt and its reply, or between two steps of
+  a turn, and keeps up to 9 records from before it, so the prompt's own parent can be among them (case `picked` of the
+  driver, SA-739). It was so for 1 of 972 messages in the logs here. In a fork's own log such records come after the
+  boundary, and there the point is as good as any other.
+  Older boundaries have only `preservedSegment`, with the first and the last record kept (`headUuid`, `tailUuid`), and
+  2.1.357 still goes by it: the fork gets the summary there too (scripted server, SA-739). The records between the two
+  are found along `parentUuid`. If that way is not in the log, every point before the boundary is refused.
+- **A `progress` record**, which older versions logged with a `uuid`, can be a prompt's parent. Naming it is refused with
+  `No message found`. Naming what it follows on from works, with the full history (2.1.357, scripted server, SA-739). So
+  step over them, as `ForkChain` in `src/sessionParser.ts` does for the button and for the check before a start.
+- **A line queued mid-turn can be logged twice** in older versions (seen on 2.1.292): as an attachment, and later as a
+  `user` record that starts its own turn, with the attachment on its chain. Fork before the attachment, or the fork has
+  the line in it already. That attachment can also fall between a tool call and its result.
 - **A local command** such as `/context` has a meta record before its `<command-name>` record. Fork before that one, so
   that the fork does not end on a caveat about a command it does not have (inferred).
 - **A point between a tool call and its result** is taken, and the missing result is filled in as `[Tool result missing
-  due to internal error]`. A message's own `parentUuid` never falls there.
+  due to internal error]`. A message's own `parentUuid` does not fall there, but for such an older line.
 - A fork from before a compaction carries all of that history again. Close to the context limit, its first message can
   start a compaction of its own (inferred).
 
@@ -286,7 +301,7 @@ So after the original closes, both sessions can have the job, and both run it wh
   open in another stream-json process.
 - An automatic compaction, and one that keeps more than the last reply. All compactions here were `/compact`.
 - A fork while the original waits for a permission. It should be as during a tool call (inferred).
-- An original with images, or one made by a much older Claude Code.
+- An original made by a much older Claude Code.
 - The changelog says that 2.1.348 stops `claude -p` from going on with a session on another account and names
   `--fork-session` as the way on. Read only.
 
@@ -333,11 +348,13 @@ The same command with the point added, on the first process only:
 
 1. The parser has to give each of the user's messages this point. For a line taken in mid-turn it is the `queued_command`
    attachment record's `parentUuid`, not `source_uuid`. For a local command it is its caveat record's.
-2. **Refuse** (do not offer the button) on a message with no earlier prompt before it, and on one whose parent is not in
-   the log. Never fall back to a fork without the point.
+2. **Refuse** (do not offer the button) on a message with no earlier prompt or reply before it (a `/model` alone is
+   none), on one whose parent is not in the log, and on one whose parent a later compaction kept. Never fall back to a fork
+   without the point.
 3. Offer it on a line sent mid-turn: the fork then holds the turn up to the tool result before the line. Offer it before
    a compaction too, and say that the fork holds the full earlier conversation, not the summary.
-4. It can be offered while the original runs, for every message but one of the running turn.
+4. It can be offered while the original runs, for every message. Those of the running turn are no different: what comes
+   before a message is logged by then and does not change.
 5. Say that the files stay as they are now.
 
 ### Rewind in a fork

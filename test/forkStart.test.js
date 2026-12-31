@@ -124,11 +124,92 @@ test('a fork takes what is there but a turn that is running, or all before the p
   assert.deepEqual(extent(running, true), { point: { before: 'p2', at: 'a1' }, leavesOut: true });
   assert.deepEqual(extent(running, false), {}, 'nothing works on it, so the turn was cut short: a resume takes it too');
   assert.deepEqual(extent(log(...FIRST), true), {}, 'a process can say that it is busy after its turn is logged');
-  assert.deepEqual(extent(running, true, { before: 'x', at: 'y' }), { point: { before: 'x', at: 'y' } });
+  assert.deepEqual(extent(running, true, { before: 'p2', at: 'a1' }), { point: { before: 'p2', at: 'a1' } }, 'picked, whatever runs');
   assert.deepEqual(extent(log(user('first')), true), { refused: fork.FORK_FIRST_TURN });
   assert.deepEqual(extent(log(user('first')), false), {});
   assert.deepEqual(extent('', false), { refused: fork.FORK_NO_MESSAGES });
   assert.deepEqual(extent(undefined, false, { before: 'x', at: 'y' }), { refused: fork.FORK_ORIGINAL_GONE });
+});
+
+// SA-739: a fork of the whole session, started because a picked point was lost on the way, is the one thing that must not be.
+const PICKED = [...FIRST, user('second', { uuid: 'p2' }), said(text('two'), 'end_turn', { uuid: 'a2' }), user('third', { uuid: 'p3' }), said(text('three'), 'end_turn', { uuid: 'a3' })];
+const marker = (cutUuid, leafUuid) => ({ bare: true, type: 'last-prompt', rewound: true, cutUuid, leafUuid });
+/** A compaction as Claude Code 2.1.357 logs one that keeps the records `uuids`. */
+const compaction = (last, uuids, trigger = 'auto') => [
+  system('compact_boundary', { uuid: 'c1', parentUuid: null, logicalParentUuid: last, compactMetadata: { trigger, preservedMessages: { anchorUuid: 'c2', uuids, allUuids: uuids } } }),
+  user('Summary', { uuid: 'c2', isCompactSummary: true }),
+];
+
+test('a point that was picked starts a fork at that point or no process at all', async () => {
+  const lost = {
+    'rewound to before it': [{ before: 'p3', at: 'a2' }, log(...PICKED, marker('p2', 'a1')), fork.FORK_POINT_GONE],
+    'rewound, with a turn since': [{ before: 'p3', at: 'a2' }, log(...PICKED, marker('p2', 'a1'), user('other', { uuid: 'p4', parentUuid: 'a1' }), said(text('4'))), fork.FORK_POINT_GONE],
+    'no such records': [{ before: 'x', at: 'y' }, log(...PICKED), fork.FORK_POINT_GONE],
+    'the message is there, what came before is not': [{ before: 'p2', at: 'gone' }, log(user('second', { uuid: 'p2', parentUuid: 'gone' }), said(text('two'))), fork.FORK_POINT_GONE],
+    'a message with nothing before it': [{ before: 'p1', at: '' }, log(...PICKED), fork.FORK_POINT_GONE],
+    'a point with no record to stop at': [{ before: 'p1' }, log(...PICKED), fork.FORK_POINT_GONE],
+    'a point that belongs to another message': [{ before: 'p3', at: 'a1' }, log(...PICKED), fork.FORK_POINT_GONE],
+    'kept by a compaction since': [{ before: 'p3', at: 'a2' }, log(...PICKED.slice(0, 5), ...compaction('p3', ['a2', 'p3'])), fork.FORK_POINT_COMPACTED],
+    'the original gone': [{ before: 'p3', at: 'a2' }, undefined, fork.FORK_ORIGINAL_GONE],
+    'the original empty': [{ before: 'p3', at: 'a2' }, '', fork.FORK_POINT_GONE],
+  };
+  for (const working of [false, true]) {
+    for (const [name, [point, original, error]] of Object.entries(lost)) {
+      const draft = fork.newFork('o', point);
+      const started = [];
+      const unsent = [];
+      const chat = new ClaudeChat({
+        mode: 'ask',
+        launch: () => ({ exe: 'claude', cwd: '.' }),
+        spawn: (_exe, args) => {
+          started.push(args);
+          throw new Error('started');
+        },
+        onChange: () => undefined,
+        onUnsent: (texts) => unsent.push(...texts),
+        log: () => undefined,
+        fork: fork.forkSource(draft, () => undefined, () => ({ text: original, working })),
+      });
+      for (const message of ['hello', 'hello again']) {
+        chat.send(message);
+        await waitFor(() => unsent.includes(message));
+        assert.deepEqual(started, [], `${name}: no process`);
+        assert.ok(chat.live.pieces.some((p) => p.kind === 'notice' && p.text.startsWith(error) && p.text.endsWith(fork.BACK_IN_BOX)), `${name}: ${JSON.stringify(chat.live.pieces)}`);
+      }
+      await chat.end();
+    }
+  }
+});
+
+test('a point that was picked still stands after what leaves the conversation before it alone', () => {
+  const point = { before: 'p3', at: 'a2' };
+  const stands = (original, is = {}, p = point) => {
+    const { state, ...rest } = fork.forkExtent(fork.newFork('o', p), { text: original, working: true });
+    assert.deepEqual(rest, { point: p });
+    assert.deepEqual([!!state.point.compacted, !!state.point.half], [!!is.compacted, !!is.half]);
+    return state;
+  };
+  stands(log(...PICKED));
+  stands(log(...PICKED, user('fourth', { uuid: 'p4' }), call('Bash')));
+  stands(log(...PICKED, marker('p3', 'a2')), {}, point);
+  stands(log(...PICKED, marker('p3', 'a2'), user('other', { uuid: 'p4', parentUuid: 'a2' }), said(text('4'))));
+  stands(log(...PICKED.slice(0, 5)), {}, point);
+  // Compacted since: the fork has what came before in full, unless the compaction kept the point.
+  stands(log(...PICKED, ...compaction('a3', ['a3'], 'manual')), { compacted: true });
+  assert.ok(!fork.readOriginal(log(...PICKED, ...compaction('a3', ['a3']), marker('p3', 'a2')), point).point.compacted, 'the compaction was cut by a rewind');
+  // Compacted before the message, with the point among what it kept: as in the log of a fork of a compacted session.
+  const after = [...compaction('a2', ['a2']), said(text('two'), 'end_turn', { uuid: 'a2' }), user('third', { uuid: 'p3' })];
+  stands(log(...after));
+  // Sent into a turn: the fork holds that turn up to there. With the turn over by then, it is whole.
+  const line = attachment({ type: 'queued_command', prompt: 'also', commandMode: 'prompt', source_uuid: 's1' }, { uuid: 'q1' });
+  stands(log(...FIRST, user('second', { uuid: 'p2' }), call('Bash'), { ...result(), uuid: 't1' }, line, said(text('done'))), { half: true }, { before: 'q1', at: 't1' });
+  stands(log(user('first', { uuid: 'p1' }), call('Bash'), { ...result(), uuid: 't1' }, line, said(text('done'))), { half: true }, { before: 'q1', at: 't1' });
+  stands(log(...FIRST, line, user('also', { uuid: 'p2' })), {}, { before: 'q1', at: 'a1' });
+  // A schedule or a goal made after the point is not in the fork.
+  const made = [call('CronCreate', { cron: '*/5 * * * *', prompt: 'TICK', recurring: true }), result('toolu_1', { toolUseResult: { id: 'j' } }), attachment({ type: 'goal_status', met: false }), said(text('set'), 'end_turn', { uuid: 'a9' })];
+  const early = stands(log(...FIRST, user('set them', { uuid: 'p2' }), ...made, user('third', { uuid: 'p3' })), {}, { before: 'p3', at: 'a9' });
+  const late = stands(log(...FIRST, user('second', { uuid: 'p2' }), ...made), {}, { before: 'p2', at: 'a1' });
+  assert.deepEqual([early.loop, early.goal, late.loop, late.goal], [true, true, false, false]);
 });
 
 test('the fork is found by its id in any project folder, and one with no message yet does not count', () => {
@@ -184,8 +265,9 @@ test('the fork is found by its id in any project folder, and one with no message
     fs.mkdirSync(held);
     assert.deepEqual(fork.forkExtent(fork.newFork('held'), fork.originalNow(held, false)), { refused: fork.FORK_ORIGINAL_UNREADABLE }, 'there, but it cannot be read');
     assert.deepEqual(fork.forkExtent(fork.newFork('x'), fork.originalNow(path.join(root, 'x.jsonl'), false)), { refused: fork.FORK_ORIGINAL_GONE });
-    const picked = fork.newFork('o', { before: 'p1', at: 'a0' });
-    assert.deepEqual(fork.forkStart(picked, find, now), { kind: 'fork', original: 'o', id: picked.id, at: 'a0' });
+    const picked = fork.newFork('o', { before: 'p2', at: 'a1' });
+    const two = () => ({ text: log(...FIRST, user('second', { uuid: 'p2' })), working: false });
+    assert.deepEqual(fork.forkStart(picked, find, two), { kind: 'fork', original: 'o', id: picked.id, at: 'a1' });
     assert.equal(fork.findForkLog('f', path.join(root, 'none', 'C--gone', 'o.jsonl')), undefined);
   } finally {
     removeTempFolder(root);
@@ -205,6 +287,18 @@ test('what a fork is called and what its tab says', () => {
     assert.match(all, part);
     assert.doesNotMatch(always, part);
   }
+  // Before a message that was picked (SA-739).
+  const picked = fork.forkNotice({ picked: true });
+  assert.match(picked, /^This fork has not started\. .* which is in the box to edit and send\. The original does not change\. Files stay as they are now, not as they were at that message, and both sessions work on them\.$/);
+  const parts = fork.forkNotice({ picked: true, half: true, compacted: 'full', missing: 2 });
+  assert.ok(parts.startsWith(`${picked} `));
+  for (const part of [/had not finished/, /not the summary/, /2 of its images could not be put back\./]) {
+    assert.match(parts, part);
+    assert.doesNotMatch(picked, part);
+  }
+  assert.match(fork.forkNotice({ picked: true, missing: 1 }), / 1 of its images could not be put back\.$/);
+  const refusal = fork.forkFailed('No message found with message.uuid of: 0b1c', true);
+  assert.equal(refusal, "The fork was not started: No message found with message.uuid of: 0b1c. The original's conversation no longer has the point to fork at. Your message is back in the box.");
   assert.equal(fork.sessionIdInUse(['Error: Session ID 0b1c is already in use.']), true);
   assert.equal(fork.sessionIdInUse(['Error: Port 80 is already in use.', 'No conversation found with session ID: 0b1c']), false);
 });
@@ -221,7 +315,8 @@ test('with the stand-in for claude: a fork, a crash after its init, and a second
     fs.writeFileSync(original, `${log(...FIRST, user('second', { uuid: 'p2' }), call('Bash'))}\n`);
     const before = fs.readFileSync(original);
     const noted = (event) => (fs.existsSync(events) ? fs.readFileSync(events, 'utf8') : '').split('\n').filter(Boolean).map((l) => JSON.parse(l)).filter((e) => e.event === event);
-    const makeChat = (draft, working) => {
+    const starts = [];
+    const makeChat = (draft, working, seen) => {
       const unsent = [];
       const find = (id) => fork.findForkLog(id, original);
       const chat = new ClaudeChat({
@@ -230,6 +325,7 @@ test('with the stand-in for claude: a fork, a crash after its init, and a second
         name: 'Fork: Plan',
         launch: () => ({ exe: 'claude', cwd }),
         spawn: (_exe, args) => {
+          starts.push(args);
           const child = spawn(process.execPath, [path.join(__dirname, 'e2e', 'stand-in-claude.mjs'), ...args], { cwd, windowsHide: true, env: { ...process.env, CLAUDE_CONFIG_DIR: root, SESSIONSAI_E2E_EVENTS: events } });
           children.add(child);
           child.on('exit', () => children.delete(child));
@@ -239,7 +335,7 @@ test('with the stand-in for claude: a fork, a crash after its init, and a second
         onUnsent: (texts) => unsent.push(...texts),
         log: () => undefined,
         readLog: (since) => fork.readForkTail(draft, original, since),
-        fork: fork.forkSource(draft, find, () => ({ text: fs.readFileSync(original, 'utf8'), working })),
+        fork: fork.forkSource(draft, find, () => ({ text: seen ?? fs.readFileSync(original, 'utf8'), working })),
       });
       return { chat, unsent };
     };
@@ -261,13 +357,21 @@ test('with the stand-in for claude: a fork, a crash after its init, and a second
     const prompts = fork.readForkTail(draft, original, 0).split('\n').filter(Boolean).map((l) => JSON.parse(l)).filter((r) => r.type === 'user' && typeof r.message.content === 'string').map((r) => r.message.content);
     assert.deepEqual(prompts, ['first', 'hello fork', 'go on'], 'each message once');
 
-    // A point that is not there: refused, with no log, and the message comes back.
+    // The stand-in, as Claude Code, finds no such point though the log was judged to have it: refused, with no log, and the
+    // message comes back. Sent again, it is asked for the same point, and never for the whole session.
     const wrong = fork.newFork(draft.original, { before: 'p2', at: 'nowhere' });
-    const refused = makeChat(wrong, false);
+    const refused = makeChat(wrong, false, `${log(user('first', { uuid: 'nowhere' }), user('second', { uuid: 'p2' }))}\n`);
     refused.chat.send('hello');
     await waitFor(() => refused.unsent.length);
-    assert.match(refused.chat.live.pieces.find((p) => p.kind === 'notice').text, /^The fork was not started: No message found with message\.uuid of: nowhere\. Your message is back in the box\.$/);
+    assert.match(refused.chat.live.pieces.find((p) => p.kind === 'notice').text, /^The fork was not started: No message found with message\.uuid of: nowhere\. The original's .* Your message is back in the box\.$/);
     await waitFor(() => !refused.chat.active);
+    refused.chat.send('hello again');
+    await waitFor(() => refused.unsent.length === 2);
+    await waitFor(() => !refused.chat.active);
+    assert.deepEqual(refused.unsent, ['hello', 'hello again']);
+    assert.deepEqual(starts.slice(-2).map((a) => [a.includes('--fork-session'), a[a.indexOf('--resume-session-at') + 1]]), [[true, 'nowhere'], [true, 'nowhere']]);
+    // The point never goes to the original without --fork-session: that would cut it there.
+    assert.ok(starts.every((a) => !a.includes('--resume-session-at') || a.includes('--fork-session')));
     assert.equal(fork.findForkLog(wrong.id, original), undefined);
     assert.ok(fs.readFileSync(original).equals(before), "the original's log is as it was");
   } finally {

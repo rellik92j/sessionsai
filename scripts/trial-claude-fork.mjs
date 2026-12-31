@@ -3,15 +3,15 @@
 //
 //   node scripts/trial-claude-fork.mjs --dir <scratch-dir> [--real] <case>...
 //
-// Cases: flags, points, compact, midturn, rewind, tasks, schedule, plan, failures, model, window, kill, endings, origin (run in the
+// Cases: flags, points, picked, compact, midturn, rewind, tasks, schedule, plan, failures, model, window, kill, endings, origin (run in the
 // order given). `kill` drives Chat here's own code (out/, so `npm run compile` first): it kills a fork's process at one moment
 // after another, sends again, and checks that there is one fork with the message in it once. `endings`
 // (out/ too) ends turns in unusual ways and says whether src/forkStart.ts takes them for running.
 //
 // By default no model is reached. The CLI talks to a small server in this script (`ANTHROPIC_BASE_URL`, a made-up key),
 // and keeps its logs under <scratch-dir>/config (`CLAUDE_CONFIG_DIR`), so ~/.claude is not touched. The server answers
-// "ok", or what the last prompt says after `#do`: a JSON list of steps, each `{ text?, tools?: [{ name, input }], slow? }`
-// (`slow`: ms between words). It keeps each request, which shows exactly what a fork sends of the original.
+// "ok", or what the last prompt says after `#do`: a JSON list of steps, each `{ text?, tools?: [{ name, input }], slow?, tokens? }`
+// (`slow`: ms between words; `tokens`: the input it reports, so that a high one brings an automatic compaction). It keeps each request, which shows exactly what a fork sends of the original.
 //
 // `--real` uses the signed-in account and ~/.claude, on Haiku. Only `origin` takes it, since the CLI writes its
 // `derived-from` records only there: 5 short turns. It prints the ids of the sessions it made; delete them yourself.
@@ -96,7 +96,7 @@ async function serve(req, res, data) {
     ...(step.text !== undefined || !step.tools ? [{ type: 'text', text: step.text ?? 'ok' }] : []),
     ...(step.tools ?? []).map((t) => ({ type: 'tool_use', id: `toolu_${id()}`, ...t })),
   ];
-  const usage = { input_tokens: 10, cache_creation_input_tokens: 0, cache_read_input_tokens: 1000, output_tokens: 5 };
+  const usage = { input_tokens: step.tokens ?? 10, cache_creation_input_tokens: 0, cache_read_input_tokens: 1000, output_tokens: 5 };
   const message = { id: `msg_${id()}`, type: 'message', role: 'assistant', model: body.model, content: [], stop_reason: null, stop_sequence: null, usage };
   const stop_reason = step.tools ? 'tool_use' : 'end_turn';
   if (!body.stream) {
@@ -178,6 +178,7 @@ class Chat {
   write(line) {
     this.child.stdin.write(JSON.stringify(line) + '\n');
   }
+  /** `text`: a string, or content blocks. */
   say(text) {
     this.said = Date.now() - this.started;
     this.write({ type: 'user', message: { role: 'user', content: text }, parent_tool_use_id: null, session_id: '' });
@@ -295,6 +296,58 @@ const cases = {
     await a.end();
     await fork('rewound, whole', a.id);
     await fork('rewound, at a cut reply', a.id, at(cut));
+  },
+
+  /** What Fork from here (SA-739) meets: a point that an automatic compaction kept, images, and a rewind after the pick. */
+  async picked() {
+    // Haiku 5.5 has a window of 1M.
+    const full = 990_000;
+    const auto = (id) => {
+      const all = records(id);
+      return all.filter((r) => r.subtype === 'compact_boundary').map((b) => ({ trigger: b.compactMetadata.trigger, kept: b.compactMetadata.preservedMessages?.uuids.map((u) => all.find((r) => r.uuid === u)).map((r) => `${r?.attachment?.type ?? r?.type}${r?.message ? ` ${plain(textOf(r.message)).slice(0, 20)}` : ''}`) }));
+    };
+    const before = (id, text) => at(promptRecord(id, text).parentUuid);
+
+    const a = new Chat();
+    await a.turn('P1 apple');
+    await a.turn(`P2 banana ${doing({ text: 'full', tokens: full }).replace(',{"text":"done"}', '')}`);
+    await a.turn('P3 cherry');
+    await a.turn('P4 damson');
+    await a.end();
+    say('compacted by itself right after P3', JSON.stringify(auto(a.id)));
+    for (const text of ['P2', 'P3', 'P4']) await fork(`just before ${text}`, a.id, before(a.id, text));
+
+    const b = new Chat();
+    await b.turn('P1 apple');
+    b.say(`P2 wait ${doing({ ...use('Bash', { command: 'node wait.js 4000' }), tokens: full })}`);
+    await b.calling('wait.js');
+    b.say('Q1 cherry');
+    await b.turnEnd();
+    await b.turn('P3 last');
+    await b.end();
+    say('compacted by itself in a turn, with a line sent in it', JSON.stringify(auto(b.id)));
+    for (const text of ['P2', 'Q1', 'P3']) await fork(`just before ${text}`, b.id, before(b.id, text));
+
+    const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+    const c = new Chat();
+    await c.turn('P1 apple');
+    await c.turn([{ type: 'text', text: 'P2 look' }, { type: 'image', source: { type: 'base64', media_type: 'image/png', data: png } }]);
+    await c.turn('P3 last');
+    await c.end();
+    say('images');
+    for (const text of ['P2', 'P3']) await fork(`just before ${text}`, c.id, before(c.id, text));
+    const pictures = requests.at(-1).body.messages.flatMap((m) => (Array.isArray(m.content) ? m.content : [])).filter((x) => x.type === 'image');
+    say('the image, in the fork after it', pictures.length, 'whole', pictures[0]?.source.data === png);
+
+    const d = new Chat();
+    for (const text of ['P1 apple', 'P2 banana', 'P3 cherry']) await d.turn(text);
+    const [p2, p3] = ['P2', 'P3'].map((text) => promptRecord(d.id, text));
+    say('rewound to P2', JSON.stringify(await d.ask({ subtype: 'rewind_conversation', target_message_uuid: p2.uuid, last_seen_user_message_uuid: p3.uuid })));
+    await fork('just before P2, which was rewound to', d.id, at(p2.parentUuid));
+    await fork('just before P3, which was cut', d.id, at(p3.parentUuid));
+    await d.turn('P4 after it');
+    await d.end();
+    await fork('just before P2, with a turn since', d.id, at(p2.parentUuid));
   },
 
   async compact() {
