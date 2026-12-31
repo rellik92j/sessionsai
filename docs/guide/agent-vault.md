@@ -102,15 +102,35 @@ Run it from the Command Palette or the Agent Vault view's **…** menu, both onc
 
 **What Claude may change** is one part, the same in every file: from the heading "How work is done here" to the next heading of the same size. The rest says what holds everywhere, such as what counts as your yes. If you ask for something that goes against it, Claude is told to say so instead of writing it.
 
-**That limit is an instruction.** SessionsAI writes nothing itself and doesn't check the result, so read the new text before you rely on it. Claude Code guards the `.claude` folder, even if one of your rules allows the edit: in **Ask me** and **Accept edits** it asks you first, in **Auto** its own check decides, and in the `dontAsk` mode it refuses. In the `bypassPermissions` mode there is no such guard: Claude Code writes there without asking you.
+**That limit is an instruction.** SessionsAI doesn't change your agents itself and doesn't check the result, so read the new text before you rely on it. Claude Code guards the `.claude` folder, even if one of your rules allows the edit: in **Ask me** and **Accept edits** it asks you first, in **Auto** its own check decides, and in the `dontAsk` mode it refuses. In the `bypassPermissions` mode there is no such guard: Claude Code writes there without asking you.
 
 **To move between a worktree for each item and work in the folder itself**, don't use Tailor. Other lines in the files and a setting have to change too. Rename the three files so that they no longer end in `.md`, such as `worker.md.old`, and run Add Agents again for new ones. Then use Tailor for what you want to keep from the old ones.
 
-**Agents from SessionsAI 0.6.103 to 0.6.106** have no such part, because how work is done is mixed in all through. SessionsAI says so and starts nothing. Rename them in the same way, run Add Agents for new ones, and tailor those.
+**Agents from SessionsAI 0.6.103 to 0.6.106** have no such part, because how work is done is mixed in all through. The same command [changes them over](#changing-over-agents-from-06103-to-06106) to the new kind.
 
 **Other agents:** only `worker.md`, `reviewer.md` and `orchestrator.md` are looked at. One without that part, or with its heading twice, is left out, and a message names it. If none has the part, SessionsAI says why and starts nothing. It also refuses the folders that Add Agents refuses.
 
 The session starts with no agent. If your Claude Code settings name one in `agent`, Claude Code uses that one all the same, and an agent such as `orchestrator` can't edit files. Take the setting out while you do this.
+
+#### Changing over agents from 0.6.103 to 0.6.106
+
+Finish the items that are in progress or in review first, since they were begun by the old rules. Then run **SessionsAI: Tailor Agents with Claude…** and pick the folder. The agents you have there stay in use, and as they are, until you say yes in the Claude Code session.
+
+1. **Answer the questions** of [Add Agents](#adding-agents-to-a-repo): how work is done, what agents may do outside the folder, the base branch and the test command. The last two start with what your old agents say. You are asked for the project's key only if the old agents name none, or more than one.
+2. **Check the list of files, and click Write and Start.** Nothing is written before that. SessionsAI then writes the new agents to `.claude/agents-new/`, and to `.claude/agents-new/template-1/` the old ones as it once wrote them for this folder, so that Claude can tell your own changes from the rest.
+3. **Send the message, and answer Claude.** Besides its [usual questions](#tailoring-the-agents-with-claude), it lists what you added, changed or took out in your agents, and asks what of it the new ones should have.
+4. **Read the old and the new text, and say yes** to have the new agents put in place. Claude first copies your old ones to `.claude/agents-before/`, or to a new name if that is taken, and then replaces them. If you say no, your agents stay as they are.
+5. **Commit the new agents** if Git has the old ones. Once you are happy with them, **delete `.claude/agents-new/` and `.claude/agents-before/` yourself.** Nothing reads them, and they aren't for committing.
+
+**If the new agents work in the folder itself,** Claude's last message has an entry for `claudeSessions.agentVault.projects`. Paste it into your user settings, so that Start a Worker makes no worktree. If you change from work in the folder to branches, it tells you to take `"worktree": false` out instead.
+
+**To go on later,** run the command again. While `.claude/agents-new/` is there and complete, it offers **Go On**: a new session starts with those files, and nothing is asked or written. To choose again how work is done, delete that folder first. If something in it is missing or doesn't fit, SessionsAI says what, and starts nothing until you delete it.
+
+**Only files that are there get a new one.** A role whose file you deleted stays away, and Add Agents can add it later. An agent of your own under one of the three names is left out. The confirmation names both.
+
+**A mix of old and new agents is refused**, since the three have to say the same about how work is done. If Claude stopped halfway through putting the new files in place, go on in that session, or copy the rest from `.claude/agents-new/` yourself. Don't run Add Agents before the changeover if one of the old files is missing: it would write that one in the new kind, and leave you with a mix.
+
+In the `dontAsk` mode Claude Code refuses to write in `.claude`, so choose another one for this.
 
 ### What keeps the agents from merging by themselves
 

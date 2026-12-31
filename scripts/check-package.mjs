@@ -36,8 +36,13 @@ export const REQUIRED = [
   'templates/agents/orchestrator.md',
   'templates/agents/reviewer.md',
   'templates/agents/worker.md',
-  // What Tailor Agents with Claude… asks (src/vaultTailor.ts).
+  // What Tailor Agents with Claude… asks, and the first role files, which it compares old ones with (src/vaultTailor.ts,
+  // src/vaultChangeover.ts).
+  'templates/agents/tailor/changeover.md',
   'templates/agents/tailor/tailor.md',
+  'templates/agents/template-1/orchestrator.md',
+  'templates/agents/template-1/reviewer.md',
+  'templates/agents/template-1/worker.md',
   'templates/agents/ways/in-the-folder.md',
   'templates/agents/ways/in-the-folder-live-ask.md',
   'templates/agents/ways/in-the-folder-live-auto.md',

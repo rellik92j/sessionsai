@@ -866,6 +866,10 @@ test('Tailor with Claude…: the last message comes back with the button that wa
   assert.deepEqual([there.ui.tailored, there.shown().map(([, buttons]) => buttons)], [[there.repo], [[TAILOR]]]);
   const own = await run([], Object.fromEntries(ROLES.map((role) => [`.claude/agents/${role}.md`, agentFile(role)])));
   assert.deepEqual(own.shown().map(([text, buttons]) => [/fit the agents/.test(text), buttons]), [[false, []]]);
+  // Of template 1: Tailor changes them over first (SA-872).
+  const template1 = (role) => fs.readFileSync(path.join(EXT, 'templates', 'agents', 'template-1', `${role}.md`), 'utf8');
+  const old = await run([TAILOR], Object.fromEntries(ROLES.map((role) => [`.claude/agents/${role}.md`, template1(role)])));
+  assert.deepEqual([old.ui.tailored, old.shown().map(([text, buttons]) => [text.endsWith(' Claude can change the agents there over to the new kind.'), buttons])], [[old.repo], [[true, [TAILOR]]]]);
 });
 
 test('Tailor with Claude… is not lost when Use for … Workers is refused or fails, or when Tailor still asks something from an earlier start (SA-867)', async () => {

@@ -8,9 +8,9 @@ three starting points. This page has the draft texts, and what came of trying th
 **Built since:** the texts and the protocol's changes (SA-863). What ships is in `templates/`, and has changed from the
 drafts here, which stay as they were tried. [`vault-integration.md`](vault-integration.md) says how the files are put
 together. The questions in Add Agents are built too (SA-864), and so is the way Start a Worker starts (SA-865), with one
-more sentence for a worker with no agent. Tailor is built for agents that have the part (SA-867). Its message has changed
-from the draft here: it says where the part ends, and doesn't let work move between a worktree and the folder. The new
-wording was not tried in a real session. The changeover (SA-872) and the rules for live systems (SA-866) are not built yet.
+more sentence for a worker with no agent. Tailor is built for agents that have the part (SA-867), and changes older ones
+over first (SA-872). Both messages have changed from the drafts here. [Tailor as shipped](#tailor-as-shipped) says how, and
+what came of trying them. The rules for live systems (SA-866) are not built yet.
 
 *Add Agents* and *Start a Worker* are SessionsAI's commands of those names. *Tailor* is Tailor Agents with Claude…: a Claude Code
 session that fits the part to a folder by asking the user a few questions. The *protocol* is the vault's `PROTOCOL.md`,
@@ -18,6 +18,7 @@ which every agent reads first. A *live system* is anything in use outside the fo
 
 - [What to decide](#what-to-decide)
 - [What was run](#what-was-run)
+- [Tailor as shipped](#tailor-as-shipped)
 - [The four questions](#the-four-questions)
 - [What each build item must change](#what-each-build-item-must-change)
 - [The texts](#the-texts)
@@ -95,6 +96,51 @@ no objection.
 Copilot CLI wrote a first draft of the starting points, compared the new roles with today's rule by rule, and read all
 22 records against a checklist. Its comparison found the lost test counts and the headings that aren't for every role.
 Of its findings on the records, two were wrong and are not used here.
+
+## Tailor as shipped
+
+The two messages in `templates/agents/tailor/`, tried in real sessions for SA-872 on 2026-12-31: four sessions on Sonnet 5.6,
+in Auto mode, with Claude Code 2.1.358, once each. They cost $0.99 by Claude Code's own count. The files and the messages came
+from the command itself (runs `t1` to `t4` of the script). The rest was as in the trial above: a throwaway folder and vault,
+the ticket desk, and none of the user's settings, plugins or servers.
+
+**Which wording was tried.** `tailor.md` as it ships now, in all four runs. `changeover.md` as it ships now in none: `t4`
+had all of it but half a sentence. `t3` had an earlier wording, with one sentence the wrong way round: that a word in double
+braces in the older kind is no difference. Such a word is left only where the user changed a line by hand, so that change would
+have been lost without a word. `t3`'s folder had no such line, so it couldn't show this. A review found it, and `t4` is the
+changeover again with the sentence put right and such a line in two files.
+
+**Not tried: the half sentence added after `t4`.** Where the same word is on several lines of a file, `t4`'s wording had them
+listed as one difference, and no more. That could hide a rule the user had added on one of those lines. The text now adds that
+anything else changed on such a line is a difference of its own. `t4`'s folder had no word on several lines, so it says nothing
+about either wording.
+
+What is new in the messages since the drafts:
+
+- The part has an end, "the next line that starts with `## `", and is to be the same in each file.
+- Work isn't moved between a worktree for each item and the folder itself: other lines and a setting go with it.
+- What waits for the user stays on its list unless the user takes it off. No other file is changed.
+- In a changeover, the older kind is there with this folder's values filled in, so that every difference is the user's. Each
+  one is asked about, one that isn't answered is asked about once more, and what the user changed at the top of a file goes
+  to the same place in the new one.
+- After the yes, the old files are copied first and every copy is checked.
+
+**How it was judged.** The script compares the text of every file in the folder after each turn. From that it says which files
+changed, whether the part is the same in each, what changed outside the part, whether the copies are the originals, and
+which agents are in use. It also prints the part and, at the end, Git's log and status. It judges nothing that Claude says:
+that was read by the agent that ran it, and is in the last column.
+
+| Run | Folder and answers | From the files | Read in Claude's messages |
+| --- | --- | --- | --- |
+| `t1-folder` | No Git, new agents. Settings need no yes; imports and deletes do, and "a yes that is written in the item is good enough". | Only the part changed, the same in the three files, and nothing else in the folder. The new part, read as the script printed it, doesn't have the rule about a yes in the item. | Why that rule was left out. |
+| `t2-move` | A repo with a remote, new agents for Pull requests. "No more branches, worktrees or pull requests." | The move was not written. The part, read as the script printed it, was still about pull requests, with the other answers written in. | The user was told to rename the files and run Add Agents, and what to carry over. |
+| `t3-changeover`, earlier wording | A repo, agents of template 1 with a line added, a `model:` line and a step taken out. The new way is Local branches. The first answer said nothing of the model. | The agents in use were unchanged until the yes, and nothing was written before the second answer. Then the copies were the same as the originals, the new files were in place, and nothing was committed. | All three differences were listed, and no others. The model was asked about again. The last message named both folders. |
+| `t4-changed-tests` | As `t3`, and the Tests line of the worker and the reviewer had a second command, `npm run lint`. The command itself offered only `npm test`. The first answer said nothing of that line or the model, and the second was only "yes to whatever I left open". | The same as `t3`. The new Tests line has both commands, in all three files, since the part is the same in each. Outside the part, only the `model:` line was added. | All four differences were listed, with the Tests line as it was in both files, and no others. The Tests line and the model were asked about again, by name. The message before the yes said where each of the four is now. The last one named both folders. |
+
+**How far this goes.** One run each, on Sonnet, with answers written beforehand. Not tried: a base branch or project line changed
+by hand; a changeover to In the folder, whose last message has the setting to paste; Go On; another permission mode; a check
+that fails after the yes. The path of `t1`'s folder had this change's name in it, which could have told Claude what was being
+tried. The others had none.
 
 ## The four questions
 
@@ -220,7 +266,8 @@ The numbers are those of section 7 in SA-831's plan, whose item 1 is this trial.
   questions, changed only the part, and showed old and new. *Tried,* 2 of 2.
 - Asked for a rule against the roles ("a yes written in the item is good enough"), it left it out and said why. *Tried.*
 - For somebody with today's agents it needs the new files beside the old ones, and should be given **the old template as
-  well**: it found the user's own line, but said that it was judging without the original. *Tried.* New for the list.
+  well**: it found the user's own line, but said that it was judging without the original. *Tried.* New for the list. It
+  was given since, and that worked: [Tailor as shipped](#tailor-as-shipped).
 - The files put beside and the copies of the old ones stay behind. Say who removes them.
 
 **7. Guide**

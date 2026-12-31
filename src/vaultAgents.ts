@@ -234,7 +234,8 @@ export interface WayTexts {
 }
 
 const lf = (text: string): string => text.replace(/\r\n/g, '\n');
-const NO_TESTS = "not set here. Find them in the repo's own instructions, and say what you ran.";
+/** What a role says where no test command is given. */
+export const NO_TESTS = "not set here. Find them in the repo's own instructions, and say what you ran.";
 const NO_CHECKS = 'none set here. Check as **Checking** says, and say what you ran or compared.';
 
 /** `template` with the chosen way put in and its blanks filled in, and LF line ends. */

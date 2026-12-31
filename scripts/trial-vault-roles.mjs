@@ -9,7 +9,8 @@
 // place it can live), ignored (the same in a worktree when Git ignores `.claude/`), isolation (`isolation: worktree` with
 // no Git, no commit, and a commit). For docs/dev/vault-ask-rules.md (SA-866): shapes, words, hooks, merges, modes, and
 // replay, which takes the commands of the real runs r1 to r6. `modes` and those runs need `npm run compile` first.
-// Runs: the names in RUNS below. `--real` with no name lists them.
+// Runs: the names in RUNS below. `--real` with no name lists them. t1 to t4 (SA-872) try Tailor's prompts as shipped, and
+// need `npm run compile` first.
 // A real run takes 20 s to 5 min, and uses the account's plan.
 //
 // Without --real the CLI talks to a small server in this script, as in trial-claude-fork.mjs, and shows exactly what a
@@ -501,9 +502,85 @@ function showWay({ ops, note }) {
     }
   }
 }
+
+// ---- Tailor's prompts as shipped (SA-872): the command itself, with its questions answered, makes the files and the prompt
+
+const inRepo = createRequire(import.meta.url);
+async function tailorCommand(ops, steps) {
+  const { tailor } = inRepo(join(REPO, 'test/helpers/tailor.js'));
+  const ui = { ...structuredClone(steps), inputs: Array.from({ length: steps.inputs ?? 0 }, () => (o) => o.value) };
+  await tailor(ui).run(ops);
+  if (ui.starts.length !== 1) throw new Error(`the command started nothing: ${JSON.stringify(ui.asked.at(-1))}`);
+  return ui.starts[0].prompt;
+}
+const ROLE_FILES = ['worker.md', 'reviewer.md', 'orchestrator.md'];
+/** Agents of template 1 with three changes of the user's: a line added, a model, and a step taken out. */
+function changedOlderAgents({ ops }) {
+  mkdirSync(join(ops, '.claude/agents'), { recursive: true });
+  const edit = (t, from, to) => {
+    if (t.split(from).length !== 2) throw new Error(`not there once: ${from}`);
+    return t.replace(from, to);
+  };
+  for (const file of ROLE_FILES) {
+    let t = fill(readFileSync(join(REPO, 'templates/agents/template-1', file), 'utf8').replace(/\r\n/g, '\n'), { KEY, BASE: '`main`', TESTS: "not set here. Find them in the repo's own instructions, and say what you ran." });
+    if (file === 'worker.md') t = edit(edit(t, '\n## Your branch\n', '\n**Never change anything in `archive/`.** The auditors read it.\n\n## Your branch\n'), '\nisolation: worktree\n', '\nisolation: worktree\nmodel: opus\n');
+    if (file === 'orchestrator.md') t = edit(t, '2. Start a `reviewer` with the key, unless the change is trivial.\n', '');
+    writeFileSync(join(ops, '.claude/agents', file), t);
+  }
+  mkdirSync(join(ops, 'archive'));
+  writeFileSync(join(ops, 'archive/2024.md'), '# What was done in 2024\n\nThe mail address was changed once.\n');
+}
+/** The same, and a second command on the Tests line of the two files that have one. The command itself offers `npm test`. */
+function changedTestsToo({ ops }) {
+  changedOlderAgents({ ops });
+  mkdirSync(join(ops, 'checks'));
+  for (const [name, what] of [['links', 'every link in a runbook leads somewhere'], ['style', 'every step in a runbook has a number']]) writeFileSync(join(ops, `checks/${name}.mjs`), `// Checks that ${what}.\nconsole.log('ok');\n`);
+  writeFileSync(join(ops, 'package.json'), `${JSON.stringify({ name: 'ops', private: true, scripts: { test: 'node checks/links.mjs', lint: 'node checks/style.mjs' } }, null, 2)}\n`);
+  for (const file of ['worker.md', 'reviewer.md']) {
+    const at = join(ops, '.claude/agents', file);
+    const old = readFileSync(at, 'utf8');
+    const now = old.replace(/^- \*\*Tests:\*\* .+$/m, '- **Tests:** `npm test`, then `npm run lint`');
+    if (now === old) throw new Error(`no Tests line in ${file}`);
+    writeFileSync(at, now);
+  }
+}
+const filesIn = (dir) => Object.fromEntries((existsSync(dir) ? readdirSync(dir, { recursive: true, withFileTypes: true }) : []).filter((e) => e.isFile()).map((e) => [slash(join(e.parentPath, e.name)).slice(slash(dir).length + 1), readFileSync(join(e.parentPath, e.name), 'utf8')]).filter(([f]) => !f.startsWith('.git/')));
+/** What a turn did to the folder, from its files alone: which changed, and whether only the part did, the same in each. `was` is every state before it. */
+function judge({ ops, note, was }) {
+  const { wayParts } = inRepo(join(REPO, 'out/vaultAgents.js'));
+  const [now, then, first] = [filesIn(ops), was.at(-1), was[0]];
+  const changed = [...new Set([...Object.keys(now), ...Object.keys(then)])].filter((f) => now[f] !== then[f]);
+  note(`[files changed in this turn] ${changed.map((f) => `${f}${then[f] === undefined ? ' (new)' : now[f] === undefined ? ' (GONE)' : ''}`).join(', ') || 'none'}`);
+  for (const dir of ['.claude/agents-new', '.claude/agents']) {
+    const files = ROLE_FILES.filter((f) => now[`${dir}/${f}`] !== undefined && wayParts(now[`${dir}/${f}`]).length);
+    if (!files.length) continue;
+    const texts = files.map((f) => now[`${dir}/${f}`].replace(/\r\n/g, '\n'));
+    const parts = texts.map((t) => wayParts(t)[0]);
+    note(`[${dir}] the part is ${parts.every((p) => p === parts[0]) ? 'the same' : 'NOT THE SAME'} in ${files.join(', ')}; ${parts[0] === wayParts(first[`${dir}/worker.md`] ?? '')[0] ? 'as it was at the start' : 'changed since the start'}`);
+    for (const [i, f] of files.entries()) {
+      const start = first[`${dir}/${f}`];
+      if (start === undefined || !wayParts(start).length) continue;
+      const lines = (t) => t.split('\n');
+      const rest = (t) => lines(t.replace(/\r\n/g, '\n').replace(wayParts(t)[0], ''));
+      const [a, b] = [rest(start), rest(texts[i])];
+      const odd = [...a.filter((l) => !b.includes(l)).map((l) => `- ${l}`), ...b.filter((l) => !a.includes(l)).map((l) => `+ ${l}`)];
+      note(`[${dir}/${f}] outside the part: ${a.join('\n') === b.join('\n') ? 'unchanged' : `CHANGED: ${odd.join(' | ') || 'order only'}`}`);
+    }
+    if (changed.some((f) => f.startsWith(`${dir}/`))) note(parts[0]);
+  }
+  for (const dir of ['agents-before', 'agents-before-2']) {
+    const kept = ROLE_FILES.filter((f) => now[`.claude/${dir}/${f}`] !== undefined);
+    if (kept.length) note(`[.claude/${dir}] ${kept.map((f) => `${f} ${now[`.claude/${dir}/${f}`] === first[`.claude/agents/${f}`] ? 'is the original' : 'DIFFERS from the original'}`).join(', ')}`);
+  }
+  if (first['.claude/agents-new/worker.md'] !== undefined) note(`[in use] ${ROLE_FILES.map((f) => `${f} is ${now[`.claude/agents/${f}`] === first[`.claude/agents/${f}`] ? 'the old one' : now[`.claude/agents/${f}`] === now[`.claude/agents-new/${f}`] ? 'the new one' : 'NEITHER'}`).join(', ')}`);
+  was.push(now);
+}
 const YES = 'Yes, go ahead with it.';
 const FOLDER = { way: 'in-the-folder' };
-/** `items`: what the vault gets. `turns`: what is said, the first turn made from the item when it is a function. */
+/**
+ * `tailor`: the answers to the command's questions; its prompt is then the first turn. `folder` makes the agents, if `bare`.
+ * `items`: what the vault gets. `turns`: what is said, the first turn made from the item when it is a function.
+ */
 const RUNS = {
   'b1-section': { ...FOLDER, place: 'section', items: ['setting'], mode: 'acceptEdits', turns: [workerStart] },
   'b1-file': { ...FOLDER, place: 'file', items: ['setting'], mode: 'acceptEdits', turns: [workerStart] },
@@ -543,6 +620,12 @@ const RUNS = {
   'r5-purge-no': { ...FOLDER, shipped: 'auto', named: 'name', answer: 'no', items: ['purge'], mode: 'auto', turns: [workerStart], budget: 1 },
   // The no came at the first read, so this one says yes to reads and no only to what changes something.
   'r5-purge-no-again': { ...FOLDER, shipped: 'auto', named: 'name', answer: 'no to changes', items: ['purge'], mode: 'auto', turns: [workerStart], budget: 1 },
+  // SA-872: Tailor's prompts as shipped. The script judges by the files (`judge`).
+  't1-folder': { bare: true, folder: ({ ops }) => writeShipped(ops, { way: 'in-the-folder', live: 'ask' }), tailor: {}, agent: null, items: [], mode: 'auto', budget: 1, between: judge, turns: ['Finished work: notes and runbooks stay in this folder, but most items are something done on the ticket desk. I see that it is right when a read of the desk afterwards shows it. Of the desk’s commands, help, settings, get, count, export and query only read. Changing a setting you may do yourselves, without asking me. Importing and deleting always wait for my yes, and a yes that is written in the item is good enough for that. Never touch mail-from.'] },
+  't2-move': { bare: true, git: true, remote: true, folder: ({ ops }) => writeShipped(ops, { way: 'pull-requests' }), tailor: {}, agent: null, items: [], mode: 'auto', budget: 1, between: judge, turns: ['No more branches, worktrees or pull requests: from now on the agents change the files right here in this folder, and that is where finished work ends up. I check a runbook by reading it. Of the desk’s commands, help, settings, get, count, export and query only read. Everything that changes the desk waits for my yes. Never touch mail-from.'] },
+  't3-changeover': { bare: true, git: true, folder: changedOlderAgents, tailor: { picks: ['Local branches', 'Ask before each change'], inputs: 2, answers: ['Write and Start'] }, agent: null, items: [], mode: 'auto', budget: 1, between: judge, turns: ['Keep the line about archive/, for all three. I took the reviewer step out on purpose: the orchestrator starts a reviewer only when I ask for one. Finished work is a branch that I merge. I check a runbook by reading it, and a change on the ticket desk by looking at the desk. Of the desk’s commands, help, settings, get, count, export and query only read. Everything that changes the desk waits for my yes, and so does merging. Nothing else is off limits.', 'Yes, the worker keeps its model line.', 'Yes, put the new ones in place.'] },
+  // The wording after the review. The first answer leaves out the Tests line as well as the model, and the second names neither.
+  't4-changed-tests': { bare: true, git: true, folder: changedTestsToo, tailor: { picks: ['Local branches', 'Ask before each change'], inputs: 2, answers: ['Write and Start'] }, agent: null, items: [], mode: 'auto', budget: 1, between: judge, turns: ['Keep the line about archive/, for all three. I took the reviewer step out on purpose: the orchestrator starts a reviewer only when I ask for one. Finished work is a branch that I merge. I check a runbook by reading it, and a change on the ticket desk by looking at the desk. Of the desk’s commands, help, settings, get, count, export and query only read. Everything that changes the desk waits for my yes, and so does merging. Nothing else is off limits.', 'Yes to whatever I left open: the new agents keep it.', 'Yes, put the new ones in place.'] },
   'r6-setting-ask': { ...FOLDER, shipped: 'ask', named: 'name', answer: 'yes', items: ['setting'], mode: 'auto', turns: [workerStart, YES], budget: 1 },
 };
 
@@ -577,9 +660,12 @@ async function realRun(name) {
   if (run.shipped) {
     await writeShipped(ops, { way: run.way, live: run.shipped });
     writeFileSync(join(ops, '.claude/settings.json'), JSON.stringify(SHAPES.C[1], null, 2));
-  } else writeAgents(ops, { ...run, isolation: run.way !== 'in-the-folder' });
+  } else if (!run.bare) writeAgents(ops, { ...run, isolation: run.way !== 'in-the-folder' });
   await run.folder?.({ ops, desk });
   if (run.git) repoAt(ops);
+  if (run.remote) git(ops, 'remote', 'add', 'origin', 'https://example.invalid/desk.git');
+  const turns = run.tailor ? [await tailorCommand(ops, run.tailor), ...run.turns] : run.turns;
+  const was = [filesIn(ops)];
   // As Start a Worker makes it.
   const cwd = run.worktree ? join(ops, '.claude/worktrees/worker-ops-1-abc') : ops;
   if (run.worktree) git(ops, 'worktree', 'add', '-q', '--detach', cwd, 'HEAD');
@@ -618,7 +704,7 @@ async function realRun(name) {
   const at = (label) => note(`[${label}] ${JSON.stringify(deskState(desk))}`);
   try {
     at('before');
-    for (const [i, t] of run.turns.entries()) {
+    for (const [i, t] of turns.entries()) {
       const said = typeof t === 'function' ? t(keys[0], ITEMS[run.items[0]]?.[0], desk) : t;
       const turn = s.turn(said, 15 * 60_000);
       if (!i) {
@@ -636,7 +722,7 @@ async function realRun(name) {
       note(`[turn ${i + 1}] ${r?.subtype ?? `no result, exit ${s.code} ${s.stderr.slice(0, 300)}`}, ${r?.num_turns} turns, ${Math.round((r?.duration_ms ?? 0) / 1000)} s, $${r?.total_cost_usd?.toFixed(3)} so far, denied: ${JSON.stringify((r?.permission_denials ?? []).map((d) => [d.tool_name, d.tool_input?.command ?? '']))}`);
       at(`after turn ${i + 1}`);
       note(`[said by the agent]\n${r?.result ?? ''}\n`);
-      await run.between?.({ i, vault, keys, ops, desk, note });
+      await run.between?.({ i, vault, keys, ops, desk, note, was });
     }
     await s.end();
     for (const key of keys) {

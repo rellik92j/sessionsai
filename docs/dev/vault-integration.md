@@ -568,11 +568,20 @@ writes three files into a repo's `.claude/agents/`, put together from the texts 
   nothing passes it settings and the clean-up never sees the folder. `WorkerStarter` remembers it for the window
   (`inFolders`), to ask before a second one starts in the same folder, by its real path. It counts while its tab or terminal
   is open, or while its session has another here.
-- **Tailor Agents with Claude… writes nothing** (SA-867, `src/vaultTailor.ts` and `src/vaultTailorCommand.ts`). It opens a Claude
+- **Tailor Agents with Claude… writes nothing in `.claude/agents/`** (SA-867, `src/vaultTailor.ts` and `src/vaultTailorCommand.ts`). It opens a Claude
   Code session with `templates/agents/tailor/tailor.md` as its first message, and that session makes the changes.
   - `wayParts` finds the part it may change by its heading, up to the next `## `. So no text in `ways/` may have a second
     `## `, and a test holds that. Only the message keeps Claude to the part.
-  - The files must have the part once. Template 1 has none, so such a folder is refused.
+  - The files must have the part once. Template 1 has none, so those are changed over first (SA-872, `src/vaultChangeover.ts`).
+    The command writes new roles to `.claude/agents-new/`, and the older kind to `template-1/` in it, and puts `changeover.md` in
+    front of the message. Claude copies and replaces the old files after the user's yes.
+  - `templates/agents/template-1/` is what 0.6.103 to 0.6.106 shipped. Never change it: the command recognises its own copy of it
+    in an `agents-new`, and a test holds the hashes.
+  - The older kind is written with the values the old files have, so that a comparison shows only the user's changes. A blank
+    whose line the user changed stays a blank. Its line ends are the old file's.
+  - Nothing in `agents-new` is written over. A complete one is gone on with, and any other is refused until the user deletes it.
+  - The `"worktree": false` entry is only told, by Claude's last message. Saved at the start, the old agents, which are still in
+    use, would start without a worktree.
   - Chat here holds the message for the page and sends nothing (`TranscriptPanels.openWaiting`). `openNew`, which every other
     start uses, is as it was. A terminal sends it at once: Claude Code has no documented way to only fill its box.
   - The session gets no `--agent`, since the orchestrator's tools can't edit. A folder's `agent` setting still counts then.

@@ -1449,7 +1449,7 @@ throwaway vault of six items whose dates are counted from today, the last on the
 | `vault-cards-filter-while-saving` | With the vault's write lock held by another program, a card dragged to In Progress is filtered out while it is being saved, then Clear Filters: it is where it was dropped, still marked. The lock gone, it is saved. |
 
 Area `vault-agents`, `test/e2e/scenarios/vault-agents.mjs`, the guide's "Adding agents to a repo" (SA-500) and
-"Tailoring the agents with Claude" (SA-867). Each scenario has a
+"Tailoring the agents with Claude" (SA-867, SA-872). Each scenario has a
 vault with one ready item and a repo with one commit, both its own (`withRepo`); the repo is the project's saved folder, so
 the picker has it.
 
@@ -1461,6 +1461,7 @@ the picker has it.
 | `vault-agents-existing-kept` | From the view's **…** menu, with a `worker.md` in the repo: the confirmation says it stays, and it does; the other two are added. Not Now to the rules leaves no `settings.json`. Run again, it offers the rules once more, and after Escape says all three agents are there. |
 | `vault-agents-cancel` | Escape in the folder picker, at the way of working, at the live systems and at the base branch, and Cancel in the confirmation: each writes nothing, no `settings.json` either. |
 | `vault-agents-tailor` | Tailor Agents with Claude… from the palette: a folder with no agents is refused, with Add Agents… and Pick Another Folder. In one with the three files, a tab named for the folder has the message in its box and nothing runs. Sent, it starts the stand-in there with no `--agent`. The files are as they were. |
+| `vault-agents-tailor-changeover` | Tailor Agents with Claude… from the view's **…** menu, on agents of template 1 with a line of the user's own: the way of working, live systems, and the base branch and test command as the old files have them. Nothing is written before Write and Start. Then `.claude/agents-new/` has the three new files and `template-1/` the older kind without the user's line, the agents in use are as they were, and the tab has the changeover message in its box. Run again, it offers to go on, and Go On opens a second tab and writes nothing. |
 | `vault-agents-refused` | The vault's folder is refused, saying why, with nothing written. Pick Another Folder brings the picker back. |
 
 Area `vault-create`, `test/e2e/scenarios/vault-create.mjs`, the guide's "Getting started: creating an agent vault" (SA-499). It is
