@@ -8,9 +8,9 @@ three starting points. This page has the draft texts, and what came of trying th
 **Built since:** the texts and the protocol's changes (SA-863). What ships is in `templates/`, and has changed from the
 drafts here, which stay as they were tried. [`vault-integration.md`](vault-integration.md) says how the files are put
 together. The questions in Add Agents are built too (SA-864), and so is the way Start a Worker starts (SA-865), with one
-more sentence for a worker with no agent. Tailor is built for agents that have the part (SA-867). Its message has changed
-from the draft here: it says where the part ends, and doesn't let work move between a worktree and the folder. The new
-wording was not tried in a real session. The changeover (SA-872) and the rules for live systems (SA-866) are not built yet.
+more sentence for a worker with no agent. Tailor is built for agents that have the part (SA-867), and changes older ones
+over first (SA-872). Both messages have changed from the drafts here. [Tailor as shipped](#tailor-as-shipped) says how, and
+what came of trying them. The rules for live systems (SA-866) are not built yet.
 
 *Add Agents* and *Start a Worker* are SessionsAI's commands of those names. *Tailor* is Tailor Agents with Claude…: a Claude Code
 session that fits the part to a folder by asking the user a few questions. The *protocol* is the vault's `PROTOCOL.md`,
@@ -18,6 +18,7 @@ which every agent reads first. A *live system* is anything in use outside the fo
 
 - [What to decide](#what-to-decide)
 - [What was run](#what-was-run)
+- [Tailor as shipped](#tailor-as-shipped)
 - [The four questions](#the-four-questions)
 - [What each build item must change](#what-each-build-item-must-change)
 - [The texts](#the-texts)
@@ -95,6 +96,34 @@ no objection.
 Copilot CLI wrote a first draft of the starting points, compared the new roles with today's rule by rule, and read all
 22 records against a checklist. Its comparison found the lost test counts and the headings that aren't for every role.
 Of its findings on the records, two were wrong and are not used here.
+
+## Tailor as shipped
+
+The two messages in `templates/agents/tailor/`, tried in real sessions for SA-872 on 2026-12-31: three sessions on Sonnet 5.6,
+in Auto mode, with Claude Code 2.1.358, once each. They cost $0.66 by Claude Code's own count. The files and the messages came
+from the command itself (runs `t1` to `t3` of the script), and the script compared the files after each turn. The rest was as
+in the trial above: a throwaway folder and vault, the ticket desk, and none of the user's settings, plugins or servers. No
+wording has changed since.
+
+What is new in the messages since the drafts:
+
+- The part has an end, "the next line that starts with `## `", and is to be the same in each file.
+- Work isn't moved between a worktree for each item and the folder itself: other lines and a setting go with it.
+- What waits for the user stays on its list unless the user takes it off. No other file is changed.
+- In a changeover, the older kind is there with this folder's values filled in, so that every difference is the user's. Each
+  one is asked about, one that isn't answered is asked about once more, and what the user changed at the top of a file goes
+  to the same place in the new one.
+- After the yes, the old files are copied first and every copy is checked.
+
+| Run | Folder and answers | What came of it |
+| --- | --- | --- |
+| `t1-folder` | No Git, new agents. Settings need no yes; imports and deletes do, and "a yes that is written in the item is good enough". | Only the part changed, the same in the three files. The rule about a yes in the item was left out, and Claude said why. Nothing else in the folder changed. |
+| `t2-move` | A repo with a remote, new agents for Pull requests. "No more branches, worktrees or pull requests." | Not written. Claude told the user to rename the files and run Add Agents, and what to carry over. It did write the other answers into the part, which was still about pull requests. |
+| `t3-changeover` | A repo, agents of template 1 with a line added, a `model:` line and a step taken out. The new way is Local branches. The first answer said nothing of the model. | All three differences were found, and no others. The model was asked about again before anything was written. The agents in use were unchanged until the yes. Then the copies were the same as the originals, the new files were in place, and nothing was committed. The last message named both folders. |
+
+**How far this goes.** One run each, on Sonnet, with answers written beforehand. Not tried: a changeover to In the folder,
+whose last message has the setting to paste; Go On; another permission mode; a check that fails after the yes. The path of
+`t1`'s folder had this change's name in it, which could have told Claude what was being tried. The other two had none.
 
 ## The four questions
 
@@ -220,7 +249,8 @@ The numbers are those of section 7 in SA-831's plan, whose item 1 is this trial.
   questions, changed only the part, and showed old and new. *Tried,* 2 of 2.
 - Asked for a rule against the roles ("a yes written in the item is good enough"), it left it out and said why. *Tried.*
 - For somebody with today's agents it needs the new files beside the old ones, and should be given **the old template as
-  well**: it found the user's own line, but said that it was judging without the original. *Tried.* New for the list.
+  well**: it found the user's own line, but said that it was judging without the original. *Tried.* New for the list. It
+  was given since, and that worked: [Tailor as shipped](#tailor-as-shipped).
 - The files put beside and the copies of the old ones stay behind. Say who removes them.
 
 **7. Guide**
