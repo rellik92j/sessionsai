@@ -72,15 +72,21 @@ export async function publishCommands(repo: string): Promise<string[]> {
   return out;
 }
 
-/** The commands in what the user typed, each once. They are separated by commas. */
-export const typedCommands = (typed: string): string[] => [...new Set(typed.split(',').map((c) => c.trim().replace(/\s+/g, ' ')).filter(Boolean))];
+/**
+ * The commands in what the user typed, each once. They are separated by commas. A program's `.exe` or `.cmd` goes: agents
+ * leave it out, and the rule for the bare name matches both. Capitals stay as typed: a rule for Bash tells them apart, so
+ * in lower case it would miss a name that has some, such as `powershell -Command "Remove-ADUser …"`.
+ */
+export const typedCommands = (typed: string): string[] => [
+  ...new Set(typed.split(',').map((c) => c.trim().replace(/\s+/g, ' ').replace(/^([^ ]+)\.(?:exe|cmd)(?= |$)/i, '$1')).filter(Boolean)),
+];
 
-/** Programs that run anything, and everyday ones: a rule on such a name alone asks about most of what an agent does. */
+/** Programs that run anything, and everyday ones: a rule on such a name alone asks about most of what an agent does. A version after it doesn't count. */
 const TOO_BROAD = new Set(
   (
     'bash cmd dash fish ksh powershell pwsh sh zsh ' +
-    'bun deno dotnet java node perl php py python python3 ruby ' +
-    'bunx cargo make npm npx pip pip3 pnpm poetry uv uvx yarn ' +
+    'bun deno dotnet java node perl php py python ruby ' +
+    'bunx cargo make npm npx pip pnpm poetry uv uvx yarn ' +
     'cat cd cp dir echo env exec find git grep head ls mkdir mv rm sed sudo tail'
   ).split(' '),
 );
@@ -88,20 +94,23 @@ const TOO_BROAD = new Set(
 /** Why what the user typed can't be made into rules, or undefined. Nothing typed is fine: no command, no rule. */
 export function commandsProblem(typed: string): string | undefined {
   for (const command of typedCommands(typed)) {
-    // Brackets, `*` and `\` mean something in a rule, and Claude Code takes a command apart at `|`, `&`, `;` and quotes. A `=`
+    // Brackets and `*` mean something in a rule, and Claude Code takes a command apart at `|`, `&`, `;` and quotes. A `=`
     // or `@` is more likely a password or a server than a part of the command's name.
-    const odd = /[^\p{L}\p{N}_.:/+ -]/u.exec(command)?.[0];
+    const odd = /[^\p{L}\p{N}_.:/\\+ -]/u.exec(command)?.[0];
     if (odd) {
       return `Leave out the ${odd} in ${command}. Give only the command's own words, such as kubectl apply.`;
     }
     const [name, ...rest] = command.split(' ');
-    if (/[:/]/.test(name)) {
-      return `Give ${name} without its folder. The rule finds the name behind any path.`;
+    // Agents write a path in full, in quotes or in a variable, and a rule with a folder in it, or with `node` before the
+    // script, misses all of those.
+    const folder = name.includes(':') ? name : command.split(' ').find((word) => /[/\\]/.test(word));
+    if (folder) {
+      return `Give ${folder} without its folder, and a script without what runs it, such as desk.mjs delete. The rule finds the name behind any path.`;
     }
     if (!/^[\p{L}\p{N}_]/u.test(name)) {
       return `${command} doesn't start with a command's name.`;
     }
-    if (!rest.length && TOO_BROAD.has(name.toLowerCase().replace(/\.(exe|cmd)$/, ''))) {
+    if (!rest.length && TOO_BROAD.has(name.toLowerCase().replace(/-?\d[\d.]*$/, ''))) {
       return `${name} alone would ask about almost everything. Name the part that changes things too.`;
     }
     if (!rest.length && name.length < 3) {

@@ -115,20 +115,26 @@ test('a merge with Git is asked about only for Local branches, with a remote or 
 test('what was typed as commands, and their rules: the name anywhere, and the subcommand as a word of its own', () => {
   assert.deepEqual(typedCommands('  kubectl   apply ,psql,, aws s3 rm,psql , '), ['kubectl apply', 'psql', 'aws s3 rm']);
   assert.deepEqual(typedCommands('  , '), []);
+  // Windows' endings go, so that both ways to type a name give one rule. Capitals stay: a rule for Bash tells them apart.
+  assert.deepEqual(typedCommands('kubectl.exe apply, kubectl apply, Desk.CMD set, psql.exe, my.exe.tool, desk run.cmd'), ['kubectl apply', 'Desk set', 'psql', 'my.exe.tool', 'desk run.cmd']);
+  assert.deepEqual(typedCommands('Remove-ADUser').flatMap(namedRules), ['Bash(*Remove-ADUser*)', 'PowerShell(*Remove-ADUser*)']);
+  // A script by its file name: the shape that the trial caught behind node, a path and a variable.
+  assert.deepEqual(namedRules('desk.mjs delete').filter((r) => r.startsWith('Bash')), ['Bash(*desk.mjs* delete *)', 'Bash(*desk.mjs* delete)']);
   assert.deepEqual(namedRules('psql'), ['Bash(*psql*)', 'PowerShell(*psql*)']);
   assert.deepEqual(namedRules('kubectl apply'), ['Bash(*kubectl* apply *)', 'PowerShell(*kubectl* apply *)', 'Bash(*kubectl* apply)', 'PowerShell(*kubectl* apply)']);
   assert.deepEqual(namedRules('aws s3 rm').slice(0, 1), ['Bash(*aws* s3 rm *)']);
 });
 
 test('what can not be a rule, or would ask about almost everything, is refused, naming it', () => {
-  for (const fine of ['', ' , ', 'psql', 'kubectl apply, psql', 'npm run db:migrate', 'git push', 'node tools/desk.mjs', 'az vm delete', 'Remove-ADUser', 'terraform apply -auto-approve', 'bash -c', 'wörk set']) assert.equal(commandsProblem(fine), undefined, fine);
+  for (const fine of ['', ' , ', 'psql', 'kubectl apply, psql', 'npm run db:migrate', 'git push', 'desk.mjs delete', 'kubectl.exe apply', 'python3.12 -m', 'az vm delete', 'Remove-ADUser', 'terraform apply -auto-approve', 'bash -c', 'wörk set']) assert.equal(commandsProblem(fine), undefined, fine);
   for (const [typed, why] of [
-    ...['(', ')', '*', '"', "'", '`', '|', '&', ';', '$', '<', '\\', '=', '@', '\u0000'].map((c) => [`psql, desk de${c}lete`, `Leave out the ${c} in desk de${c}lete.`]),
-    ['./desk delete', 'Give ./desk without its folder.'],
-    ['C:/tools/desk delete', 'Give C:/tools/desk without its folder.'],
+    ...['(', ')', '*', '"', "'", '`', '|', '&', ';', '$', '<', '=', '@', '\u0000'].map((c) => [`psql, desk de${c}lete`, `Leave out the ${c} in desk de${c}lete.`]),
+    ...['./desk', 'C:/tools/desk', 'C:\\tools\\desk', 'tools\\desk'].map((p) => [`${p} delete`, `Give ${p} without its folder, and a script without what runs it, such as desk.mjs delete.`]),
+    ...['tools/desk.mjs', 'C:/tools/desk.mjs', 'tools\\desk.mjs', './desk.mjs'].map((p) => [`psql, node ${p} delete`, `Give ${p} without its folder, and a script without what runs it, such as desk.mjs delete.`]),
     ['-n prod', "-n prod doesn't start with a command's name."],
-    ...['node', 'Python', 'bash', 'git', 'npm', 'cmd.exe'].map((c) => [`kubectl apply, ${c}`, `${c} alone would ask about almost everything.`]),
+    ...['node', 'Python', 'bash', 'git', 'npm', 'cmd.exe', 'python3', 'python3.12', 'Python3.12.exe', 'pip3', 'node22', 'bash-5.2'].map((c) => [`kubectl apply, ${c}`, `${c.replace('.exe', '')} alone would ask about almost everything.`]),
     ['gh', 'gh alone is inside many other words'],
+    ['gh.exe', 'gh alone is inside many other words'],
   ]) {
     assert.ok(commandsProblem(typed)?.startsWith(why), `${typed}: ${commandsProblem(typed)}`);
   }

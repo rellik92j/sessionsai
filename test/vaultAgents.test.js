@@ -761,27 +761,29 @@ test('the confirmation says what stands in the way: ignored files, agents in Git
   assert.deepEqual(ui.updates, [], 'the setting was changed without a click');
 });
 
-test('leaving any step writes nothing and sets nothing', async () => {
+test('leaving any step ends there, writes nothing and sets nothing', async () => {
   const vault = await makeVault({ APP: 'App', WEB: 'Web' });
   const repo = repoWith();
   const before = everything(repo);
   const steps = {
-    project: {},
-    folder: { picks: [theFirst] },
-    'the folder dialog': { picks: [theFirst, choose] },
-    'the way of working': { picks: [theFirst, theFirst], way: null },
-    'the live systems': { picks: [theFirst, theFirst], way: 'Local branches', live: null },
-    'the live systems, in the folder': { picks: [theFirst, theFirst], way: 'In the folder', live: null },
-    'the commands to ask about': { picks: [theFirst, theFirst], way: 'Local branches', commands: null },
-    'the checks': { picks: [theFirst, theFirst], way: 'In the folder' },
-    'the base branch': { picks: [theFirst, theFirst] },
-    'the test command': { picks: [theFirst, theFirst], inputs: [KEEP] },
-    'the confirmation': { picks: [theFirst, theFirst], inputs: [KEEP, KEEP] },
+    project: { end: 'project' },
+    folder: { end: 'folder', picks: [theFirst] },
+    'the folder dialog': { end: 'folder', picks: [theFirst, choose] },
+    'the way of working': { end: 'how work is done', picks: [theFirst, theFirst], way: null },
+    'the live systems': { end: 'changes outside the folder', picks: [theFirst, theFirst], way: 'Local branches', live: null },
+    'the live systems, in the folder': { end: 'changes outside the folder', picks: [theFirst, theFirst], way: 'In the folder', live: null },
+    'the commands to ask about': { end: 'commands to ask about', picks: [theFirst, theFirst], way: 'Local branches', commands: null },
+    'the checks': { end: 'checks', picks: [theFirst, theFirst], way: 'In the folder' },
+    'the base branch': { end: 'base branch', picks: [theFirst, theFirst] },
+    'the test command': { end: 'test command', picks: [theFirst, theFirst], inputs: [KEEP] },
+    'the confirmation': { end: `Add agents for APP to ${repo}?`, picks: [theFirst, theFirst], inputs: [KEEP, KEEP] },
   };
   for (const [what, ui] of Object.entries(steps)) {
     await adder(ui, { vault, candidates: [repo] }).run();
     await settle(); // Nothing is written or saved.
     assert.deepEqual([everything(repo), ui.updates], [before, []], `leaving ${what}`);
+    const { pick, box, text } = last(ui);
+    assert.equal((pick ?? box ?? text).replace('Add Agents to a Repo: ', ''), ui.end, `after leaving ${what}`);
     assert.ok(!ui.asked.some((a) => a.kind === 'error'), JSON.stringify(ui.asked));
   }
 });
