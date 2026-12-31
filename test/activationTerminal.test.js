@@ -1220,6 +1220,138 @@ process.stdin.on('end', () => {
   }
 });
 
+test('Copilot CLI killed in Assisted, then Continue in terminal and back: a message says so, and the next one in Ask me takes the session out of Assisted (SA-895)', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-copilot-assisted-'));
+  const repo = path.join(root, 'repo');
+  const copilotDir = path.join(root, 'copilot');
+  const ID = 'c0c0c0c0-3333-4222-8333-944455556666';
+  const sessionDir = path.join(copilotDir, 'session-state', ID);
+  // The mode the session's log has. A resume brings it back, and setMode writes it unless the session is in it already.
+  const logged = path.join(root, 'mode.txt');
+  const standIn = path.join(root, 'stand-in.js');
+  fs.writeFileSync(
+    standIn,
+    `const fs = require('fs');
+const { FrameReader, frame } = require(${JSON.stringify(path.join(__dirname, '..', 'out', 'copilotRuntime'))});
+const write = (m) => process.stdout.write(frame({ jsonrpc: '2.0', ...m }));
+const event = (type, data) => write({ method: 'session.event', params: { sessionId: ${JSON.stringify(ID)}, event: { type, id: type + process.pid, data } } });
+const logged = ${JSON.stringify(logged)};
+let mode = 'manual';
+const answer = {
+  connect: () => ({ ok: true, protocolVersion: 4, version: '1.0.129' }),
+  'session.resume': () => ((mode = fs.readFileSync(logged, 'utf8')), {}),
+  'session.permissions.getMode': () => ({ mode }),
+  'session.permissions.setMode': (p) => {
+    if (p.mode !== mode) fs.writeFileSync(logged, p.mode);
+    mode = p.mode;
+    return { success: true, mode };
+  },
+  'session.permissions.clearResumeEscalation': () => ((mode = 'manual'), { success: true }),
+  'session.permissions.folderTrust.isTrusted': () => ({ trusted: true }),
+  'user.settings.get': () => ({ settings: { sandbox: { value: { enabled: false }, default: { enabled: false }, isDefault: false } } }),
+  'session.sandbox.getState': () => ({ config: { enabled: false } }),
+  'session.tasks.list': () => ({ tasks: [] }),
+  'session.send': ({ prompt }) => {
+    setTimeout(() => {
+      event('user.message', { content: prompt });
+      event('assistant.message', { messageId: 'm', content: 'Done.', toolRequests: [] });
+      event('assistant.idle', {});
+    }, 20);
+    return { messageId: 'm-1' };
+  },
+  'runtime.shutdown': () => (setTimeout(() => process.exit(0), 50), null),
+};
+const reader = new FrameReader();
+process.stdin.on('end', () => process.exit(0));
+process.stdin.on('data', (d) => {
+  for (const m of reader.push(d)) if (m.id !== undefined && m.method) write({ id: m.id, result: answer[m.method]?.(m.params) ?? {} });
+});
+`,
+  );
+  const cp = require('child_process');
+  const realSpawn = cp.spawn;
+  const spawned = [];
+  cp.spawn = (exe, args, opts) => {
+    if (exe !== process.execPath || !args.includes('--headless')) {
+      return realSpawn(exe, args, opts);
+    }
+    spawned.push(realSpawn(process.execPath, [standIn], opts));
+    return spawned.at(-1);
+  };
+  try {
+    fs.mkdirSync(repo);
+    fs.mkdirSync(sessionDir, { recursive: true });
+    fs.writeFileSync(logged, 'manual');
+    fs.writeFileSync(path.join(sessionDir, 'workspace.yaml'), `id: ${ID}\ncwd: ${repo}\nsummary: "Copilot crash test"\n`);
+    const log = path.join(sessionDir, 'events.jsonl');
+    const old = new Date(Date.now() - 120_000);
+    fs.writeFileSync(
+      log,
+      [
+        { type: 'session.start', data: { sessionId: ID, version: 1, producer: 'copilot-agent', copilotVersion: '1.0.129', context: { cwd: repo } }, id: 'e-1', timestamp: old.toISOString() },
+        { type: 'user.message', data: { content: 'Start the Copilot crash test' }, id: 'e-2', timestamp: old.toISOString() },
+      ]
+        .map((r) => JSON.stringify(r) + '\n')
+        .join(''),
+    );
+    fs.utimesSync(log, old, old);
+    const state = {
+      projectsDir: path.join(root, 'claude'),
+      config: { copilotDir, vscodeUserDir: path.join(root, 'none'), copilotCommand: process.execPath, terminalLocation: 'panel' },
+      providers: {},
+      commands: {},
+      panels: [],
+      panelPosts: [],
+      errors: [],
+      terminals: [],
+      infos: [],
+    };
+    const { vscode } = await activateWithSidebar(state);
+    const warnings = [];
+    vscode.window.showWarningMessage = async (m) => (warnings.push(m), undefined);
+    await state.commands['claudeSessions.openTranscript']({ sessionKey: `copilot-cli:${ID}` });
+    const panel = state.panels[0];
+    const bar = () => state.panelPosts.filter((m) => m.type === 'chatState').at(-1);
+    const turn = async (text, permissionMode) => {
+      state.panelPosts.length = 0;
+      await panel.onMessage({ command: 'chatSend', text, permissionMode });
+      await waitFor(() => state.panelPosts.some((m) => m.type === 'chatState' && m.busy) && bar().busy === false, `the turn "${text}" to end`, 15_000);
+    };
+    const toTerminalAndBack = async () => {
+      await panel.onMessage({ command: 'chatToTerminal' });
+      const out = state.terminals.at(-1);
+      assert.deepEqual([out.shellArgs, bar().terminalOut], [['--resume', ID], true]);
+      out.terminal.exitStatus = { code: 0, reason: 2 };
+      state.panelPosts.length = 0;
+      await panel.onMessage({ command: 'backToChat' });
+      await waitFor(() => state.panelPosts.some((m) => m.type === 'backHere'), 'the tab to come back to Chat here');
+    };
+
+    await turn('one', 'assisted');
+    assert.equal(fs.readFileSync(logged, 'utf8'), 'assisted');
+    spawned[0].kill();
+    await waitFor(() => bar().running === false, 'the tab to know that it is gone', 15_000);
+    assert.deepEqual(warnings, []);
+
+    await toTerminalAndBack();
+    const said =
+      'About the chat with "Copilot crash test": Copilot CLI ended before it could take this session out of Assisted, so the session still runs with Assisted permissions in the terminal. A message sent in the chat with another mode picked changes that. You can also type /permissions manual there.';
+    assert.deepEqual(warnings, [said]);
+    await toTerminalAndBack();
+    assert.deepEqual(warnings, [said], 'once');
+    assert.deepEqual([spawned.length, fs.readFileSync(logged, 'utf8')], [1, 'assisted'], 'no process is started for it');
+
+    await panel.onMessage({ command: 'chatMode', mode: 'ask' });
+    await turn('two', 'ask');
+    assert.deepEqual([spawned.length, fs.readFileSync(logged, 'utf8')], [2, 'manual'], 'the chat still knew that the mode was its own');
+    await require(path.join(process.env.EXT_DIR || path.join(__dirname, '..'), 'dist', 'extension.js')).deactivate();
+    assert.deepEqual([warnings, state.errors], [[said], []]);
+  } finally {
+    cp.spawn = realSpawn;
+    await stopStandInsAndRemove(root, spawned);
+  }
+});
+
 test('a Copilot CLI model id is checked before Send (resume with a message) or Continue in Copilot CLI types it into a shell; Claude Code is unchanged (SA-362)', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-copilot-model-'));
   const repo = path.join(root, 'repo');
