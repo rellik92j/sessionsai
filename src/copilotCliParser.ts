@@ -995,9 +995,14 @@ export function parseCopilotTranscript(text: string, options: CopilotTranscriptO
   // (TurnStats). A subagent's requests count in the session's usage only. A prompt whose requests the log does not
   // itemize (a segment with totals only) gets no figure.
   const usage = new CopilotUsageCollector();
-  type Turn = { entry: TranscriptEntry; start?: number; last?: number; nano: number; requests: number; output: number };
+  type Turn = { entry: TranscriptEntry; start?: number; last?: number; over?: boolean; nano: number; requests: number; output: number };
   const turns: Turn[] = [];
   let turn: Turn | undefined;
+  // The main agent is done with its reply: its last message called no tool and its last step ended, or it was stopped.
+  // Copilot CLI goes on by itself when something in the background ends later (a `system.notification`, with nothing
+  // typed). What that costs is still the prompt's, but its time is not: it would count the whole wait in between.
+  let called = false;
+  let replied = false;
 
   // Which logged message each assistant part came from, so a card placed late can split its call's entry there.
   const messageOf = new WeakMap<TranscriptPart, number>();
@@ -1252,9 +1257,17 @@ export function parseCopilotTranscript(text: string, options: CopilotTranscriptO
       turn.requests++;
       turn.output += call.tokens.output;
     }
-    if ((r.type === 'assistant.message' || r.type === 'assistant.turn_end') && !r.agentId && turn) {
-      const t = parseTime(ts);
-      if (t !== undefined) {
+    if (!r.agentId && turn) {
+      if (r.type === 'system.notification' && replied) {
+        turn.over = true;
+      } else if (r.type === 'assistant.message') {
+        called = Array.isArray(d.toolRequests) && d.toolRequests.length > 0;
+        replied = false;
+      } else if (r.type === 'abort' || (r.type === 'assistant.turn_end' && !called)) {
+        replied = true;
+      }
+      const t = r.type === 'assistant.message' || r.type === 'assistant.turn_end' ? parseTime(ts) : undefined;
+      if (t !== undefined && !turn.over) {
         turn.last = t;
       }
     }
@@ -1326,6 +1339,7 @@ export function parseCopilotTranscript(text: string, options: CopilotTranscriptO
             prompts.add(entry);
             openPrompt = entry;
             turn = { entry, start: parseTime(ts), nano: 0, requests: 0, output: 0 };
+            replied = false;
             turns.push(turn);
             if (pendingSkill) {
               entry.typedSkill = pendingSkill.name;

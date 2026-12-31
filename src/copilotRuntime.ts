@@ -150,7 +150,7 @@ function obj(v: unknown): Record<string, unknown> | undefined {
 export class CopilotRuntime {
   private readonly reader: FrameReader;
   private nextId = 1;
-  private readonly pending = new Map<number, { resolve: (v: unknown) => void; reject: (e: RuntimeError) => void; method: string }>();
+  private readonly pending = new Map<number, { resolve: (v: unknown) => void; reject: (e: RuntimeError) => void; method: string; onReply?: (result: unknown) => void }>();
   private gone?: string;
 
   constructor(
@@ -185,13 +185,17 @@ export class CopilotRuntime {
     return this.gone !== undefined;
   }
 
-  request(method: string, params: unknown): Promise<unknown> {
+  /**
+   * `onReply` is called as the request is answered with a result, before anything the runtime sent after that answer is
+   * handled. The promise says so only later, when events that came in the same chunk have been handled too.
+   */
+  request(method: string, params: unknown, onReply?: (result: unknown) => void): Promise<unknown> {
     if (this.gone !== undefined) {
       return Promise.reject(new RuntimeError(`${method}: ${this.gone}`));
     }
     const id = this.nextId++;
     return new Promise<unknown>((resolve, reject) => {
-      this.pending.set(id, { resolve, reject, method });
+      this.pending.set(id, { resolve, reject, method, onReply });
       if (!this.write({ jsonrpc: '2.0', id, method, params })) {
         this.pending.delete(id);
         reject(new RuntimeError(`${method}: the runtime's input is closed`));
@@ -265,6 +269,7 @@ export class CopilotRuntime {
         const text = typeof error.message === 'string' ? error.message : 'unknown error';
         p.reject(new RuntimeError(text, typeof error.code === 'number' ? error.code : undefined));
       } else {
+        p.onReply?.(msg.result);
         p.resolve(msg.result);
       }
       return;

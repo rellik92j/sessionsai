@@ -142,7 +142,7 @@ Typing `/rewind` in the message box doesn't rewind: Claude Code doesn't run it o
 
 ## Step out to a terminal and back
 
-Some things are easier in the CLI's own terminal, such as a slash command Chat here doesn't run. To carry on there, open the ⌃ menu next to **Send** and pick **Continue in terminal**. It's there for Claude Code and GitHub Copilot CLI sessions. The chat ends and the session resumes in a terminal. A Claude Code session gets the model and effort you picked in the tab. A Copilot CLI session gets the model its model picker shows, or starts on Copilot CLI's own model setting when the picker is on Default; the effort level picked in the tab doesn't carry over. If a reply is still running, you're asked whether to wait for it or stop it first. The transcript tab stays open, and anything in the message box stays there, unsent.
+Some things are easier in the CLI's own terminal, such as a slash command Chat here doesn't run. To carry on there, open the ⌃ menu next to **Send** and pick **Continue in terminal**. It's there for Claude Code and GitHub Copilot CLI sessions. The chat ends and the session resumes in a terminal. A Claude Code session gets the model and effort you picked in the tab. A Copilot CLI session gets the model its model picker shows, or starts on Copilot CLI's own model setting when the picker is on Default; the effort level picked in the tab doesn't carry over. If a reply is still running, you're asked whether to wait for it or stop it first, and if Copilot has [something running in the background](#while-copilot-has-something-running-in-the-background), whether to stop that. The transcript tab stays open, and anything in the message box stays there, unsent.
 
 A Copilot CLI session starts with the `claudeSessions.copilotCommand` setting, as **Resume** does. If Copilot CLI can't start, the session comes back to the tab with a note that names that setting.
 
@@ -465,6 +465,16 @@ Claude Code reads a mentioned file into your message itself, so Claude sees its 
 A GitHub Copilot CLI session's message box starts on **Chat here** as well. Your first message starts Copilot CLI in the session's folder in its long-lived mode (`copilot --headless --stdio`), and the tab keeps that one process for every later message, as a Claude Code chat does. Your messages reach it as typed, so quotes, line breaks, `%`, `$` and backticks arrive as typed, whatever their length. Every message continues the same session and its log.
 
 The reply streams into the tab; one message typed while Copilot is working is queued for the next turn. **Edit** and **Remove** on a queued message work as they do for Claude Code. **Stop** asks Copilot CLI to stop the running turn, and ends its process if the turn hasn't stopped a few seconds later; the next message starts a new one. While the chat is open its process holds the session, so **Resume** and **Continue in terminal** end the chat first, as they do for Claude Code, and closing the tab or **End chat** ends the process.
+
+### While Copilot has something running in the background
+
+A long build, a dev server or a subagent can go on after Copilot's reply has ended. You can send your next message right away. The line above the message box names what still runs, such as **Still running: "npm run build". End chat stops it.**
+
+- **When it ends,** Copilot may go on by itself, to tell you how the build went, say. The line says so. Messages you send meanwhile wait until it's done, and **Stop** ends it.
+- **If a subagent in the background needs your approval,** its card stays until you answer. You can send messages while it waits.
+- **Stop** during a reply ends the reply and the commands and subagents running in the background. A command Copilot started detached, often a server, goes on. If Copilot CLI doesn't react to **Stop**, SessionsAI ends Copilot CLI itself. On Windows that ends such a server too, and the chat says so.
+- **End chat,** closing the tab and closing the window stop all of it, servers too. **Resume**, **Continue in terminal**, sending the session elsewhere and **Rename Session…** end the chat as well, so they ask first and name what would stop. If something may still be running afterwards, a message names it.
+- **If Copilot CLI crashes,** a command it was running can go on by itself. The tab names it, a server with its process ID, so you can end it yourself.
 
 ### Trusting a folder
 
