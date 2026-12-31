@@ -5004,10 +5004,15 @@ export class TranscriptPanels {
     );
   }
 
-  /** A chat with the session, its process gone, has yet to say that the terminal finds the session in Assisted. */
-  chatLeftInAssisted(session: SessionInfo): boolean {
+  /** Says in a message that the terminal finds the session in Assisted, where a chat with it, its process gone, has yet to. */
+  tellStillAssisted(session: SessionInfo): void {
     const key = sessionKey(session);
-    return this.tabs().some((t) => !t.run && sessionKey(t.session) === key && t.chat instanceof CopilotChat && t.chat.leftInAssisted);
+    for (const t of this.tabs()) {
+      const text = !t.run && sessionKey(t.session) === key && t.chat instanceof CopilotChat ? t.chat.stillAssistedInTerminal() : undefined;
+      if (text) {
+        void vscode.window.showWarningMessage(`About the chat with "${session.title}": ${text}`);
+      }
+    }
   }
 
   /**

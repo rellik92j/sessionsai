@@ -7,7 +7,7 @@ const assert = require('node:assert/strict');
 const path = require('path');
 const { EventEmitter } = require('events');
 const { FrameReader, frame, judgeAllows, permissionAnswer, preCheckAnswer } = require('../out/copilotRuntime');
-const { CopilotChat, MODE_WAIT_MS } = require('../out/copilotChat');
+const { CopilotChat, MODE_WAIT_MS, TASKS_STOP_MS } = require('../out/copilotChat');
 const { judgeText } = require('../out/copilotCard');
 const { chatModes, renderLive, COPILOT_SPEAKER } = require('../out/chatView');
 const { COPILOT_DENY_FEEDBACK } = require('../out/denyMessages');
@@ -571,6 +571,61 @@ test('Copilot CLI goes while it is being taken out of Assisted, or once the chat
     assert.match(said()[0], how === 'another mode' ? HERE : THERE);
     assert.equal(left.length, how === 'another mode' ? 0 : 1);
   }
+});
+
+test('Copilot CLI goes while Assisted is still being turned on: that is said, whether another mode is picked or the chat ends', async () => {
+  for (const how of ['End chat', 'another mode', 'another mode, picked after it is gone']) {
+    const left = [];
+    const { chat, child } = await chatting(fakeRuntime(), { mode: 'ask', onLeft: (t) => left.push(t) });
+    await endTurn(child);
+    child.replies[SET] = 'hang';
+    chat.setMode('assisted');
+    await settle();
+    assert.equal(child.modes().at(-1), 'setMode assisted', 'asked, and not answered');
+    const later = how.endsWith('gone');
+    if (how === 'End chat') void chat.end();
+    else if (!later) chat.setMode('ask');
+    await settle();
+    assert.deepEqual([notices(chat), left], [[], []], `${how}: its process is still there`);
+    child.emit('exit', 1, null);
+    await settle();
+    if (later) chat.setMode('ask');
+    const said = [...notices(chat).filter((n) => STILL.test(n)), ...left];
+    assert.equal(said.length, 1, how);
+    assert.match(said[0], how === 'End chat' ? THERE : HERE);
+    assert.equal(left.length, how === 'End chat' ? 1 : 0);
+  }
+});
+
+test('nothing is said where Copilot CLI went before Assisted was asked for, or refused it', async () => {
+  for (const [how, method] of [['gone before', CONFIGURE], ['refused', SET]]) {
+    const { chat, child } = await chatting(fakeRuntime(), { mode: 'ask' });
+    await endTurn(child);
+    child.replies[method] = how === 'refused' ? { success: false } : 'hang';
+    chat.setMode('assisted');
+    await settle();
+    child.emit('exit', 1, null);
+    await settle();
+    chat.setMode('ask');
+    chat.setMode('read');
+    assert.deepEqual(notices(chat).filter((n) => STILL.test(n)), [], how);
+  }
+});
+
+test('a command left running and a session left in Assisted are told in one go, as the tab has one notice', async () => {
+  const left = [];
+  const { chat, child, fire } = await chatting(fakeRuntime(), { onLeft: (t) => left.push(t), killTrees: () => new Promise(() => undefined) });
+  child.replies['session.tasks.list'] = { tasks: [{ type: 'shell', id: '0', command: 'npm run build', status: 'running', attachmentMode: 'attached', executionMode: 'background', pid: 4000 }] };
+  await endTurn(child);
+  child.replies[SET] = 'hang';
+  void chat.end();
+  await settle();
+  fire(TASKS_STOP_MS);
+  await settle();
+  child.emit('exit', 1, null);
+  await settle();
+  assert.equal(left.length, 1);
+  assert.match(left[0], /^This may still be running, .*"npm run build"\. Copilot CLI ended before it could take this session out of Assisted, .*To change that, type \/permissions manual there\.$/);
 });
 
 test('a message that did not put the session back: the tab says it again, also where Stop or a failed start ended it', async () => {

@@ -4112,7 +4112,8 @@ const COPILOT_SCENARIOS = [
   },
   {
     // SA-895: Copilot CLI killed in Assisted leaves the session's log so. Another mode picked says it once and starts no
-    // process. The next message puts Manual back. Killed again, Continue in terminal says it before the terminal opens.
+    // process. The next message puts Manual back. Killed again, Continue in terminal says it in a message, and after Back to
+    // chat here a message in Ask me puts Manual back too.
     name: 'copilot-assisted-crash',
     source: COPILOT,
     prompt: 'E2E Copilot is killed in Assisted',
@@ -4147,6 +4148,12 @@ const COPILOT_SCENARIOS = [
       await withTerminalStayingUp(ctx, async () => {
         // A message goes away by itself, so it is looked for while the terminal opens.
         await Promise.all([copilotToTerminal(ctx), waitFor('the message to say so', async () => (await toastText(ctx)).includes(STILL), 25_000)]);
+        await click(ctx, BACK_BUTTON);
+        await backInChat(ctx);
+        await pickChatOption(await transcript(ctx), 'mode', 'ask');
+        await send(await transcript(ctx), 'Back again, quick reply.');
+        await waitFor('the log to have Manual after coming back', () => lastLoggedMode(ctx) === 'off', 15_000);
+        await waitFor('the last turn to end', () => turnEnds(ctx) === 4, 30_000);
       });
     },
   },

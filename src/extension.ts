@@ -571,10 +571,7 @@ export function activate(context: vscode.ExtensionContext): void {
    */
   const freeFromChat = async (session: SessionInfo, ask = true, view?: MenuView, answered: Answered = {}): Promise<boolean> => {
     if (!transcripts.chatHolds(session)) {
-      if (transcripts.chatLeftInAssisted(session)) {
-        // Ended as one with a process is: it says what the terminal will find.
-        await transcripts.endChat(session);
-      }
+      transcripts.tellStillAssisted(session);
       return true;
     }
     const tool = SOURCES[sourceOf(session)].label;
