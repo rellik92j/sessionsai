@@ -69,6 +69,7 @@ import { gh, registerWorkerWorktrees, workerGit, worktreeRecords } from './worke
 import { OPEN_VAULT_ITEM_COMMAND, VAULT_ROW_MENU } from './vaultRowMenu';
 import { ADD_AGENTS_COMMAND, ADD_PROJECT_COMMAND, AgentAdder } from './vaultAgentsCommand';
 import { ProjectAdder } from './vaultProjectCommand';
+import { sessionFolders, sessionsOn, VaultSession } from './vaultFolderUse';
 import { AgentTailor, TAILOR_AGENTS_COMMAND } from './vaultTailorCommand';
 import { CREATE_VAULT_COMMAND, VaultCreator } from './vaultCreateCommand';
 import { OPEN_VAULT_TAB_COMMAND, VaultTab } from './vaultTab';
@@ -772,7 +773,7 @@ export function activate(context: vscode.ExtensionContext): void {
     log: logChat,
   });
   // Create Agent Vault… (SA-499), from the palette and from the page the view and the tab show while no folder is set.
-  const vaultCreator = new VaultCreator({ extensionRoot: context.extensionUri.fsPath, service: () => loadVaultHost().VaultService, probe: vaultProbe, addAgents: () => void vscode.commands.executeCommand(ADD_AGENTS_COMMAND), log: logChat });
+  const vaultCreator = new VaultCreator({ extensionRoot: context.extensionUri.fsPath, service: () => loadVaultHost().VaultService, probe: vaultProbe, addAgents: (made) => void agentAdder.run(undefined, made), log: logChat });
   // The item panels (SA-435): one per item, from a row or from the palette, each holding the vault while visible.
   const vaultItems = new VaultItemPanels({
     extensionUri: context.extensionUri,
@@ -1427,29 +1428,25 @@ export function activate(context: vscode.ExtensionContext): void {
     record: e2eRecord,
   });
   const workspaceFolders = (): string[] => (vscode.workspace.workspaceFolders ?? []).filter((f) => f.uri.scheme === 'file').map((f) => f.uri.fsPath);
-  /** The folders a project's repo may be: the workspace's, then those of loaded sessions that worked on its items, newest first. */
-  const projectFolders = (project: string): string[] => {
-    const linked = model.allSessions
-      .filter((s) => vaultLinks.items(s).owned.some((o) => o.key.startsWith(`${project}-`)))
-      .sort((a, b) => sortTime(b) - sortTime(a))
-      .map((s) => projectPath(s))
-      .filter((p): p is string => !!p);
-    return [...workspaceFolders(), ...linked.slice(0, 20)];
-  };
+  const vaultSessions = (): VaultSession[] => model.allSessions.map((s) => ({ folder: projectPath(s), time: sortTime(s), items: vaultLinks.items(s).owned.map((o) => o.key) }));
+  /** The folders a project's repo may be: the workspace's, then those of the 20 newest loaded sessions that worked on its items. */
+  const projectFolders = (project: string): string[] => [...workspaceFolders(), ...sessionsOn(vaultSessions(), [project]).slice(0, 20).map((s) => s.folder)];
   // Add Agents to a Repo… (SA-500): the role files Start a Worker then offers.
-  const agentAdder = new AgentAdder({
+  const agentAdder: AgentAdder = new AgentAdder({
     extensionRoot: context.extensionUri.fsPath,
     host: workerHost,
     probe: vaultProbe,
     userAgents: () => userAgentsDir(),
-    folderCandidates: projectFolders,
+    workspaceFolders,
+    sessionFolders: (projects) => sessionFolders(vaultSessions(), projects),
+    newProject: (root, place) => projectAdder.forFolder(root, place),
     gh,
     tailor: (repo) => agentTailor.tryRun(repo),
     log: logChat,
   });
   context.subscriptions.push(vscode.commands.registerCommand(ADD_AGENTS_COMMAND, () => agentAdder.run()));
   // Add a Project to the Agent Vault… (SA-875): the project and its folder, and then those agents.
-  const projectAdder = new ProjectAdder({
+  const projectAdder: ProjectAdder = new ProjectAdder({
     host: workerHost,
     probe: vaultProbe,
     userAgents: () => userAgentsDir(),

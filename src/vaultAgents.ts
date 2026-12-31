@@ -344,20 +344,28 @@ const WAY_BY_NAME: Record<string, Way> = { 'Pull requests': 'pull-requests', 'Lo
 /** What only the text of each choice for live systems says (`ways/*-live-*.md`), with single spaces. */
 const LIVE_SAYS: Record<Live, string> = { ask: "**A change waits for the user's yes.**", auto: '**You make the changes the item asks for yourself,**' };
 
-/**
- * How the agents in `dir` are told to work: only what all three say, in the words Add Agents wrote. A file that is missing,
- * or has the user's own words there, leaves both out.
- */
-export async function howWorkIn(dir: string): Promise<{ way?: Way; live?: Live }> {
-  const parts = await Promise.all(
-    roleFiles(dir).map(async (f) => {
-      const all = wayParts(await fs.readFile(f.path, 'utf8').catch(() => ''));
+/** How one role's file says to work: only what it says in the words Add Agents wrote. */
+export interface RoleWork {
+  role: Role;
+  way?: Way;
+  live?: Live;
+}
+
+/** How each of the agents in `dir` is told to work. A file that is missing, or has the user's own words there, says neither. */
+export const workByRole = (dir: string): Promise<RoleWork[]> =>
+  Promise.all(
+    roleFiles(dir).map(async ({ role, path: file }) => {
+      const all = wayParts(await fs.readFile(file, 'utf8').catch(() => ''));
       const part = all.length === 1 ? all[0] : '';
       const says = part.replace(/\s+/g, ' ');
       const lives = LIVE_CHOICES.filter((live) => says.includes(LIVE_SAYS[live]));
-      return { way: WAY_BY_NAME[wayNamed(part) ?? ''], live: lives.length === 1 ? lives[0] : undefined };
+      return { role, way: WAY_BY_NAME[wayNamed(part) ?? ''], live: lives.length === 1 ? lives[0] : undefined };
     }),
   );
+
+/** How the agents in `dir` are told to work: only what all three say. */
+export async function howWorkIn(dir: string): Promise<{ way?: Way; live?: Live }> {
+  const parts = await workByRole(dir);
   const agreed = <T>(values: T[]) => (values.every((v) => v === values[0]) ? values[0] : undefined);
   return { way: agreed(parts.map((p) => p.way)), live: agreed(parts.map((p) => p.live)) };
 }

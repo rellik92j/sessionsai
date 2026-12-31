@@ -45,21 +45,27 @@ With a vault, you still need agents that know how to work from it. **SessionsAI:
 
 They are for Claude Code only. Run the command from the Command Palette or the Agent Vault view's **…** menu, both once a vault folder is set, or click **Add Agents…** in the message after you create a vault.
 
-1. **Pick the project** the agents will work on, if the vault has more than one. If this repo needs a project of its own, run [SessionsAI: Add a Project to the Agent Vault…](#adding-another-project) instead.
-2. **Pick the folder.** A folder inside a repo, or a worktree of it, stands for the repo's main checkout.
+1. **Pick the folder.** The folders open in this window come first, starting with those no project uses. Then come the folders saved for the vault's projects, and folders where sessions worked on their items. Each row says whose the folder is. **Choose a folder…** takes any other. A folder inside a repo, or a worktree of it, stands for the repo's main checkout.
+2. **Choose whose agents they are.** This is asked only if the folder doesn't say. A folder that is saved for a project, or that has a project's agents, is that project's. For any other, pick a project, or **New project for this folder…**, which asks for a name and a key as in [Adding another project](#adding-another-project) and then goes on here. A project that works in another folder can be picked too, for a second clone of its repo, say. Its workers go on starting in its own folder. Right after you create a vault, its first project is taken without this question.
 3. **Choose how work is done there**: pull requests, local branches, or in the folder. See [How work is done in the folder](#how-work-is-done-in-the-folder).
 4. **Choose what agents may do outside the folder**, such as on a server or in a database. This isn't asked for pull requests. See [Changes outside the folder](#changes-outside-the-folder).
 5. **Name the commands that make such changes**, such as `kubectl apply, psql`, or leave the box empty. This is asked only if you chose **Ask before each change**. See [Rules for your own commands](#rules-for-your-own-commands).
 6. **Check the base branch**, which workers start from and finished work goes into, **and the test command.** Leave the test command empty to have the agents look in the repo's own instructions. For work in the folder there is no branch to ask for, and the command is for any check you have. Leave it empty if there is none.
 7. **Check the list of files, and click Add.** Nothing is written before that. The list also says how work will be done, whether Git will track the files, and what else to know about this folder.
 
-A file that is already there is never written over. For a fresh copy, rename or delete the file and run the command again. The files are yours: change them to fit how you work, or [have Claude do it](#tailoring-the-agents-with-claude).
+A file that is already there is never written over. If it says to work in another way than you just chose, or SessionsAI can't read how it works, the list in step 7 names it. For a fresh copy, rename or delete the file and run the command again. The files are yours: change them to fit how you work, or [have Claude do it](#tailoring-the-agents-with-claude).
 
 SessionsAI then offers to [have Claude Code ask before a merge, release or publish](#what-keeps-the-agents-from-merging-by-themselves), and before the commands you named, and to use the new worker for that project. **Use for … Workers** saves the folder and the agent in `claudeSessions.agentVault.projects`, so [Start a Worker](#starting-a-worker-on-an-item) no longer asks for them. For work in the folder it also saves `"worktree": false`, so that Start a Worker makes no worktree. **Tailor with Claude…** is in the same message, which comes back with the other button after you click one.
 
 **Commit them, or keep them to yourself.** Everyone who has the repo gets committed agents, along with your project's key. A repo that already has agents in Git needs these committed too before a worker can start as one of them in a worktree (see [Starting a worker on an item](#starting-a-worker-on-an-item)).
 
 **To plan and hand out work**, [start a new Claude Code session](continuing-sessions.md#start-a-new-session) in the repo and pick the `orchestrator` agent. It needs the vault too, so [turn that on](#turning-it-on) first.
+
+**If the folder has another project's agents,** SessionsAI stops before it adds anything:
+
+- If the agents work on a project whose own folder is another one, it says so. **Go On for …** adds the missing agents for that project anyway.
+- If the files there name more than one project, or another one than the folder is saved for, no agents are added. The message names each file and its project. [Put that right](#if-a-repo-got-another-projects-agents) first.
+- A folder of an archived project gets no agents either.
 
 SessionsAI refuses a repo whose `.git` folder is bare and whose checkouts are all worktrees, a vault's folder, your own `~/.claude` folder, and a repo whose `.claude` or `.claude/agents` is a link to somewhere else.
 
@@ -229,7 +235,7 @@ What does stop a change is a login that can only read.
 
 ## Adding another project
 
-One agent vault can hold several projects, each with agents in a repo or folder of its own. **SessionsAI: Add a Project to the Agent Vault…** makes one, and then asks about its agents. It is in the Command Palette and in the Agent Vault view's **…** menu, both once a vault folder is set.
+One agent vault can hold several projects, each with agents in a repo or folder of its own. **SessionsAI: Add a Project to the Agent Vault…** makes one, and then asks about its agents. It is in the Command Palette and in the Agent Vault view's **…** menu, both once a vault folder is set. **New project for this folder…** in [Add Agents to a Repo…](#adding-agents-to-a-repo) does the same from step 2 on, for the folder you picked there.
 
 1. **Pick the folder** of the project's work. The folders open in this window come first, starting with those no project uses. **Choose a folder…** takes any other. **No folder yet** makes only the project.
 2. **Name the project.** The box starts with the folder's name.
@@ -237,7 +243,7 @@ One agent vault can hold several projects, each with agents in a repo or folder 
 4. **Check what will be made, and click Add Project.** Nothing is written before that. It adds the project to the vault, and saves its folder in `claudeSessions.agentVault.projects`, so [Start a Worker](#starting-a-worker-on-an-item) no longer asks for it.
 5. **Answer the questions about its agents**, as in [Adding agents to a repo](#adding-agents-to-a-repo). The project and the folder are answered already. **Add** here also saves the new worker for the project, so there is no **Use for … Workers** to click.
 
-You can leave step 5. The project stays, and the message that follows has **Add Agents…** to go on. You can also run **SessionsAI: Add Agents to a Repo…** later and pick the project.
+You can leave step 5. The project stays, and the message that follows has **Add Agents…** to go on. You can also run **SessionsAI: Add Agents to a Repo…** later and pick the folder, which is the project's by then.
 
 **Then plan its work:** [start a new Claude Code session](continuing-sessions.md#start-a-new-session) in the folder and pick the `orchestrator` agent. It needs the vault too, so [turn that on](#turning-it-on) first.
 
@@ -247,7 +253,7 @@ You can leave step 5. The project stays, and the message that follows has **Add 
 
 ### If a repo got another project's agents
 
-The project's key is written in the agents' files, so they keep working on that project. Adding agents again doesn't change that, even if you pick the right project, because files that are already there stay as they are. To put it right:
+The project's key is written in the agents' files, so they keep working on that project. Adding agents again doesn't change that, because files that are already there stay as they are. To put it right:
 
 1. **Delete `worker.md`, `reviewer.md` and `orchestrator.md`** from the repo's `.claude/agents/` folder. First copy anything you changed in them. Delete all three: one that you leave still works on the other project.
 2. **Check where the other project's workers start.** If you clicked **Use for … Workers** for it in this repo, they start here now, and **Add a Project to the Agent Vault…** says that this folder is that project's. Adding agents to its own repo again doesn't undo that. Correct its entry in `claudeSessions.agentVault.projects`, in your user settings, or take the entry out if the project has no folder of its own. The click set its `folder`, set `agent` to `worker`, and added or took out `"worktree": false`. So put your own agent's name back if its workers used another, and have `"worktree": false` there only if the project's work is done [in the folder itself](#how-work-is-done-in-the-folder):
@@ -258,7 +264,7 @@ The project's key is written in the agents' files, so they keep working on that 
    }
    ```
 
-3. **Add the right agents.** If the new project isn't in the vault yet, follow the steps [above](#adding-another-project) and pick this repo as the folder. If it is, run **SessionsAI: Add Agents to a Repo…**, pick the new project and this repo, and click **Use for … Workers** in the message at the end.
+3. **Add the right agents.** Run **SessionsAI: Add Agents to a Repo…** and pick this repo. If it asks whose agents these are, pick this repo's project, or **New project for this folder…** if the vault doesn't have it yet. If the message at the end has **Use for … Workers**, click it.
 4. **Commit the new files before you start a worker**, if Git has the agents and the new project's workers get [a worktree of their own](#starting-a-worker-on-an-item). The worktree is made from the commit, and would get the old ones.
 
 ## Turning it on

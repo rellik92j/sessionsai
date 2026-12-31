@@ -1,6 +1,6 @@
 // The vault-agents area: SessionsAI: Add Agents to a Repo… (SA-500), from the palette and from the Agent Vault view's …
 // menu, and a worker started as the new agent; SessionsAI: Tailor Agents with Claude… (SA-867, SA-872); and SessionsAI: Add a Project to the Agent Vault… (SA-875). Each scenario has a vault and a repo of its own in the sandbox, and the
-// repo is the project's saved folder, so it is the first row of the folder picker. See docs/dev/e2e.md.
+// repo is the project's saved folder, so it is a row of the folder picker, after the window's folder, and no project is asked for. See docs/dev/e2e.md.
 
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -122,6 +122,25 @@ async function withRepo(ctx, fn, { files = {}, folder, remote, plain } = {}) {
       // A worker still in its worktree holds it on Windows; the sandbox goes at the end of the run.
     }
   }
+}
+
+const same = (a, b) => path.resolve(a).toLowerCase() === path.resolve(b).toLowerCase();
+
+/** A repo named web-shop beside `repo`, with one commit, that no project uses. */
+function secondRepo(repo) {
+  const shop = path.join(path.dirname(repo), 'web-shop');
+  mkdirSync(shop);
+  writeFileSync(path.join(shop, 'package.json'), '{ "scripts": { "test": "node --test" } }\n');
+  git(shop, 'init', '-q', '-b', 'main');
+  git(shop, 'add', '.');
+  git(shop, 'commit', '-q', '-m', 'synthetic');
+  return shop;
+}
+
+/** The text of each row of the open picker, once its title has `title`. */
+async function wholeRows(ctx, title) {
+  await rows(ctx, title);
+  return (await widget(ctx).locator('.quick-input-list .monaco-list-row').allInnerTexts()).map((t) => t.replace(/\u00a0/g, ' ').replace(/\s+/g, ' ').trim());
 }
 
 /** Runs the command labelled `label` from the view's … menu. */
@@ -371,7 +390,7 @@ export default {
             await tests.press('Enter');
             const ask = await modal(ctx, 'Add agents for DEMO to');
             const text = await ask.innerText();
-            for (const part of ['worker.md (already there, stays as it is)', 'reviewer.md (new)', 'The worker.md that is there holds no agent named worker', "look for the tests in the repo's own instructions"]) {
+            for (const part of ['worker.md (already there, stays as it is)', "worker.md stays as it is. SessionsAI can't read from it how work is done", 'reviewer.md (new)', 'The worker.md that is there holds no agent named worker', "look for the tests in the repo's own instructions"]) {
               assert(text.includes(part), `the confirmation has no "${part}": ${text}`);
             }
             await button(ask, 'Add').click();
@@ -542,14 +561,8 @@ export default {
       async run(ctx) {
         await withSimpleDialog(ctx, () =>
           withRepo(ctx, async ({ repo, vault }) => {
-            const shop = path.join(path.dirname(repo), 'web-shop');
-            mkdirSync(shop);
-            writeFileSync(path.join(shop, 'package.json'), '{ "scripts": { "test": "node --test" } }\n');
-            git(shop, 'init', '-q', '-b', 'main');
-            git(shop, 'add', '.');
-            git(shop, 'commit', '-q', '-m', 'synthetic');
+            const shop = secondRepo(repo);
             const { DEMO } = settings(ctx)[PROJECTS];
-            const same = (a, b) => path.resolve(a).toLowerCase() === path.resolve(b).toLowerCase();
 
             await fromMenu(ctx, ADD_PROJECT);
             // A label that starts with an icon has a space there.
@@ -601,6 +614,66 @@ export default {
             await waitFor('the worker to be saved', () => settings(ctx)[PROJECTS].SHOP.agent === 'worker', 10_000);
             assert(JSON.stringify(settings(ctx)[PROJECTS].DEMO) === JSON.stringify(DEMO), `DEMO's entry is ${JSON.stringify(settings(ctx)[PROJECTS].DEMO)}`);
           }),
+        );
+      },
+    },
+    {
+      name: 'vault-agents-second-repo',
+      prompt: 'E2E vault agents second repo',
+      async run(ctx) {
+        const files = Object.fromEntries(FILES.map((f) => [f, olderRole(f)]));
+        await withSimpleDialog(ctx, () =>
+          withRepo(
+            ctx,
+            async ({ repo, vault }) => {
+              const shop = secondRepo(repo);
+              const { DEMO } = settings(ctx)[PROJECTS];
+              const project = path.join(vault, 'projects', 'WS.md');
+
+              await runCommand(ctx, COMMAND);
+              const folders = await wholeRows(ctx, 'Add Agents to a Repo: folder');
+              assert(folders.length === 3 && folders[0].startsWith(path.basename(ctx.s.work)) && folders[0].includes('no project uses it'), `the window's folder is not first, as one no project uses: ${folders}`);
+              assert(folders[1].startsWith('demo-repo') && folders[1].includes('the folder of DEMO') && folders[2].startsWith('Choose a folder'), `the rows are ${folders}`);
+              await take(ctx, 'Add Agents to a Repo: folder', 'Choose a folder');
+              const title = widget(ctx).locator('.quick-input-title').first();
+              await waitFor('the folder dialog', async () => (await widget(ctx).isVisible()) && (await title.innerText()) === 'Add Agents to a Repo', 15_000);
+              await chooseIn(ctx, await box(ctx, 'Add Agents to a Repo'), shop);
+
+              // The vault has one project, and this isn't its folder: a new one is what Enter takes.
+              const whose = await wholeRows(ctx, 'Add Agents to a Repo: project');
+              assert(whose.length === 2 && whose[1].startsWith('DEMO') && whose[1].toLowerCase().includes(`its folder is ${repo}`.toLowerCase()), `the rows are ${whose}`);
+              assert((await (await box(ctx, 'Add Agents to a Repo: project')).getAttribute('placeholder')) === 'Whose agents go in web-shop? No project uses this folder yet.', 'the question has another text');
+              await takeFirst(ctx, 'Add Agents to a Repo: project', 'New project for this folder…');
+              const name = await box(ctx, 'Add a Project: name');
+              assert((await name.inputValue()) === 'web-shop', `the name is ${await name.inputValue()}`);
+              await name.press('Enter');
+              const key = await box(ctx, 'Add a Project: key');
+              assert((await key.inputValue()) === 'WS', `the key is ${await key.inputValue()}`);
+              await key.press('Enter');
+              const ask = await modal(ctx, 'Add the project WS to the agent vault?');
+              assert(!existsSync(project) && !settings(ctx)[PROJECTS].WS && !agentFiles(shop).length, 'something was written before Add Project');
+              await button(ask, 'Add Project').click();
+
+              await takeFirst(ctx, WAY, 'Local branches');
+              assert(existsSync(project), `the vault has ${readdirSync(path.dirname(project))}`);
+              await take(ctx, LIVE, "Leave it to Claude Code's permission mode");
+              await (await box(ctx, 'base branch')).press('Enter');
+              await (await box(ctx, 'test command')).press('Enter');
+              const agents = await modal(ctx, 'Add agents for WS to');
+              assert(!(await agents.innerText()).includes('DEMO'), await agents.innerText());
+              await button(agents, 'Add').click();
+              await button(await rulesOffer(ctx), 'Not Now').click();
+              await ctx.page.locator('.notification-toast', { hasText: 'Added worker.md, reviewer.md and orchestrator.md' }).waitFor({ state: 'visible', timeout: 10_000 });
+              for (const f of FILES) {
+                assert(readFileSync(path.join(agentsDir(shop), f), 'utf8').includes('`WS` project of the agent vault'), `${f} has another key`);
+                assert(readFileSync(path.join(agentsDir(repo), f), 'utf8') === files[f], `the first repo's ${f} was changed`);
+              }
+              const saved = await waitFor('the worker to be saved', () => (settings(ctx)[PROJECTS].WS?.agent ? settings(ctx)[PROJECTS].WS : null), 10_000);
+              assert(same(saved.folder, shop) && saved.agent === 'worker', `the setting is ${JSON.stringify(saved)}`);
+              assert(JSON.stringify(settings(ctx)[PROJECTS].DEMO) === JSON.stringify(DEMO), `DEMO's entry is ${JSON.stringify(settings(ctx)[PROJECTS].DEMO)}`);
+            },
+            { files },
+          ),
         );
       },
     },

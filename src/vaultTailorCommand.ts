@@ -64,7 +64,7 @@ export class AgentTailor {
     }
     this.running = true;
     try {
-      const found = folder === undefined ? await pickChecked<Folder>(TITLE, undefined, this.folders(), (f) => this.check(f)) : await this.check(folder);
+      const found = folder === undefined ? await pickChecked<Folder>(TITLE, this.folders(), (f) => this.check(f)) : await this.check(folder);
       if (!found) {
         return;
       }
