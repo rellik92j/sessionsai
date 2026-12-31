@@ -209,7 +209,7 @@ The numbers are those of section 7 in SA-831's plan, whose item 1 is this trial.
 - Only for ask first. They ask in every mode, so they would undo the Auto choice.
 - **A rule on the start of a command may miss.** An agent ran the delete as `D="…/desk.mjs"; node "$D" delete …`, which
   doesn't start with the command a user would name. *Seen in a record. No rule was tried.* So this item needs a trial of
-  its own, and the guide mustn't call the rules a guarantee.
+  its own, and the guide mustn't call the rules a guarantee. It was made since: [`vault-ask-rules.md`](vault-ask-rules.md).
 
 **6. Tailor with Claude**
 

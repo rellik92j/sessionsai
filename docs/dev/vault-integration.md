@@ -577,8 +577,9 @@ agents were all there already. They go in the repo's `.claude/settings.json` (us
   2.1.357 drops a settings file with a comment, a comma too many or nothing in it whole (`get_settings`, 2026-12-24), so such a file is
   refused, not repaired. One with a byte order mark or CRLF line ends it reads.
 - **An `ask` rule beats an `allow` rule and asks in every mode;** in `dontAsk`, and in `claude -p` with nobody to ask, it
-  refuses. This is from Claude Code's docs (permissions and permission-modes, read 2026-12-24), not run. So is what gets past a rule,
-  such as options before the subcommand (`gh -R owner/repo pr merge`).
+  refuses. Run in Auto mode, `dontAsk` and `claude -p` (SA-866); in bypass mode it is from Claude Code's docs (permissions and
+  permission-modes, read 2026-12-24). What gets past a rule, such as an option before the subcommand, is in
+  [`vault-ask-rules.md`](vault-ask-rules.md), with a trial of rules for the user's own commands.
 - **A worker in a worktree gets them from the main checkout's file,** committed or not, through `mergeSettings` and
   `--settings`, also when its session is continued later (SA-604).
 
