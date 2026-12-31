@@ -1,4 +1,5 @@
 import { ASK_TOOL, ChatStatus, LivePiece } from './claudeChat';
+import { COPILOT_ASK_TOOL } from './copilotQuestions';
 
 /**
  * Chat here notifications (claudeSessions.chatNotifications): a turn that ended, or a card waiting for an answer,
@@ -63,7 +64,7 @@ export function attentionMessage(e: ChatAttention, speaker: string, title: strin
   if (e.tool === PLAN_TOOL) {
     return `${speaker} has a plan for you to approve ${where}${more}.`;
   }
-  if (e.tool === ASK_TOOL) {
+  if (e.tool === ASK_TOOL || e.tool === COPILOT_ASK_TOOL) {
     return `${speaker} has a question for you ${where}${more}.`;
   }
   return `${speaker} wants to use ${e.tool} ${where}${more}.`;

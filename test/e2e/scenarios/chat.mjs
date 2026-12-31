@@ -242,6 +242,10 @@ async function askShows(ctx, what, want) {
   });
 }
 const COLOUR_Q = 'Which colour should the label be?';
+/** What the stand-in Copilot CLI asks ("ask me"). */
+const STORE_Q = 'Where should notes be kept?';
+const FEATURES_Q = 'Which features?';
+const NAME_Q = 'What is it called?';
 const FRUIT_Q = 'Which fruits go in the bowl?';
 const PLACE_Q = 'Where should the bowl go?';
 const pickOption = (ctx, q, value) => click(ctx, `${ASK_CARD} .ask-q[data-q="${q}"] input[data-ask-option][value="${value}"]`);
@@ -4262,6 +4266,139 @@ const COPILOT_SCENARIOS = [
       await waitFor('the chat bar to say the turn stopped', async () => /Last turn stopped/.test(await chatState(ctx)), 10_000);
       assert(!(await (await transcript(ctx)).$(card)), 'the card still waits after Stop');
       assert(toolNotes(ctx)[1]?.allowed === false, `the command: ${JSON.stringify(toolNotes(ctx)[1])}`);
+    },
+  },
+  {
+    // SA-746: Copilot's own question, on the card Claude's questions have. In Read only, where no permission card shows: a
+    // default already picked, check boxes with a text of their own, and a question that is a text box alone.
+    name: 'copilot-question-answer',
+    source: COPILOT,
+    prompt: 'E2E answer Copilot questions',
+    async run(ctx) {
+      const frame = await openTranscript(ctx);
+      await chatHere(frame);
+      await pickChatOption(frame, 'mode', 'read');
+      await send(frame, 'Ask me first, quick reply.');
+      await waitEvent(ctx.s, ctx.id, 'question-asked', undefined, 15_000);
+      await askShows(ctx, 'the first question', { questions: [STORE_Q], pos: 'Question 1 of 3', buttons: ['Next', 'Skip'] });
+      const text = await (await transcript(ctx)).$eval(ASK_CARD, (el) => el.textContent || '');
+      for (const want of ['Copilot has 3 questions for you', 'Three things about the notes tool.', 'You can change it later.']) {
+        assert(text.includes(want), `the card does not show "${want}": ${text.slice(0, 300)}`);
+      }
+      assert(!/Claude/.test(await (await transcript(ctx)).$eval(ASK_CARD, (el) => el.outerHTML)), 'the card names Claude');
+      const on = await (await transcript(ctx)).$eval(`${ASK_CARD} .ask-q[data-q="0"] input:checked`, (i) => i.value);
+      assert(on === '1', `the default is not picked: ${on}`);
+      await pickOption(ctx, 0, 0);
+      // Another mode picked while it waits answers nothing and keeps the pick.
+      await pickChatOption(await transcript(ctx), 'mode', 'all');
+      await pickChatOption(await transcript(ctx), 'mode', 'read');
+      await click(ctx, `${ASK_CARD} .perm-actions [data-ask-nav="next"]`);
+      await askShows(ctx, 'the second question', { questions: [FEATURES_Q], pos: 'Question 2 of 3' });
+      await pickOption(ctx, 1, 0);
+      await (await transcript(ctx)).fill(`${ASK_CARD} .ask-q[data-q="1"] input[data-ask-text]`, 'Export');
+      await (await transcript(ctx)).press(`${ASK_CARD} .ask-q[data-q="1"] input[data-ask-text]`, 'Enter');
+      await askShows(ctx, 'the last question, with the keyboard in its box', { questions: [NAME_Q], focus: '2:', missing: 'Still to answer or skip: this question.', buttons: ['Send answers (off)', 'Skip'] });
+      const name = `${ASK_CARD} .ask-q[data-q="2"] input[data-ask-text]`;
+      await (await transcript(ctx)).fill(name, 'Plum');
+      await askShows(ctx, 'Send answers to be on', { missing: undefined, buttons: ['Send answers', 'Skip'] });
+      assert(!events(ctx.s, ctx.id).some((e) => e.event === 'question-answered'), 'something answered before Send answers');
+      await (await transcript(ctx)).press(name, 'Enter');
+      const answer = await waitEvent(ctx.s, ctx.id, 'question-answered', undefined, 5_000);
+      assert(answer.action === 'accept' && JSON.stringify(answer.content) === JSON.stringify({ storage: 'json', features: ['tags', 'Export'], name: 'Plum' }), `the stand-in got ${JSON.stringify(answer)}`);
+      await waitEvent(ctx.s, ctx.id, 'turn-end', undefined, 30_000);
+      await waitFor('the logged card with the answers, and no live one', async () => {
+        const seen = (await readingOrder(ctx)).filter((l) => / card /.test(l));
+        return seen.length === 1 && seen[0] === `logged card answered: ${STORE_Q} = JSON file | Tags, Export | Plum`;
+      }, 15_000);
+    },
+  },
+  {
+    // SA-746: a question skipped by itself is left out of what is sent; Skip all cancels the form.
+    name: 'copilot-question-skip',
+    source: COPILOT,
+    prompt: 'E2E skip Copilot questions',
+    async run(ctx) {
+      const skip = `${ASK_CARD} [data-ask-skip]`;
+      const frame = await openTranscript(ctx);
+      await chatHere(frame);
+      await send(frame, 'Ask me first, quick reply.');
+      await askShows(ctx, 'the first question', { questions: [STORE_Q] });
+      await click(ctx, `${ASK_CARD} .perm-actions [data-ask-nav="next"]`);
+      await click(ctx, skip);
+      // A text box skipped, then answered after all.
+      await (await transcript(ctx)).fill(`${ASK_CARD} .ask-q[data-q="2"] input[data-ask-text]`, 'Plum');
+      await click(ctx, skip);
+      await askShows(ctx, 'the last question, skipped', { questions: [NAME_Q], skipped: true, missing: undefined, buttons: ['Send answers', 'Skip (off)'] });
+      const box = `${ASK_CARD} .ask-q[data-q="2"] input[data-ask-text]`;
+      assert((await (await transcript(ctx)).$eval(box, (i) => i.value)) === '', 'the skipped box still has its text');
+      await (await transcript(ctx)).fill(box, 'Pear');
+      await askShows(ctx, 'the last question, no longer skipped', { skipped: false, buttons: ['Send answers', 'Skip'] });
+      await click(ctx, `${ASK_CARD} [data-ask="submit"]`);
+      const first = await waitEvent(ctx.s, ctx.id, 'question-answered', undefined, 5_000);
+      assert(JSON.stringify(first.content) === JSON.stringify({ storage: 'sqlite', name: 'Pear' }), `the stand-in got ${JSON.stringify(first)}`);
+      await waitEvent(ctx.s, ctx.id, 'turn-end', undefined, 30_000);
+
+      await send(await transcript(ctx), 'Ask me again, quick reply.');
+      await askShows(ctx, 'the first question of the second form', { questions: [STORE_Q] });
+      for (let i = 0; i < 3; i++) await click(ctx, skip);
+      await askShows(ctx, 'the button to say Skip all', { buttons: ['Skip all', 'Skip (off)'] });
+      const title = await (await transcript(ctx)).$eval(`${ASK_CARD} [data-ask="submit"]`, (b) => b.title || b.dataset.tip || '');
+      assert(/Copilot is told you cancelled/.test(title), `Skip all says: ${title}`);
+      await click(ctx, `${ASK_CARD} [data-ask="submit"]`);
+      const answered = () => events(ctx.s, ctx.id).filter((e) => e.event === 'question-answered');
+      await waitFor('the second form to be answered', () => answered().length === 2, 5_000);
+      assert(answered()[1].action === 'cancel', `the stand-in got ${JSON.stringify(answered()[1])}`);
+      await waitFor('the second turn to end', () => events(ctx.s, ctx.id).filter((e) => e.event === 'turn-end').length === 2, 30_000);
+      await waitFor('the logged cards', async () => {
+        const page = await (await transcript(ctx)).$$eval('.conversation .logged-ask', (l) => l.map((c) => c.textContent));
+        return page.length === 2 && /Skipped/.test(page[0]) && /Not answered/.test(page[1]) && /Copilot was told: User cancelled the request\./.test(page[1]);
+      }, 15_000);
+    },
+  },
+  {
+    // SA-746: Stop while a question waits sends no answer, as the abort closes it, and the chat goes on after that.
+    name: 'copilot-question-stop',
+    source: COPILOT,
+    prompt: 'E2E stop while Copilot asks',
+    async run(ctx) {
+      const frame = await openTranscript(ctx);
+      await chatHere(frame);
+      await send(frame, 'Ask me first.');
+      await askShows(ctx, 'the question', { questions: [STORE_Q] });
+      await click(ctx, '#chat-stop');
+      await waitEvent(ctx.s, ctx.id, 'aborted', undefined, 10_000);
+      await waitFor('the chat bar to say the turn stopped', async () => /Last turn stopped/.test(await chatState(ctx)), 10_000);
+      assert(!(await (await transcript(ctx)).$(ASK_CARD)), 'the card still waits after Stop');
+      assert(!events(ctx.s, ctx.id).some((e) => e.event === 'question-answered'), 'Stop sent an answer');
+      await waitFor('the logged card to say there is no answer', async () => {
+        const page = await (await transcript(ctx)).$$eval('.conversation .logged-ask', (l) => l.map((c) => c.textContent));
+        return page.length === 1 && /No answer recorded/.test(page[0]);
+      }, 10_000);
+      await send(await transcript(ctx), 'Go on, quick reply.');
+      await waitEvent(ctx.s, ctx.id, 'turn-end', undefined, 30_000);
+      await waitFor('the next reply in the logged conversation', () => logged(ctx, LAST_LINE), 15_000);
+    },
+  },
+  {
+    // SA-746: End chat while a question waits tells Copilot that nobody is there, so the reply is finished without it.
+    name: 'copilot-question-end-chat',
+    source: COPILOT,
+    prompt: 'E2E end the chat while Copilot asks',
+    async run(ctx) {
+      const frame = await openTranscript(ctx);
+      await chatHere(frame);
+      await send(frame, 'Ask me first, quick reply.');
+      await askShows(ctx, 'the question', { questions: [STORE_Q] });
+      await click(ctx, '#chat-end');
+      const answer = await waitEvent(ctx.s, ctx.id, 'question-answered', undefined, 10_000);
+      assert(answer.action === 'decline', `the stand-in got ${JSON.stringify(answer)}`);
+      await waitEvent(ctx.s, ctx.id, 'turn-end', undefined, 30_000);
+      await waitEvent(ctx.s, ctx.id, 'exit', undefined, 15_000);
+      await waitFor('the logged card to say it was not answered', async () => {
+        const page = await (await transcript(ctx)).$$eval('.conversation .logged-ask', (l) => l.map((c) => c.textContent));
+        return page.length === 1 && /Not answered/.test(page[0]);
+      }, 15_000);
+      assert(!(await (await transcript(ctx)).$('#chat-live .chat-ask')), 'a card is left below');
     },
   },
   {

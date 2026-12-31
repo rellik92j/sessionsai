@@ -859,7 +859,7 @@
             "Every question at once, one below the other. Skip all skips the whole card."
           ],
           "default": "oneAtATime",
-          "description": "How a waiting card in a Chat here conversation shows its questions when Claude asks several at once. Changing it keeps what you've already answered."
+          "description": "How a waiting card in a Chat here conversation shows its questions when Claude or Copilot asks several at once. Changing it keeps what you've already answered."
         },
         "claudeSessions.chatEditorContext": {
           "type": "boolean",

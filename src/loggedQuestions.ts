@@ -28,8 +28,12 @@ export interface LoggedQuestion {
  */
 export type UnansweredReason = 'skipped' | 'replied_in_chat' | 'dismissed' | 'no_preference' | 'none';
 
-/** A logged AskUserQuestion call: its questions and how the call ended. */
+/** A logged AskUserQuestion call, or Copilot CLI's `ask_user` (copilotQuestions.ts): its questions and how it ended. */
 export interface LoggedAsk {
+  /** Who asked; Claude when unset. */
+  by?: 'Copilot';
+  /** What a Copilot CLI form says above its questions. */
+  message?: string;
   questions: LoggedQuestion[];
   /**
    * `answered`: answers came back, or text the user typed instead (`response`). `unanswered`: the call was allowed
@@ -415,7 +419,9 @@ const UNANSWERED_LABEL: Record<UnansweredReason, string> = {
  */
 export function renderLoggedAsk(ask: LoggedAsk, callId?: string): string {
   const n = ask.questions.length;
-  const head = `<i class="codicon codicon-question"></i><span>Claude asked ${n === 1 ? 'a question' : `${n} questions`}</span>`;
+  const who = ask.by ?? 'Claude';
+  const head = `<i class="codicon codicon-question"></i><span>${who} asked ${n === 1 ? 'a question' : `${n} questions`}</span>`;
+  const message = ask.message !== undefined ? `<div class="ask-message">${escapeHtml(ask.message)}</div>` : '';
   const body = ask.questions
     .map((q) => {
       const legend = `${q.header ? `<span class="ask-header">${escapeHtml(q.header)}</span>` : ''}<span class="ask-question">${escapeHtml(q.question)}</span>`;
@@ -434,7 +440,7 @@ export function renderLoggedAsk(ask: LoggedAsk, callId?: string): string {
   // Text typed for the whole card rather than one question: shown after the questions, as the reply it is.
   const response =
     ask.response !== undefined
-      ? `<div class="ask-answered ask-response"><div class="ask-response-label">Typed reply</div><div class="ask-reply">${escapeHtml(ask.response)}</div></div>`
+      ? `<div class="ask-answered ask-response"><div class="ask-response-label">${ask.by ? 'Reply' : 'Typed reply'}</div><div class="ask-reply">${escapeHtml(ask.response)}</div></div>`
       : '';
   let state: string;
   let foot: string;
@@ -467,12 +473,12 @@ export function renderLoggedAsk(ask: LoggedAsk, callId?: string): string {
       state = 'denied';
       foot =
         '<div class="perm-outcome denied"><i class="codicon codicon-circle-slash"></i><span>Not answered</span></div>' +
-        (ask.told ? `<div class="perm-sub ask-told">Claude was told: ${escapeHtml(ask.told)}</div>` : '');
+        (ask.told ? `<div class="perm-sub ask-told">${who} was told: ${escapeHtml(ask.told)}</div>` : '');
       break;
     default:
       state = 'pending';
       foot = '<div class="perm-outcome waiting"><i class="codicon codicon-history"></i><span>No answer recorded</span></div>';
   }
   const call = !ask.outcome && callId ? ` data-ask-call="${escapeHtml(callId)}"` : '';
-  return `<div class="chat-permission chat-ask logged-ask ${state}"${call} role="group" aria-label="Questions from Claude"><div class="perm-head">${head}</div>${body}${response}${foot}</div>`;
+  return `<div class="chat-permission chat-ask logged-ask ${state}"${call} role="group" aria-label="Questions from ${who}"><div class="perm-head">${head}</div>${message}${body}${response}${foot}</div>`;
 }

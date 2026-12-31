@@ -485,6 +485,44 @@ Windows: edits of an existing file (`test/fixtures/copilot-runtime/edit-rejected
 Answers for a request id the runtime does not know all return `{ success: false }`, whatever their shape, so a probe
 without a real request cannot show which shapes it accepts.
 
+### Questions (SA-746)
+
+Copilot CLI's `ask_user` tool is there only for a client that says it can ask. `session.create` and `session.resume` get
+`requestElicitation: true, askUserVariant: "elicitation"` (`ASKS_USER` in `src/copilotQuestions.ts`), the form version,
+which its terminal uses. The form becomes the question card Claude Code's AskUserQuestion has (`PermissionPiece.questions`).
+Seen with 1.0.129, and the same answers and endings with 1.0.116 and 1.0.123, on Windows.
+
+- **Not the simple version** (`interaction.requestUserInput: true`: one question, plain choices). With it the runtime also
+  sends the client a `userInput.request`. `CopilotRuntime` turns such requests down, and that ends the question with an error.
+- **Experimental.** The SDK's types mark `askUserVariant` so, and GitHub's docs don't have it. When the runtime answers the
+  create or resume with an error, `openAsking` asks once more without the options, whatever the error says, and logs it.
+  Copilot then asks in plain text. 1.0.129 refuses an unknown variant with -32602.
+- **The request** is `elicitation.requested` (`requestId`, `message`, `requestedSchema`, `toolCallId`), not kept in the log.
+  The runtime drops the schema's `required` and limits. A field is a choice (`enum` with `enumNames`, or `oneOf`), check boxes
+  (`array`), yes or no, a number or text; one of another type is shown as a text box.
+- **The answer** is `session.ui.handlePendingElicitation` with `accept` and the `content`. Fields can be left out, and text is
+  taken for any field, so each question can be skipped and a choice can have an answer of the user's own.
+- **Skip** of the whole card is `cancel`. The model gets "User cancelled the request." and may end its turn, as it did in the
+  one real turn that was skipped. `decline` says that nobody is available, and to work on alone.
+- **How a card ends.** Stop sends only `session.abort`, which closes the form: a `cancel` before it could let the model go on.
+  End chat, a closed tab and the end of the turn send `decline`. A permission mode picked meanwhile leaves the card
+  waiting. An `elicitation.completed` for a waiting card closes it.
+- **Not carded:** an MCP server's own question (`elicitationSource`), one that opens a web page (`mode: "url"`), and one from
+  a subagent, which has no `ask_user`. They get `decline`. A form with no fields gets `cancel`.
+- **`"askUser": false`** in Copilot CLI's
+  [settings](https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-config-dir-reference) takes the tool away,
+  whatever the client asks for.
+- **In the log** the form is the call's `arguments`. The answers are the `<title>: <label>` lines of the result's
+  `detailedContent`, after "User responded:"; it is missing when it would equal `content`. After Stop there is no result.
+  `loggedCopilotAsk` and `answerCopilotAsk` read these, and the simple version's (`question`, `choices`; "User selected: …").
+  An answer of several lines is cut where one of them starts as a field's line does.
+
+With a process per message there is no `ask_user`, so no card.
+
+`node scripts/check-copilot-questions.mjs` goes through all of this against a real `copilot`, with a stand-in model: each
+permission mode, Skip, Stop, End chat, a session opened again, the log, and `askUser: false`. `--real <model>` runs one short
+turn with a real model instead.
+
 ## One process per message (the fallback)
 
 Before SA-395 every Chat here turn ran this way; now it is the fallback when the runtime cannot be used (above). Prompt
@@ -1970,7 +2008,7 @@ on `gpt-6-luna` cost well under one.
 | `/` menu and a repo's skill | Luna, Haiku | Offered before a tab's first turn only, and never ran in Chat here. Worked in the terminal. Fixed since (SA-691). |
 | To-do list | Luna | The panel followed each step. Session details keeps the list. |
 | Subagents: one waited for, two in the background, one that asks to write | Luna | Worked. The card says a subagent asks. |
-| Copilot's `ask_user` tool | Luna | Not there in Chat here; Copilot says so. |
+| Copilot's `ask_user` tool | Luna | Not there in Chat here; Copilot says so. Added since (SA-746). |
 | Continue in terminal between turns, and during a reply with Stop It Now | Luna | Worked. |
 | Back to chat here | Luna | The first message, if sent within 10 s, asks if the session is open elsewhere (SA-693). During a reply, the reply is lost (SA-694). |
 | Continue in New Session from a Claude Code session (synthetic) into Copilot CLI | Luna | Worked, with a typed model and Low. |

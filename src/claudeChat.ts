@@ -176,15 +176,56 @@ export interface QuestionReply {
   skipped: string[];
 }
 
-/** One question of an AskUserQuestion call, as its card shows it. */
+/** One question of an AskUserQuestion call, or of a Copilot CLI form (copilotQuestions.ts), as its card shows it. */
 export interface AskQuestion {
   /** The question's text: Claude Code keys the answer by it. */
   question: string;
+  /** What its answer is kept under on the card, where the text may be another question's too (a form's). */
+  id?: string;
   /** A short label Claude gives the question ("Colour"). */
   header?: string;
   options: { label: string; description?: string }[];
   /** More than one option may be picked; the answer is the labels joined with ", ". */
   multiSelect: boolean;
+  /** A line of help under the question. */
+  help?: string;
+  /** `only`: a text box and no options. `none`: options and no Other. Unset: options and Other. */
+  text?: 'only' | 'none';
+  /** What is picked and typed when the card is first shown. */
+  preset?: { options: number[]; other?: string };
+}
+
+/** What a question's answer is kept under in a card's `answers` and `skipped`. */
+export const askId = (q: AskQuestion): string => q.id ?? q.question;
+
+/** What the page sent for one question, checked: the options picked, in order, and the text typed. */
+export interface AskPick {
+  options: number[];
+  other: string;
+  skipped: boolean;
+}
+
+/**
+ * One entry of the page's picks, `{ options: number[], other?: string, skipped?: true }`: checked, never trusted.
+ * Undefined unless it answers `q` or marks it skipped: a single-choice question exactly one answer, an option index that
+ * exists, text of at most MAX_ANSWER_CHARS where the question takes any, and nothing picked on a skipped one.
+ */
+export function askPick(q: AskQuestion, raw: unknown): AskPick | undefined {
+  const pick = obj(raw);
+  const indexes = Array.isArray(pick?.options) ? pick.options : [];
+  if (!indexes.every((n) => Number.isInteger(n) && n >= 0 && n < q.options.length) || new Set(indexes).size !== indexes.length) {
+    return undefined;
+  }
+  const other = typeof pick?.other === 'string' ? pick.other.trim() : '';
+  if (other.length > MAX_ANSWER_CHARS || (other && q.text === 'none')) {
+    return undefined;
+  }
+  const count = indexes.length + (other ? 1 : 0);
+  const skipped = pick?.skipped === true;
+  if (skipped ? count : !count || (!q.multiSelect && count !== 1)) {
+    return undefined;
+  }
+  return { options: (indexes as number[]).slice().sort((a, b) => a - b), other, skipped };
 }
 
 /**
@@ -214,13 +255,10 @@ export function askQuestions(input: unknown): AskQuestion[] | undefined {
  * The answers to send for the page's picks, one per question in order, keyed by the question's text as Claude Code
  * expects (`updatedInput.answers`, doc section 14): the option's label, the labels joined with ", " for a multi-select
  * question, and the text typed under "Other" in place of (or, multi-select, after) them. Undefined unless every question
- * has an answer or is marked skipped: a single-choice question exactly one answer, an option index that exists, "Other"
- * text at most MAX_ANSWER_CHARS long, and nothing picked on a skipped one. Undefined too when all are skipped: that is a
- * declined call (ASK_SKIP_MESSAGE), not an answered one.
+ * has an answer or is marked skipped (askPick). Undefined too when all are skipped: that is a declined call
+ * (ASK_SKIP_MESSAGE), not an answered one.
  */
 export function questionAnswers(questions: readonly AskQuestion[], picks: unknown): QuestionReply | undefined {
-  // `picks` is what the page sent, one `{ options: number[], other?: string, skipped?: true }` per question: checked,
-  // never trusted.
   if (!Array.isArray(picks) || picks.length !== questions.length) {
     return undefined;
   }
@@ -228,28 +266,16 @@ export function questionAnswers(questions: readonly AskQuestion[], picks: unknow
   const skipped: string[] = [];
   for (let i = 0; i < questions.length; i++) {
     const q = questions[i];
-    const pick = obj(picks[i]);
-    const indexes = Array.isArray(pick?.options) ? pick.options : [];
-    if (!indexes.every((n) => Number.isInteger(n) && n >= 0 && n < q.options.length) || new Set(indexes).size !== indexes.length) {
+    const pick = askPick(q, picks[i]);
+    if (!pick) {
       return undefined;
     }
-    const other = typeof pick?.other === 'string' ? pick.other.trim() : '';
-    if (other.length > MAX_ANSWER_CHARS) {
-      return undefined;
-    }
-    const parts = [...(indexes as number[]).slice().sort((a, b) => a - b).map((n) => q.options[n].label), ...(other ? [other] : [])];
-    if (pick?.skipped === true) {
-      if (parts.length) {
-        return undefined;
-      }
+    if (pick.skipped) {
       skipped.push(q.question);
       answers[q.question] = SKIPPED_ANSWER;
       continue;
     }
-    if (!parts.length || (!q.multiSelect && parts.length !== 1)) {
-      return undefined;
-    }
-    answers[q.question] = parts.join(', ');
+    answers[q.question] = [...pick.options.map((n) => q.options[n].label), ...(pick.other ? [pick.other] : [])].join(', ');
   }
   if (skipped.length === questions.length) {
     return undefined;
@@ -1119,11 +1145,16 @@ export interface PermissionPiece {
   grants?: SessionGrant[];
   /** What "Always allow" has Claude Code save to the project's settings.local.json. None: no such button. */
   saveRules?: LocalRuleGrant[];
-  /** An AskUserQuestion request's questions: the card asks them, and is answered with the answers (doc section 14). */
+  /**
+   * An AskUserQuestion request's questions: the card asks them, and is answered with the answers (doc section 14). Or a
+   * Copilot CLI form's (`ask_user`, copilotQuestions.ts), with `copilot` set.
+   */
   questions?: AskQuestion[];
-  /** The answers sent, by question text. */
+  /** What a Copilot CLI form says above its questions. */
+  message?: string;
+  /** The answers sent, by askId (Claude's: the question's text). */
   answers?: Record<string, string>;
-  /** The questions sent as skipped, by question text: `answers` has only a stand-in for these. */
+  /** The questions sent as skipped, by askId: `answers` has at most a stand-in for these. */
   skipped?: string[];
   /** A plan card's (ExitPlanMode) approve choices, its main button first (planApproveModes; SA-186). */
   planModes?: PlanApproveMode[];
@@ -1152,7 +1183,7 @@ export interface PermissionPiece {
 
 /** What a Copilot CLI permission card (SA-390) knows beyond a Claude Code one. */
 export interface CopilotCard {
-  /** The request's kind: read, write, shell, mcp, custom-tool, memory, url, hook, or one not known here. */
+  /** The request's kind: read, write, shell, mcp, custom-tool, memory, url, hook, ask_user (a question), or one not known here. */
   kind: string;
   /** What "Allow for this session" covers. None: no such button. */
   session?: SessionApproval;
