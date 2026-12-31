@@ -1,13 +1,13 @@
 import * as path from 'path';
 import * as vscode from 'vscode';
-import { normalizePath } from './format';
-import { checkRepo, list, namedIn, Place, repoOf, Role, roleFiles, sameFolder } from './vaultAgents';
+import { checkRepo, list, namedIn, Place, roleFiles, sameFolder } from './vaultAgents';
 import { AddOutcome, AgentStart, folderPicker, isVaultNow, samePlace, sayRefused } from './vaultAgentsCommand';
 import { askProject } from './vaultCreateCommand';
+import { aboutFolder, fileNames, FolderUse, FolderUses, inUse, whose, works } from './vaultFolderUse';
 import type { AgentVaultHost } from './vaultHost';
 import { coreErrorText, withSlowNotice } from './vaultItemEdits';
 import { FolderProbe } from './vaultServer';
-import { mainCheckoutOf, projectEntry, withProjectEntry, WORKER_PROJECTS_SETTING } from './vaultWorker';
+import { projectEntry, withProjectEntry, WORKER_PROJECTS_SETTING } from './vaultWorker';
 import { pickRepoFolder } from './vaultWorkerStart';
 
 /**
@@ -29,34 +29,6 @@ const SETTING = `claudeSessions.${WORKER_PROJECTS_SETTING}`;
 const message = (err: unknown) => (err instanceof Error ? err.message : String(err));
 const config = () => vscode.workspace.getConfiguration('claudeSessions');
 const projectsSetting = () => config().get<unknown>(WORKER_PROJECTS_SETTING);
-const fileNames = (files: ReadonlyArray<{ role: Role }>) => list(files.map((f) => `${f.role}.md`));
-const works = (files: readonly unknown[]) => (files.length > 1 ? 'work' : 'works');
-
-/** A project of the vault, as far as this needs one. `hidden`: archived. */
-export interface VaultProject {
-  key: string;
-  name: string;
-  hidden: boolean;
-}
-
-/** Whose a folder is. The two can differ: what is saved is where Start a Worker starts, and the files say what the agents work on. */
-export interface FolderUse {
-  /** The vault's projects that the setting has it for. */
-  saved: VaultProject[];
-  /** The vault's projects that its agent files name. */
-  agents: VaultProject[];
-  /** The keys those files name that no project of the vault has. */
-  unknown: string[];
-  /** The role files that are there, with the keys each names. */
-  files: Array<{ role: Role; keys: string[] }>;
-}
-
-const whose = (projects: readonly VaultProject[]) => list(projects.map((p) => (p.hidden ? `the archived project ${p.key}` : p.key)));
-
-/** Whose `repo` is, in words with no full stop; undefined when it is no project's. */
-export function inUse(repo: string, { saved, agents }: FolderUse): string | undefined {
-  return saved.length ? `${repo} is the folder of ${whose(saved)}` : agents.length ? `${repo} has the agents of ${whose(agents)}` : undefined;
-}
 
 /** Everything the user should know before Add Project, in words. */
 export function projectConfirmation(o: {
@@ -108,23 +80,75 @@ export interface ProjectAdderDeps {
 /** The questions, the confirmation, the write and what comes after. Until Add Project is clicked, leaving any step changes nothing. */
 export class ProjectAdder {
   private running = false;
+  private readonly uses: FolderUses;
 
-  constructor(private readonly deps: ProjectAdderDeps) {}
+  constructor(private readonly deps: ProjectAdderDeps) {
+    this.uses = new FolderUses({ host: deps.host, probe: deps.probe, setting: projectsSetting, check: (folder, root) => this.check(folder, root) });
+  }
 
   /** The command. One at a time: run again while it asks something, it does nothing. */
   async run(): Promise<void> {
+    await this.once(() => this.ask());
+  }
+
+  /**
+   * New project for this folder… in Add Agents (SA-833): the same for `place`, which is picked already, in the vault at
+   * `root`. Add Agents has ended its own run by then, since this one runs it again for the new project.
+   */
+  async forFolder(root: string, place: Place): Promise<void> {
+    if (!(await this.once(() => this.askFor(root, place)))) {
+      void vscode.window.showWarningMessage(`No project was added: ${COMMAND.replace('…', '')} is still open from an earlier start. Finish or close that first, then run Add Agents to a Repo… again.`);
+    }
+  }
+
+  private async askFor(root: string, place: Place): Promise<void> {
+    const hold = this.deps.host.acquire();
+    let key: string | undefined;
+    let free: boolean;
+    try {
+      key = await this.add(root, place);
+      if (!key) {
+        return;
+      }
+      free = await this.isFree(root, key, place);
+    } finally {
+      hold.dispose();
+    }
+    if (free) {
+      await this.goOn(root, key, place);
+    } else {
+      this.sayNoAgents(key);
+    }
+  }
+
+  /** Whether `place` is no other project's than `key`'s. The new project may not be in `host.projects()` yet, and `goOn` says when the vault is another one by now. */
+  private async isFree(root: string, key: string, place: Place): Promise<boolean> {
+    if (!this.isOpen(root)) {
+      return true;
+    }
+    const { saved, agents } = await this.uses.projectOf(place);
+    return ![...saved, ...agents].some((p) => p.key !== key);
+  }
+
+  private sayNoAgents(key: string): void {
+    void vscode.window.showInformationMessage(`The project ${key} is in the agent vault. It has no agents yet. Once it has a folder of its own, run Add Agents to a Repo… and pick ${key}.`);
+  }
+
+  /** Runs `ask` and says what goes wrong. False, and nothing done, while an earlier start still asks something. */
+  private async once(ask: () => Promise<void>): Promise<boolean> {
     if (this.running) {
-      return;
+      return false;
     }
     this.running = true;
     try {
-      await this.ask();
+      await ask();
     } catch (err) {
       this.deps.log(`Add a project: ${message(err)}`);
       void vscode.window.showErrorMessage(`Adding a project stopped. ${message(err)}`);
     } finally {
       this.running = false;
     }
+    return true;
   }
 
   private async ask(): Promise<void> {
@@ -158,7 +182,7 @@ export class ProjectAdder {
       await this.goOn(root, key, picked.place);
       return;
     }
-    void vscode.window.showInformationMessage(`The project ${key} is in the agent vault. It has no agents yet. Once it has a folder of its own, run Add Agents to a Repo… and pick ${key}.`);
+    this.sayNoAgents(key);
   }
 
   /**
@@ -174,7 +198,7 @@ export class ProjectAdder {
     try {
       await host.whenSettled();
       this.checkVault(root);
-      const use = place && (await this.projectOf(place));
+      const use = place && (await this.uses.projectOf(place));
       const theirs = place && use && inUse(place.repo, use);
       const own = theirs ? undefined : place;
       const named = theirs ? undefined : use?.unknown[0];
@@ -197,7 +221,7 @@ export class ProjectAdder {
       adding = `The project ${key}`;
       // The boxes can stay open for as long as the user likes.
       const now = own && (await this.check(own.repo, root));
-      if (own && now && ('refused' in now || !samePlace(now, own) || inUse(own.repo, await this.projectOf(now)))) {
+      if (own && now && ('refused' in now || !samePlace(now, own) || inUse(own.repo, await this.uses.projectOf(now)))) {
         throw new Error('The folder changed in the meantime.');
       }
       this.checkVault(root);
@@ -224,36 +248,16 @@ export class ProjectAdder {
     void vscode.window.showErrorMessage(`${what} was not added. ${coreErrorText(err).replace(/\.$/, '')}. Nothing was changed.`);
   }
 
-  /** Whose folder `place` is, by the setting and by the agent files there. Only while the vault is open. */
-  async projectOf(place: Place, saved = this.savedFolders()): Promise<FolderUse> {
-    const projects = this.deps.host.projects();
-    const files = await namedIn(place.dir);
-    const keys = [...new Set(files.flatMap((f) => f.keys))];
-    return {
-      saved: (await saved).filter((s) => s.folders.some((f) => sameFolder(f, place.repo))).map((s) => s.project),
-      agents: projects.filter((p) => keys.includes(p.key)),
-      unknown: keys.filter((k) => !projects.some((p) => p.key === k)),
-      files,
-    };
-  }
-
-  /** The folder saved for each project of the vault, as it is there and as the repo it is in: Start a Worker goes by the second. */
-  private savedFolders(): Promise<Array<{ project: VaultProject; folders: string[] }>> {
-    const setting = projectsSetting();
-    return Promise.all(
-      this.deps.host.projects().flatMap((project) => {
-        const { folder } = projectEntry(setting, project.key);
-        return folder ? [(async () => ({ project, folders: [folder, ...(this.deps.probe.isDirectory(folder) ? [await repoOf(folder)] : [])] }))()] : [];
-      }),
-    );
-  }
-
   /** Throws when the vault at `root` is no longer the one the setting names, or isn't open. */
   private checkVault(root: string): void {
-    const { state } = this.deps.host;
-    if (!isVaultNow(root) || state.kind !== 'open' || state.root !== root) {
+    if (!this.isOpen(root)) {
       throw new Error('The agent vault folder setting changed in the meantime.');
     }
+  }
+
+  private isOpen(root: string): boolean {
+    const { state } = this.deps.host;
+    return isVaultNow(root) && state.kind === 'open' && state.root === root;
   }
 
   private takenBy(root: string, key: string): string | undefined {
@@ -270,11 +274,12 @@ export class ProjectAdder {
   /** The folder picker, again after a folder that can't be used. No `place` for a project with no folder yet, and not `free` for one that is another project's. Undefined when it is left. */
   private async pickPlace(root: string): Promise<{ place?: Place; free: boolean } | undefined> {
     for (;;) {
-      const { folders, about } = await this.openFolders(root);
-      const picked = await pickRepoFolder(folderPicker(folders), undefined, TITLE, undefined, {
+      this.checkVault(root);
+      const rows = await this.uses.openRows(this.deps.workspaceFolders(), root);
+      const picked = await pickRepoFolder(folderPicker(rows.map((r) => r.folder)), undefined, TITLE, undefined, {
         placeHolder: "The folder of the new project's work",
         choose: "the repo or folder of the project's work",
-        about: (f) => about.get(normalizePath(mainCheckoutOf(f))),
+        about: aboutFolder(rows),
         more: [{ label: '$(circle-slash) No folder yet', description: 'makes the project only', value: NO_FOLDER }],
       });
       if (!picked) {
@@ -291,7 +296,7 @@ export class ProjectAdder {
         return undefined;
       }
       this.checkVault(root);
-      const use = await this.projectOf(place);
+      const use = await this.uses.projectOf(place);
       const theirs = inUse(place.repo, use);
       if (!theirs) {
         return { place, free: true };
@@ -304,25 +309,6 @@ export class ProjectAdder {
         return undefined;
       }
     }
-  }
-
-  /** The window's folders, those that no project uses first, with what each one's row says of that. */
-  private async openFolders(root: string): Promise<{ folders: string[]; about: ReadonlyMap<string, string> }> {
-    this.checkVault(root);
-    const saved = this.savedFolders();
-    const rows = await Promise.all(
-      this.deps.workspaceFolders().map(async (folder) => {
-        const place = await this.check(folder, root);
-        if ('refused' in place) {
-          return { folder, rank: 2, about: undefined };
-        }
-        const use = await this.projectOf(place, saved);
-        const of = use.saved.length ? `the folder of ${whose(use.saved)}` : use.agents.length ? `has the agents of ${whose(use.agents)}` : undefined;
-        return { folder, rank: of ? 1 : 0, about: of ?? 'open in this window, no project uses it' };
-      }),
-    );
-    rows.sort((a, b) => a.rank - b.rank);
-    return { folders: rows.map((r) => r.folder), about: new Map(rows.flatMap((r) => (r.about ? [[normalizePath(mainCheckoutOf(r.folder)), r.about] as const] : []))) };
   }
 
   /** Saves `repo` as the folder of `key`, every other project's entry kept. The project is there by now, so a failure is only said. */
@@ -347,7 +333,7 @@ export class ProjectAdder {
     if (other.length) {
       const one = other.length === 1;
       void vscode.window.showWarningMessage(
-        `${there} No agents were added: ${fileNames(other)} in ${place.dir} ${works(other)} on ${list([...new Set(other.flatMap((f) => f.keys))])}. Rename ${one ? 'it so that it no longer ends' : 'them so that they no longer end'} in .md, then run Add Agents to a Repo… and pick ${key}.`,
+        `${there} No agents were added: ${fileNames(other)} in ${place.dir} ${works(other)} on ${list([...new Set(other.flatMap((f) => f.keys))])}. Rename ${one ? 'it so that it no longer ends' : 'them so that they no longer end'} in .md, then run Add Agents to a Repo… and pick that folder.`,
       );
       return;
     }

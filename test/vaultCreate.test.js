@@ -464,7 +464,7 @@ function creator(ui, { settings = {}, Service = VaultService } = {}) {
     delete require.cache[require.resolve('../out/vaultCreateCommand')];
     const { VaultCreator } = require('../out/vaultCreateCommand');
     ui.addAgents = 0;
-    return new VaultCreator({ extensionRoot: EXT, service: () => Service, probe, addAgents: () => void ui.addAgents++, log, historyWaitMs: 20_000 });
+    return new VaultCreator({ extensionRoot: EXT, service: () => Service, probe, addAgents: (made) => void (ui.addAgents++, (ui.made = made)), log, historyWaitMs: 20_000 });
   } finally {
     Module._load = originalLoad;
   }
@@ -525,6 +525,7 @@ test('Add Agents… runs its command, from each of the messages after a vault is
   };
   const first = await run(['Add Agents…']);
   assert.equal(first.addAgents, 1);
+  assert.deepEqual(first.made, { root: first.updates[0][1], project: 'DEMO' }, 'the project that was just made is not handed on');
   assert.equal(first.updates.length, 1, 'the vault was turned on without a click');
   assert.equal((await run(['Turn On', 'Add Agents…'])).addAgents, 1);
   assert.equal((await run(['Add Agents…'], { settings: { 'agentVault.giveToSessions': true } })).addAgents, 1);

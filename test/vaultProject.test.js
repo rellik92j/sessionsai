@@ -1,5 +1,6 @@
 // SA-875: Add a Project to the Agent Vault…. out/vaultProjectCommand.js with the real AgentVaultHost on throwaway vaults
-// made with the bundled core, and on into the real Add Agents. The questions go to a fake vscode module.
+// made with the bundled core, and on into the real Add Agents. And SA-833: the folder decides whose agents Add Agents adds,
+// or a new project is made for it. The questions go to a fake vscode module.
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { execFileSync } = require('node:child_process');
@@ -60,13 +61,14 @@ const others = async (root, fn) => {
   }
   return root;
 };
-/** A vault with the project AAA, "First work", and ARC, "Old work", which is archived. */
-const makeVault = () =>
+/** A vault with the project AAA, "First work", and ARC, "Old work", which is archived, and `more` ({ KEY: name }). */
+const makeVault = (more = {}) =>
   others(folder({ 'PROTOCOL.md': '# Synthetic protocol\n' }, 'agent-vault'), async (svc, root) => {
     await svc.init(root);
     await svc.createProject({ key: 'AAA', name: 'First work' });
     await svc.createProject({ key: 'ARC', name: 'Old work' });
     await svc.hideProject('ARC');
+    for (const [key, name] of Object.entries(more)) await svc.createProject({ key, name });
   });
 const projectFiles = (vault) => fs.readdirSync(path.join(vault, 'projects')).sort();
 const START = ['AAA.md', 'ARC.md'];
@@ -122,7 +124,7 @@ function command(ui, { vault, settings = {}, open = [] } = {}) {
     window: {
       withProgress: (o, work) => (ui.asked.push({ progress: o.title }), work()),
       showQuickPick: async (rows, o) => {
-        ui.asked.push({ pick: o.title, rows });
+        ui.asked.push({ pick: o.title, rows, placeHolder: o.placeHolder });
         const answer = await next();
         return answer === undefined ? undefined : rows.find((r) => r.label.includes(answer) || r.description?.includes(answer)) ?? assert.fail(`${o.title} has no ${answer}: ${JSON.stringify(rows)}`);
       },
@@ -166,8 +168,8 @@ function command(ui, { vault, settings = {}, open = [] } = {}) {
     const { AgentAdder } = require('../out/vaultAgentsCommand');
     const log = (l) => void ui.logs.push(l);
     const userAgents = () => NO_USER;
-    ui.agents = new AgentAdder({ extensionRoot: EXT, host, probe, userAgents, folderCandidates: () => open, gh: async () => 'gh version', tailor: (repo) => !!ui.tailored.push(repo), log });
-    return new ProjectAdder({ host, probe, userAgents, workspaceFolders: () => open, addAgents: (start) => ui.agents.run(start), log });
+    ui.agents = new AgentAdder({ extensionRoot: EXT, host, probe, userAgents, workspaceFolders: () => open, sessionFolders: (projects) => (ui.sessions ?? []).filter((x) => projects.includes(x.project)), newProject: (root, place) => ui.projects.forFolder(root, place), gh: async () => 'gh version', tailor: (repo) => !!ui.tailored.push(repo), log });
+    return ui.projects = new ProjectAdder({ host, probe, userAgents, workspaceFolders: () => open, addAgents: (start) => ui.agents.run(start), log });
   } finally {
     Module._load = originalLoad;
   }
@@ -432,7 +434,7 @@ test('files that name a project the vault does not have give the key; with anoth
   assert.equal(key.value, 'NEW');
   assert.match(key.prompt, /The agents in the folder work on NEW already\.$/);
   assert.ok(step(typed, CONFIRM).detail.includes('worker.md there works on NEW, not on DR. No agents are added while that is so'));
-  assert.equal(last(typed).text, `The project DR is in the agent vault, and its folder is saved. No agents were added: worker.md in ${agentsOf(repo)} works on NEW. Rename it so that it no longer ends in .md, then run Add Agents to a Repo… and pick DR.`);
+  assert.equal(last(typed).text, `The project DR is in the agent vault, and its folder is saved. No agents were added: worker.md in ${agentsOf(repo)} works on NEW. Rename it so that it no longer ends in .md, then run Add Agents to a Repo… and pick that folder.`);
   assert.deepEqual(fs.readdirSync(agentsOf(repo)), ['worker.md']);
 
   const second = await makeVault();
@@ -547,4 +549,292 @@ test('agents of the older template say whose they are too', async () => {
   const ui = { answers: ['demo-repo'] };
   await command(ui, { vault, open: [repo] }).run();
   assert.equal(last(ui).text, `${repo} has the agents of AAA.`);
+});
+
+// ------------------------------------------------------------------ whose agents Add Agents adds (SA-833)
+
+const NAMED = (s) => s.replace('Add Agents to a Repo: ', '');
+const FOLDER = 'folder';
+const WHOSE = 'project';
+/** The first question after the folder's project is known. */
+const WAY = 'how work is done';
+const NEW_ROW = 'New project for this folder…';
+/** The rows of a picker, without the last one of the folder picker. */
+const rowsOf = ({ rows }) => rows.map((r) => [r.label.replace(/^\$\(\S+ /, ''), r.description, r.detail]);
+const nothing = (dir) => fs.readdirSync(dir, { recursive: true }).filter((f) => !String(f).startsWith('.git')).sort();
+
+test('Add Agents, whose the folder is: every case of what the setting and the files say', async () => {
+  const vault = await makeVault({ BBB: 'Second work' });
+  const other = repoWith({}, 'other');
+  const [A, B, NEW] = [await agentsFor('AAA'), await agentsFor('BBB'), await agentsFor('NEW')];
+  const file = (texts, ...roles) => Object.fromEntries(roles.map((r) => [`.claude/agents/${r}.md`, texts[`.claude/agents/${r}.md`]]));
+  const mine = { '.claude/agents/worker.md': own('worker') };
+  const ARCHIVED = file(await agentsFor('ARC'), 'worker');
+  /** Runs the command in a repo with `files`, saved for the projects `saved`. `elsewhere` are the folders of others. */
+  const run = async (saved, files, answers = [], elsewhere = {}) => {
+    const repo = repoWith(files);
+    const setting = Object.fromEntries([...saved.map((k) => [k, { folder: repo }]), ...Object.entries(elsewhere).map(([k, folder]) => [k, { folder }])]);
+    const ui = { answers: ['demo-repo', ...answers] };
+    const before = nothing(repo);
+    command(ui, { vault, open: [repo], settings: { [PROJECTS]: setting } });
+    await ui.agents.run();
+    await settle();
+    assert.deepEqual([nothing(repo), ui.updates, projectFiles(vault)], [before, [], ['AAA.md', 'ARC.md', 'BBB.md']], 'something was written');
+    assert.ok(!ui.asked.some((a) => a.kind === 'error'), JSON.stringify(ui.asked));
+    return { ui, repo, steps: steps(ui).map(NAMED) };
+  };
+  const decided = [FOLDER, WAY];
+  const confirmed = ['Local branches', 'Leave it', KEEP, KEEP];
+  const detailFor = (ui, key) => step(ui, new RegExp(`^Add agents for ${key} to `)).detail;
+
+  // Saved for one project, and the files say the same or nothing.
+  for (const files of [{}, mine, file(A, 'worker'), { ...file(A, 'reviewer'), ...mine }]) assert.deepEqual((await run(['AAA'], files)).steps, decided);
+  assert.doesNotMatch(detailFor((await run(['AAA'], {}, confirmed)).ui, 'AAA'), /folder is|saved folder/);
+
+  // Not saved, and the files name one that has no other folder, or whose folder is gone.
+  assert.deepEqual((await run([], file(A, 'worker'))).steps, decided);
+  assert.deepEqual((await run([], file(A, 'worker'), [], { AAA: path.join(TEMP, 'gone'), BBB: other })).steps, decided);
+
+  // The files name one that works in another folder: said first.
+  const box = (repo) => `${repo} has the agents of AAA, whose folder is ${other}.`;
+  const left = await run([], file(A, 'worker', 'reviewer'), [], { AAA: other });
+  assert.deepEqual(left.steps, [FOLDER, box(left.repo)]);
+  assert.deepEqual(last(left.ui).buttons, ['Go On for AAA', 'Pick Another Folder']);
+  assert.match(last(left.ui).detail, /^If this folder is for another project, don't go on\. Rename worker\.md and reviewer\.md there so that they no longer end in \.md, or delete them, then run Add Agents to a Repo… again\. Nothing was changed\.$/);
+  assert.deepEqual((await run([], file(A, 'worker'), ['Pick Another Folder'], { AAA: other })).steps.slice(2), [FOLDER]);
+  const on = await run([], file(A, 'worker'), ['Go On for AAA', ...confirmed], { AAA: other });
+  assert.ok(detailFor(on.ui, 'AAA').includes(`\nAAA's folder is ${other}. Its workers go on starting there.\n`));
+
+  // Two projects in one folder, by the setting and the files or by the files alone: it stops.
+  for (const [saved, files, text, ...parts] of [
+    [['AAA'], file(B, 'worker', 'reviewer'), 'is the folder of AAA, but has the agents of BBB.', '• worker.md works on BBB\n• reviewer.md works on BBB\n', 'setting has the folder for AAA.', 'or correct the setting'],
+    [['AAA'], file(NEW, 'worker'), 'is the folder of AAA, but has the agents of NEW.', "• worker.md works on NEW, which this vault doesn't have\n"],
+    [['ARC'], file(A, 'worker'), 'is the folder of the archived project ARC, but has the agents of AAA.', '• worker.md works on AAA\n'],
+    [['AAA'], { ...file(A, 'worker'), ...file(B, 'orchestrator') }, 'has the agents of more than one project.', '• worker.md works on AAA\n• orchestrator.md works on BBB\n', 'setting has the folder for AAA.'],
+    [[], { ...file(A, 'worker'), ...file(NEW, 'reviewer') }, 'has the agents of more than one project.', "• worker.md works on AAA\n• reviewer.md works on NEW, which this vault doesn't have\n"],
+    [['AAA', 'BBB'], file(NEW, 'worker'), 'is the folder of AAA and BBB, but has the agents of NEW.'],
+  ]) {
+    const stop = await run(saved, files);
+    assert.deepEqual(stop.steps, [FOLDER, `${stop.repo} ${text}`]);
+    const { detail, buttons } = last(stop.ui);
+    assert.deepEqual(buttons, ['Pick Another Folder']);
+    for (const part of [...parts, 'One folder can hold the agents of one project.', 'Nothing was changed.']) assert.ok(detail.includes(part), `no "${part}": ${detail}`);
+    if (!saved.length) assert.doesNotMatch(detail, /setting/);
+  }
+  assert.deepEqual((await run(['AAA'], file(B, 'worker'), ['Pick Another Folder'])).steps.slice(2), [FOLDER]);
+
+  // An archived project's folder, or its agents.
+  for (const [saved, files, text, first] of [
+    [['ARC'], {}, 'is the folder of the archived project ARC.', 'take the folder out of the claudeSessions.agentVault.projects setting, then'],
+    [['ARC'], ARCHIVED, 'is the folder of the archived project ARC.', 'rename worker.md there so that it no longer ends in .md and take the folder out of the'],
+    [[], ARCHIVED, 'has the agents of the archived project ARC.', 'rename worker.md there so that it no longer ends in .md, then'],
+  ]) {
+    const stop = await run(saved, files);
+    assert.deepEqual(stop.steps, [FOLDER, `${stop.repo} ${text}`]);
+    assert.ok(last(stop.ui).detail.startsWith(`No agents are added for an archived project. If the folder is for another project now, ${first}`), last(stop.ui).detail);
+  }
+  assert.deepEqual((await run(['ARC', 'AAA'], {})).steps, decided, 'an archived project stopped the one in use');
+
+  // Saved for two: the files decide, or it asks which of the two.
+  const two = await run(['AAA', 'BBB'], file(A, 'worker'), confirmed);
+  assert.deepEqual(two.steps.slice(0, 2), decided);
+  assert.ok(detailFor(two.ui, 'AAA').includes("\nThis is the saved folder of BBB too, so BBB's workers start here as well.\n"));
+  const which = await run(['AAA', 'BBB'], mine, ['BBB', ...confirmed]);
+  assert.deepEqual(which.steps.slice(0, 3), [FOLDER, WHOSE, WAY]);
+  assert.deepEqual(rowsOf(which.ui.asked[1]), [['AAA', 'First work', undefined], ['BBB', 'Second work', undefined]]);
+  assert.equal(which.ui.asked[1].placeHolder, 'Whose agents go in demo-repo? It is the folder of AAA and BBB.');
+  assert.doesNotMatch(detailFor(which.ui, 'BBB'), /BBB's folder is/);
+
+  // The files name a project the vault doesn't have: only a new one, whose key starts as that.
+  const fresh = await run([], file(NEW, 'worker'), ['New project', KEEP], { AAA: other });
+  assert.deepEqual(rowsOf(fresh.ui.asked[1]), [[NEW_ROW, undefined, 'a name and key of its own, then its agents']]);
+  assert.equal(fresh.ui.asked[1].placeHolder, 'Whose agents go in demo-repo? The agents there work on NEW, and this vault has no such project.');
+  assert.deepEqual([last(fresh.ui).box, last(fresh.ui).value], ['Add a Project: key', 'NEW']);
+
+  // Nobody's: every project, one with no folder first, and one that works elsewhere after the new one.
+  for (const files of [{}, mine]) {
+    const free = await run([], files, [LEAVE], { AAA: other });
+    assert.deepEqual(free.steps, [FOLDER, WHOSE]);
+    assert.equal(last(free.ui).placeHolder, 'Whose agents go in demo-repo? No project uses this folder yet.');
+    assert.deepEqual(rowsOf(last(free.ui)), [['BBB', 'Second work', 'no folder is saved for it'], [NEW_ROW, undefined, 'a name and key of its own, then its agents'], ['AAA', 'First work', `its folder is ${other}`]]);
+  }
+  const gone = await run([], {}, ['AAA', ...confirmed], { AAA: path.join(TEMP, 'gone') });
+  assert.equal(gone.ui.asked[1].rows[0].label, 'AAA', 'a project whose folder is gone is not first');
+  assert.doesNotMatch(detailFor(gone.ui, 'AAA'), /AAA's folder is/);
+  const second = await run([], {}, ['AAA', ...confirmed], { AAA: other });
+  assert.ok(detailFor(second.ui, 'AAA').includes(`AAA's folder is ${other}. Its workers go on starting there.`));
+});
+
+test("Add Agents' folder picker: the window's folders, free ones first, then the saved ones, then those sessions ran in, each with whose it is and once", async () => {
+  const vault = await makeVault({ BBB: 'Second work', CCC: 'Third work' });
+  const [first, free, named, saved, ran] = [repoWith({ 'packages/app/x': '' }, 'first'), repoWith({}, 'free'), repoWith(await agentsFor('BBB', ['worker']), 'named'), repoWith({}, 'saved'), repoWith({}, 'ran')];
+  const archived = folder({}, 'archived');
+  const ui = {
+    sessions: [{ folder: ran, project: 'AAA' }, { folder: free, project: 'AAA' }, { folder: path.join(ran, '.claude', 'worktrees', 'w'), project: 'BBB' }, { folder: folder({}, 'old'), project: 'ARC' }],
+  };
+  command(ui, {
+    vault,
+    open: [vault, first, named, free],
+    settings: { [PROJECTS]: { AAA: { folder: path.join(first, 'packages', 'app') }, BBB: { folder: saved }, CCC: { folder: path.join(TEMP, 'gone') }, ARC: { folder: archived } } },
+  });
+  await ui.agents.run();
+  assert.deepEqual(ui.asked[0].rows.map((r) => [r.description, r.detail]), [
+    [free, 'open in this window, no project uses it'],
+    [first, 'the folder of AAA'],
+    [named, 'has the agents of BBB'],
+    [vault, undefined],
+    [saved, 'the folder of BBB'],
+    [ran, "sessions on AAA and BBB's items ran here"],
+    ['the repo or folder the agents work in', undefined],
+  ]);
+});
+
+test('New project for this folder…: with one project in another repo it is the first row, and goes on to agents with the new key; the first project stays as it was', async () => {
+  const vault = await makeVault();
+  const [theirs, repo] = [repoWith(await agentsFor('AAA'), 'first'), repoWith()];
+  const AAA = { folder: theirs, agent: 'worker' };
+  const before = nothing(theirs).map((f) => [f, fs.statSync(path.join(theirs, f)).mtimeMs]);
+  const ui = { answers: ['demo-repo', (() => (assert.equal(last(ui).rows[0].label, NEW_ROW), 'New project')), KEEP, KEEP, 'Add Project', ...AGENTS] };
+  command(ui, { vault, open: [theirs, repo], settings: { [PROJECTS]: { AAA } } });
+  await ui.agents.run();
+  await waitFor(ui, () => /^Added /.test(last(ui).text ?? ''), 'the last message');
+  assert.deepEqual(steps(ui).slice(0, 6).map(NAMED), [FOLDER, WHOSE, 'Add a Project: name', 'Add a Project: key', 'Add the project DR to the agent vault?', WAY]);
+  assert.deepEqual(steps(ui).filter((s) => /: (folder|project)$/.test(s)).map(NAMED), [FOLDER, WHOSE], 'the folder or the project was asked for again');
+  for (const role of ROLES) assert.equal(keyIn(repo, role), 'DR');
+  assert.deepEqual(ui.updates.at(-1)[1], { AAA, DR: { folder: repo, agent: 'worker' } });
+  assert.deepEqual(nothing(theirs).map((f) => [f, fs.statSync(path.join(theirs, f)).mtimeMs]), before);
+  assert.deepEqual(last(ui).buttons, ['Tailor with Claude…']);
+
+  // The folder is that project's now: nothing is asked, and it says whose the agents are.
+  const again = { answers: ['demo-repo'] };
+  command(again, { vault, open: [theirs, repo], settings: { [PROJECTS]: ui.settings[PROJECTS] } });
+  await again.agents.run();
+  await waitFor(again, () => /so nothing was added\. They work on the vault's project DR\. /.test(last(again).text ?? ''), 'the message');
+  assert.equal(again.asked.length, 3, 'more was asked than the folder and the rules');
+});
+
+test('New project for this folder… left at any step changes nothing; with the setting not written, Add tries again', async () => {
+  const other = repoWith({}, 'first');
+  const settings = { [PROJECTS]: { AAA: { folder: other } } };
+  for (const answers of [[], [KEEP], [KEEP, KEEP]]) {
+    const [vault, repo] = [await makeVault(), repoWith()];
+    const ui = { answers: ['demo-repo', 'New project', ...answers] };
+    command(ui, { vault, open: [repo], settings });
+    assert.equal(await ui.agents.run(), 'left');
+    await settle();
+    assert.deepEqual([projectFiles(vault), ui.updates, fs.existsSync(agentsOf(repo)), steps(ui).length], [START, [], false, 3 + answers.length]);
+  }
+  const repo = repoWith();
+  let fails = 1;
+  const ui = { answers: ['demo-repo', 'New project', KEEP, KEEP, 'Add Project', ...AGENTS], updateFails: () => fails-- > 0 };
+  command(ui, { vault: await makeVault(), open: [repo], settings });
+  await ui.agents.run();
+  assert.match(step(ui, /could not be saved/).text, /^The project DR is in the agent vault, but its folder/);
+  assert.deepEqual([keyIn(repo, 'worker'), ui.updates.map((u) => u[1].DR)], ['DR', [{ folder: repo, agent: 'worker' }]]);
+});
+
+test("New project for this folder…: a folder that is another project's by then gets no agents; with Add a Project still open it says so", async () => {
+  const [vault, repo] = [await makeVault(), repoWith()];
+  const files = await agentsFor('AAA', ['worker']);
+  const put = () => {
+    for (const [rel, text] of Object.entries(files)) {
+      fs.mkdirSync(path.dirname(path.join(repo, rel)), { recursive: true });
+      fs.writeFileSync(path.join(repo, rel), text);
+    }
+  };
+  const ui = { answers: ['demo-repo', () => (put(), 'New project'), 'Second', KEEP, 'Add Project'] };
+  command(ui, { vault, open: [repo] });
+  await ui.agents.run();
+  assert.equal(last(ui).text, 'The project SECO is in the agent vault. It has no agents yet. Once it has a folder of its own, run Add Agents to a Repo… and pick SECO.');
+  assert.deepEqual([ui.updates, fs.readdirSync(agentsOf(repo)), projectFiles(vault)], [[], ['worker.md'], [...START, 'SECO.md']]);
+
+  let release;
+  const busy = { answers: [() => new Promise((r) => (release = r))] };
+  const adder = command(busy, { vault: await makeVault(), open: [repoWith()] });
+  const earlier = adder.run();
+  await waitFor(busy, () => release, "Add a Project's folder picker");
+  busy.answers.push('demo-repo', 'New project');
+  await busy.agents.run();
+  assert.equal(last(busy).text, 'No project was added: Add a Project to the Agent Vault is still open from an earlier start. Finish or close that first, then run Add Agents to a Repo… again.');
+  release(undefined);
+  await earlier;
+});
+
+test('right after Create Agent Vault its project is taken without a question, but only where nothing else says whose the folder is', async () => {
+  const vault = await makeVault();
+  const other = repoWith({}, 'first');
+  const run = async (files, settings, made = { root: vault, project: 'AAA' }, root = vault) => {
+    const ui = { answers: ['demo-repo'] };
+    command(ui, { vault: root, open: [repoWith(files)], settings: { [PROJECTS]: settings } });
+    await ui.agents.run(undefined, made);
+    return NAMED(steps(ui)[1]);
+  };
+  assert.equal(await run({}, {}), WAY);
+  // Without that, the only project is asked for too (user, in chat, 2026-12-31).
+  assert.equal(await run({}, {}, null), WHOSE);
+  assert.equal(await run({}, { AAA: { folder: other } }), WHOSE);
+  assert.equal(await run(await agentsFor('NEW', ['worker']), {}), WHOSE);
+  assert.equal(await run({}, {}, { root: other, project: 'AAA' }), WHOSE);
+  const two = await makeVault({ BBB: 'Second work' });
+  assert.equal(await run({}, {}, { root: two, project: 'AAA' }, two), WHOSE);
+});
+
+test('the confirmation names each file that stays and says something else than what was chosen, and nothing of one that says the same', async () => {
+  const vault = await makeVault();
+  const text = async (how, role, key = 'AAA') => ({ [`.claude/agents/${role}.md`]: (await roleTexts(EXT, { key, base: 'main', tests: '' }, how))[role] });
+  const [PR, ASK, AUTO, IN] = [{ way: 'pull-requests' }, { way: 'local-branches', live: 'ask' }, { way: 'local-branches', live: 'auto' }, { way: 'in-the-folder', live: 'auto' }];
+  /** The lines of the confirmation about files that stay. */
+  const said = async (files, way, live, commands = '') => {
+    const repo = repoWith(files);
+    const ui = { answers: ['demo-repo', way, ...(live ? [live] : []), ...(live === 'Ask' ? [commands] : []), ...(way === 'In the folder' ? [KEEP] : [KEEP, KEEP])] };
+    command(ui, { vault, open: [repo], settings: { [PROJECTS]: { AAA: { folder: repo } } } });
+    await ui.agents.run();
+    return step(ui, /^Add agents for AAA/).detail.split('\n').filter((l) => /^\S+\.md.* (stays? as|holds)/.test(l));
+  };
+  const LEAVES = "leaves changes outside the folder to Claude Code's permission mode.";
+  const RULES = ' The rules offered next for the commands you named would make Claude Code ask for them too.';
+  const mixed = { ...(await text(PR, 'worker')), ...(await text(AUTO, 'reviewer')) };
+  assert.deepEqual(await said(mixed, 'Local branches', 'Ask', 'psql'), ['worker.md stays as it is and says Pull requests, not Local branches.', `reviewer.md stays as it is and ${LEAVES}${RULES}`]);
+  assert.deepEqual(await said(mixed, 'Local branches', 'Ask'), ['worker.md stays as it is and says Pull requests, not Local branches.', `reviewer.md stays as it is and ${LEAVES}`], 'rules that are not offered are spoken of');
+  assert.deepEqual(await said(mixed, 'Pull requests'), ['reviewer.md stays as it is and says Local branches, not Pull requests.']);
+  assert.deepEqual(await said({ ...(await text(ASK, 'worker')), ...(await text(ASK, 'reviewer')) }, 'Local branches', 'Leave it'), ['worker.md and reviewer.md stay as they are and ask you before each change outside the folder.']);
+  assert.deepEqual(await said({ ...(await text(IN, 'worker')), ...(await text(IN, 'reviewer')) }, 'Local branches', 'Ask', 'psql'), [
+    'worker.md and reviewer.md stay as they are and say In the folder, not Local branches.',
+    `worker.md and reviewer.md stay as they are and ${LEAVES.replace('leaves', 'leave')}${RULES}`,
+  ]);
+  assert.deepEqual(await said({ ...(await text(ASK, 'worker')), '.claude/agents/orchestrator.md': own('orchestrator') }, 'Local branches', 'Ask'), ["orchestrator.md stays as it is. SessionsAI can't read from it how work is done, so check that it fits."]);
+  const [worker] = Object.values(await text(ASK, 'worker'));
+  assert.deepEqual(await said({ '.claude/agents/worker.md': worker.replace("**A change waits for the user's yes.**", 'Ask me.') }, 'Local branches', 'Ask'), ["worker.md stays as it is. SessionsAI can't read from it what agents may do outside the folder, so check that it fits."]);
+  assert.deepEqual(await said(await text(ASK, 'worker'), 'Local branches', 'Ask'), []);
+  assert.deepEqual(await said({}, 'Local branches', 'Ask'), []);
+});
+
+test('Add Agents reads whose the files are again after Add, and a vault switched at any step stops it', async () => {
+  const vault = await makeVault();
+  const files = await agentsFor('NEW', ['reviewer']);
+  const repo = repoWith();
+  const late = {
+    answers: ['demo-repo', 'AAA', ...AGENTS.slice(0, 4), () => {
+      fs.mkdirSync(agentsOf(repo), { recursive: true });
+      fs.writeFileSync(path.join(agentsOf(repo), 'reviewer.md'), files['.claude/agents/reviewer.md']);
+      return 'Add';
+    }],
+  };
+  command(late, { vault, open: [repo] });
+  assert.equal(await late.agents.run(), 'failed');
+  assert.equal(last(late).text, 'The agents could not be added. The folder has agents of another project by now. Nothing was added.');
+  assert.deepEqual(fs.readdirSync(agentsOf(repo)), ['reviewer.md']);
+
+  const [other, theirs] = [repoWith({}, 'first'), await agentsFor('AAA', ['worker'])];
+  for (const [answers, inRepo] of [[['demo-repo'], {}], [['demo-repo', 'AAA'], {}], [['demo-repo', 'New project'], {}], [['demo-repo', 'Go On for AAA'], theirs]]) {
+    const ui = { answers };
+    const at = repoWith(inRepo);
+    const second = await makeVault();
+    const given = answers.at(-1);
+    answers[answers.length - 1] = () => (ui.switchTo(second), given);
+    command(ui, { vault, open: [at], settings: { [PROJECTS]: { AAA: { folder: other } } } });
+    assert.equal(await ui.agents.run(), 'failed', given);
+    assert.equal(last(ui).text, 'The agents could not be added. The agent vault folder setting changed in the meantime. Nothing was added.');
+    assert.deepEqual([ui.updates, projectFiles(second), fs.existsSync(path.join(agentsOf(at), 'reviewer.md'))], [[], START, false]);
+  }
 });

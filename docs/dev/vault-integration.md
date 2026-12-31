@@ -599,10 +599,25 @@ goes on into Add Agents with the project and folder answered (`AgentStart`).
 - **Two confirmations** (SA-832), so that leaving halfway leaves a project that works. Add also saves the worker in this flow.
 - **Core makes the project** (`AgentVaultHost.createProject`), and checks the key again under its write lock. It says too little when it
   refuses one, so the box checks first. `projects()` has the new one only after the next snapshot, so its key is handed on.
-- **Whose a folder is** comes from the setting and from the keys the role files name (`projectOf`). The setting goes by key alone, for
+- **Whose a folder is** comes from the setting and from the keys the role files name (`FolderUses.projectOf`,
+  `src/vaultFolderUse.ts`, which Add Agents uses too). The setting goes by key alone, for
   every vault, so only keys this vault has count, and an entry left for the new key is named before it is replaced.
 - **A folder that is another project's is not saved for the new one:** Start a Worker would suggest the other project's worker there.
 - `add()` is the part up to the saved folder, for a caller that has a folder picked. It asks nothing about agents.
+- `forFolder()` is what Add Agents' **New project for this folder…** runs (SA-833): `add()`, then the same way on into Add Agents.
+  Add Agents ends its own run first, since this one starts it again. If the folder is another project's by then, it adds no agents.
+
+**In Add Agents the folder decides the project** (SA-833). Before, a vault with one project gave every repo that project's agents.
+
+- `agentsFor` in `src/vaultFolderUse.ts` has every case of what the setting and the files say: a project, a question, a warning to
+  go on from, or a stop. A saved folder that is gone counts as none. An archived project gets no agents.
+- **It asks also when the only project has no folder saved** (user, in chat, 2026-12-31), since nothing then says where that project
+  works. Not right after Create Agent Vault: the new project is handed on (`JustMade`).
+- **A new project comes before the projects that work in another folder,** so Enter in a second repo makes no copy of the first one's
+  agents.
+- **The files' keys are read again after Add,** since the boxes can stay open for long.
+- The confirmation compares each file that stays with the choice just made (`workByRole`): the way of working and live systems, not
+  the base branch or the test command.
 
 **Rules that ask before a merge, release or publish**, and before the commands the user names (SA-866), are offered next
 (SA-600, `src/vaultAgentRules.ts`), and also when the agents were all there already. They go in the repo's `.claude/settings.json` (user, in chat, 2026-12-24).

@@ -606,13 +606,15 @@ test.after(() => Promise.all(hosts.map((h) => h.dispose())));
  * in it) and `ui.answers` the messages with buttons. `ui.rules` answers the box about the rules (SA-600), which Escape
  * leaves when it is not set. `ui.way` and `ui.live` are what the two questions about how work is done get: Pull requests
  * when not set, the first choice of the second, and null leaves one. `ui.commands` is typed in the box about the user's own
- * commands (SA-866), nothing when not set, and null leaves it. `ui.asked` is every step, in order.
+ * commands (SA-866), nothing when not set, and null leaves it. `ui.whose` answers whose agents go in the folder (SA-833),
+ * by a row's label: the first project when not set, and null leaves it. `ui.sessions` are the folders sessions ran in, and
+ * `ui.handedOn` the folders given to Add a Project. `ui.asked` is every step, in order.
  */
 const KEEP = Symbol('keep');
 const COMMANDS_BOX = 'Add Agents to a Repo: commands to ask about';
 const aboutRules = /Also have Claude Code ask before|(publish|command you named) can't be added\.$/;
 function adder(ui, { vault, settings = {}, candidates = [], gh = async () => 'gh version', userAgents = NO_USER } = {}) {
-  Object.assign(ui, { asked: [], tailored: [], updates: [], logs: [], copied: [], unsaved: [], settings: { 'agentVault.folder': vault, 'agentVault.giveToSessions': true, ...settings }, ...ui });
+  Object.assign(ui, { asked: [], tailored: [], updates: [], logs: [], copied: [], unsaved: [], handedOn: [], settings: { 'agentVault.folder': vault, 'agentVault.giveToSessions': true, ...settings }, ...ui });
   const next = (list) => {
     const v = list?.shift();
     return typeof v === 'function' ? v() : v;
@@ -635,6 +637,10 @@ function adder(ui, { vault, settings = {}, candidates = [], gh = async () => 'gh
     window: {
       showQuickPick: async (rows, o) => {
         ui.asked.push({ pick: o.title, rows });
+        if (o.title === 'Add Agents to a Repo: project') {
+          ui.asked.at(-1).placeHolder = o.placeHolder;
+          return ui.whose === null ? undefined : rows.find((row) => (ui.whose ? row.label === ui.whose : row.project)) ?? assert.fail(`no ${ui.whose}: ${JSON.stringify(rows)}`);
+        }
         const how = { 'Add Agents to a Repo: how work is done': 'way', 'Add Agents to a Repo: changes outside the folder': 'live' }[o.title];
         if (how) {
           const chosen = Array.isArray(ui[how]) ? ui[how].shift() : ui[how];
@@ -674,7 +680,7 @@ function adder(ui, { vault, settings = {}, candidates = [], gh = async () => 'gh
   try {
     delete require.cache[require.resolve('../out/vaultAgentsCommand')];
     const { AgentAdder } = require('../out/vaultAgentsCommand');
-    return new AgentAdder({ extensionRoot: EXT, host, probe, userAgents: () => userAgents, folderCandidates: () => candidates, gh, tailor: (repo) => !ui.tailorBusy?.shift() && !!ui.tailored.push(repo), log: (l) => void ui.logs.push(l) });
+    return new AgentAdder({ extensionRoot: EXT, host, probe, userAgents: () => userAgents, workspaceFolders: () => candidates, sessionFolders: (projects) => (ui.sessions ?? []).filter((x) => projects.includes(x.project)), newProject: async (root, place) => void ui.handedOn.push([root, place.repo]), gh, tailor: (repo) => !ui.tailorBusy?.shift() && !!ui.tailored.push(repo), log: (l) => void ui.logs.push(l) });
   } finally {
     Module._load = originalLoad;
   }
@@ -707,16 +713,15 @@ const theFirst = () => true;
 const choose = (r) => /Choose a folder/.test(r.label);
 const confirmed = (ui) => ui.asked.find((a) => /^Add agents for /.test(a.text ?? ''));
 
-test('the command: project, folder, branch and tests, a confirmation that says it all, the files, and the setting only on a click', async () => {
+test('the command: folder, branch and tests, a confirmation that says it all, the files, and the setting only on a click', async () => {
   const vault = await makeVault({ APP: 'App', WEB: 'Web', OLD: 'Old' }, { archived: ['OLD'] });
   const repo = repoWith({ 'package.json': '{"scripts":{"test":"node --test"}}', 'sub/x': '' });
   const second = repoWith();
-  const ui = { picks: [(r) => r.label === 'WEB', (r) => r.value === repo], inputs: [KEEP, KEEP], answers: ['Add', "Use for WEB's Workers"] };
+  const ui = { picks: [(r) => r.value === repo], inputs: [KEEP, KEEP], answers: ['Add', "Use for WEB's Workers"] };
   await adder(ui, { vault, candidates: [second, repo], settings: { 'agentVault.projects': { APP: { folder: second, agent: 'other' }, WEB: { folder: repo, agent: 'builder' } } } }).run();
   await waitFor(ui, () => ui.updates.length, 'the setting to be saved');
-  assert.deepEqual(ui.asked[0].rows.map((r) => r.label), ['APP', 'WEB'], 'an archived project is offered');
-  assert.deepEqual(ui.asked[1].rows.slice(0, 2).map((r) => r.value), [repo, second], "the project's saved folder is not first, or is there twice");
-  assert.deepEqual(ui.asked.slice(3, 5), [{ box: 'Add Agents to a Repo: base branch', value: 'main' }, { box: 'Add Agents to a Repo: test command', value: 'npm test' }]);
+  assert.deepEqual(ui.asked[0].rows.slice(0, -1).map((r) => [r.value, r.detail]), [[second, 'the folder of APP'], [repo, 'the folder of WEB']], 'a saved folder is there twice, or does not say whose it is');
+  assert.deepEqual(ui.asked.slice(2, 4), [{ box: 'Add Agents to a Repo: base branch', value: 'main' }, { box: 'Add Agents to a Repo: test command', value: 'npm test' }]);
   const { detail, text } = confirmed(ui);
   assert.equal(text, `Add agents for WEB to ${repo}?`);
   for (const role of ROLES) assert.ok(detail.includes(`• ${path.join(repo, '.claude', 'agents', `${role}.md`)} (new)`), detail);
@@ -729,10 +734,10 @@ test('the command: project, folder, branch and tests, a confirmation that says i
 
   // All three are there now: it says so, asks nothing more and changes nothing.
   const before = everything(repo);
-  const again = { picks: [(r) => r.label === 'WEB', theFirst], rules: 'Not Now' };
+  const again = { picks: [theFirst], rules: 'Not Now' };
   await adder(again, { vault, candidates: [repo] }).run();
-  assert.match(told(again), /already has worker\.md, reviewer\.md and orchestrator\.md, so nothing was added\. .+ run Add Agents to a Repo… again\.$/);
-  assert.equal(again.asked.length, 4, 'more was asked than the project, the folder and the rules');
+  assert.match(told(again), /already has worker\.md, reviewer\.md and orchestrator\.md, so nothing was added\. They work on the vault's project WEB\. .+ run Add Agents to a Repo… again\.$/);
+  assert.equal(again.asked.length, 3, 'more was asked than the folder and the rules');
   assert.deepEqual(everything(repo), before);
 });
 
@@ -766,17 +771,17 @@ test('leaving any step ends there, writes nothing and sets nothing', async () =>
   const repo = repoWith();
   const before = everything(repo);
   const steps = {
-    project: { end: 'project' },
-    folder: { end: 'folder', picks: [theFirst] },
-    'the folder dialog': { end: 'folder', picks: [theFirst, choose] },
-    'the way of working': { end: 'how work is done', picks: [theFirst, theFirst], way: null },
-    'the live systems': { end: 'changes outside the folder', picks: [theFirst, theFirst], way: 'Local branches', live: null },
-    'the live systems, in the folder': { end: 'changes outside the folder', picks: [theFirst, theFirst], way: 'In the folder', live: null },
-    'the commands to ask about': { end: 'commands to ask about', picks: [theFirst, theFirst], way: 'Local branches', commands: null },
-    'the checks': { end: 'checks', picks: [theFirst, theFirst], way: 'In the folder' },
-    'the base branch': { end: 'base branch', picks: [theFirst, theFirst] },
-    'the test command': { end: 'test command', picks: [theFirst, theFirst], inputs: [KEEP] },
-    'the confirmation': { end: `Add agents for APP to ${repo}?`, picks: [theFirst, theFirst], inputs: [KEEP, KEEP] },
+    folder: { end: 'folder' },
+    'whose agents they are': { end: 'project', picks: [theFirst], whose: null },
+    'the folder dialog': { end: 'folder', picks: [choose] },
+    'the way of working': { end: 'how work is done', picks: [theFirst], way: null },
+    'the live systems': { end: 'changes outside the folder', picks: [theFirst], way: 'Local branches', live: null },
+    'the live systems, in the folder': { end: 'changes outside the folder', picks: [theFirst], way: 'In the folder', live: null },
+    'the commands to ask about': { end: 'commands to ask about', picks: [theFirst], way: 'Local branches', commands: null },
+    'the checks': { end: 'checks', picks: [theFirst], way: 'In the folder' },
+    'the base branch': { end: 'base branch', picks: [theFirst] },
+    'the test command': { end: 'test command', picks: [theFirst], inputs: [KEEP] },
+    'the confirmation': { end: `Add agents for APP to ${repo}?`, picks: [theFirst], inputs: [KEEP, KEEP] },
   };
   for (const [what, ui] of Object.entries(steps)) {
     await adder(ui, { vault, candidates: [repo] }).run();
@@ -1120,7 +1125,7 @@ test('each way can be chosen, with either text about live systems, asks only wha
     const gh = [];
     const files = await addIn(repo, ui, vault, { gh: async (args) => void gh.push(args) });
     assert.deepEqual(files, await roleTexts(EXT, { ...BLANKS, base: inFolder ? '' : 'main' }, how), JSON.stringify(how));
-    assert.deepEqual(steps(ui), ['folder', 'how work is done', ...(how.live ? ['changes outside the folder'] : []), ...(how.live === 'ask' ? ['commands to ask about'] : []), ...(inFolder ? ['checks'] : ['base branch', 'test command'])]);
+    assert.deepEqual(steps(ui), ['folder', 'project', 'how work is done', ...(how.live ? ['changes outside the folder'] : []), ...(how.live === 'ask' ? ['commands to ask about'] : []), ...(inFolder ? ['checks'] : ['base branch', 'test command'])]);
     assert.deepEqual(gh, [], 'gh was asked for where no pull request can be made');
     const { detail } = confirmed(ui);
     const means = {
@@ -1189,7 +1194,7 @@ test('commands the user names (SA-866): asked for with ask first only, and their
   const repo = repoWith({ 'package.json': '{}' });
   const ui = { way: 'Local branches', commands: 'kubectl  apply, psql', rules: 'Add Rules' };
   await addIn(repo, ui, vault);
-  assert.deepEqual(steps(ui), ['folder', 'how work is done', 'changes outside the folder', 'commands to ask about', 'base branch', 'test command']);
+  assert.deepEqual(steps(ui), ['folder', 'project', 'how work is done', 'changes outside the folder', 'commands to ask about', 'base branch', 'test command']);
   const { text, detail } = offered(ui);
   assert.equal(text, 'The agents are added. Also have Claude Code ask before a merge, release, publish or command you named?');
   for (const part of [
@@ -1328,12 +1333,12 @@ test('a repo with no commit gets agents for work in the folder, and one that was
   assert.deepEqual(back.updates[0][1], { APP: { folder: repo, agent: 'worker' } });
 });
 
-test('in the folder, agents in Git need no commit first, and a file that stays is said to keep its own way of working', async () => {
+test('in the folder, agents in Git need no commit first, and a file that stays is named', async () => {
   const vault = await makeVault();
   const ui = { way: 'In the folder' };
   await addIn(repoWith({ '.claude/agents/worker.md': agentFile('worker') }), ui, vault);
   assert.doesNotMatch(confirmed(ui).detail + last(ui).text, /before you start a worker/);
-  assert.match(confirmed(ui).detail, /already there keeps its own text on how work is done/);
+  assert.ok(confirmed(ui).detail.includes("\nworker.md stays as it is. SessionsAI can't read from it how work is done, so check that it fits."), confirmed(ui).detail);
 
   // Git that comes or goes while the box is open is another folder than the one it told of.
   const dir = folder({ 'notes.md': 'v1' });

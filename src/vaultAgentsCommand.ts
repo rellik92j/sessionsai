@@ -4,12 +4,13 @@ import * as path from 'path';
 import * as vscode from 'vscode';
 import { listAgents } from './agents';
 import { normalizePath } from './format';
-import { baseProblem, Blanks, checkRepo, HowWork, howWorkIn, keysNamed, list, Live, Place, RepoDefaults, repoDefaults, RepoState, repoState, Role, ROLES, roleFiles, roleTexts, Way, waysFor, writeRoles } from './vaultAgents';
+import { baseProblem, Blanks, checkRepo, HowWork, howWorkIn, keysNamed, list, Live, namedIn, Place, RepoDefaults, repoDefaults, RepoState, repoState, Role, ROLES, roleFiles, roleTexts, RoleWork, Way, waysFor, workByRole, writeRoles } from './vaultAgents';
 import { addRules, commandsProblem, namedRules, Refusal, RuleOffer, ruleOffer, rulesJson, typedCommands } from './vaultAgentRules';
+import { aboutFolder, agentsFor, fileNames as roleFileNames, FolderRow, FolderUses, VaultProject } from './vaultFolderUse';
 import type { AgentVaultHost } from './vaultHost';
 import { FolderProbe, GIVE_TO_SESSIONS_SETTING, VAULT_FOLDER_SETTING } from './vaultServer';
 import { readAgents } from './vaultTailor';
-import { projectEntry, withProjectEntry, WORKER_PROJECTS_SETTING } from './vaultWorker';
+import { mainCheckoutOf, projectEntry, withProjectEntry, WORKER_PROJECTS_SETTING } from './vaultWorker';
 import { pickRepoFolder } from './vaultWorkerStart';
 
 /** Add Agents to a Repo… (SA-500): in the Command Palette and the Agent Vault view's … menu once a vault folder is set, and in the message after a vault is created. */
@@ -20,6 +21,7 @@ export const ADD_PROJECT_COMMAND = 'claudeSessions.vault.addProject';
 const TITLE = 'Add Agents to a Repo';
 const ADD = 'Add';
 const ANOTHER = 'Pick Another Folder';
+const VAULT_CHANGED = 'The agent vault folder setting changed in the meantime. Nothing was added.';
 const ANOTHER_WAY = 'Choose Another Way';
 const TAILOR = 'Tailor with Claude…';
 const WORKER: Role = 'worker';
@@ -79,6 +81,30 @@ function inPlaceOf({ folder, agent }: ReturnType<typeof projectEntry>, repo: str
   return agent && (elsewhere || agent !== WORKER) ? ` in place of ${agent}${elsewhere ? ` in ${folder}` : ''}` : elsewhere ? ` in place of ${folder}` : '';
 }
 
+/**
+ * What the files that stay say other than what was just chosen, a sentence for each thing that is so: nothing of one that
+ * says the same. `rules`: rules for the commands the user named are offered next.
+ */
+function keptNotes(kept: readonly RoleWork[], how: HowWork, rules: boolean): string[] {
+  const live = 'live' in how ? how.live : undefined;
+  const says = (which: (f: RoleWork) => boolean, one: string, more: string, rest: string) => {
+    const files = kept.filter(which);
+    return files.length ? [`${roleFileNames(files)} ${files.length > 1 ? `stay as they are and ${more}` : `stays as it is and ${one}`} ${rest}`] : [];
+  };
+  const unread = (which: (f: RoleWork) => boolean, what: string) => {
+    const files = kept.filter(which);
+    const [stay, them, they] = files.length > 1 ? ['stay as they are', 'them', 'they fit'] : ['stays as it is', 'it', 'it fits'];
+    return files.length ? [`${roleFileNames(files)} ${stay}. SessionsAI can't read from ${them} ${what}, so check that ${they}.`] : [];
+  };
+  return [
+    ...(Object.keys(WAY_ROWS) as Way[]).filter((way) => way !== how.way).flatMap((way) => says((f) => f.way === way, 'says', 'say', `${WAY_ROWS[way].label}, not ${WAY_ROWS[how.way].label}.`)),
+    ...(live === 'ask' ? says((f) => f.live === 'auto', 'leaves', 'leave', `changes outside the folder to Claude Code's permission mode.${rules ? ' The rules offered next for the commands you named would make Claude Code ask for them too.' : ''}`) : []),
+    ...(live === 'auto' ? says((f) => f.live === 'ask', 'asks', 'ask', 'you before each change outside the folder.') : []),
+    ...unread((f) => !f.way, 'how work is done'),
+    ...(live ? unread((f) => !!f.way && f.way !== 'pull-requests' && !f.live, 'what agents may do outside the folder') : []),
+  ];
+}
+
 /** Everything the user should know before Add, in words. */
 export function confirmation(o: {
   blanks: Blanks;
@@ -92,6 +118,14 @@ export function confirmation(o: {
   giveToSessions: boolean;
   /** What the setting has for the project now, if Add saves the worker for it as well (SA-875). */
   savesWorkerOver?: ReturnType<typeof projectEntry>;
+  /** How each file that stays says to work. */
+  kept: RoleWork[];
+  /** Whether the user named commands, whose rules are offered next. */
+  named: boolean;
+  /** The project's own folder, when it is another one that is there (SA-833). */
+  elsewhere?: string;
+  /** The other projects whose saved folder this is. */
+  also?: string[];
 }): string {
   const { state, blanks, how, place, savesWorkerOver: over } = o;
   const inFolder = how.way === 'in-the-folder';
@@ -106,7 +140,10 @@ export function confirmation(o: {
     : allIgnored
       ? `Git ignores the new files${by}, so they stay on this computer.`
       : `Git ignores ${list(ignored.map((r) => `${r}.md`))}${by}, and will show the rest as new files.`;
+  const also = o.also ?? [];
   const notes = [
+    ...(o.elsewhere ? [`${blanks.key}'s folder is ${o.elsewhere}. Its workers go on starting there.`] : []),
+    ...(also.length ? [`This is the saved folder of ${list(also)} too, so ${list(also.map((k) => `${k}'s`))} workers start here as well.`] : []),
     ...(over
       ? [
           `Add also saves this for ${blanks.key}: Start a Worker starts its workers in this ${where} as ${WORKER}${inPlaceOf(over, place.repo)}${inFolder ? ', and makes no worktree' : ''}.${
@@ -115,7 +152,7 @@ export function confirmation(o: {
         ]
       : []),
     ...(place.git === 'none' ? [] : [git]),
-    ...(state.files.some((f) => f.exists) ? ['A file that is already there keeps its own text on how work is done. Check that it says the same.'] : []),
+    ...keptNotes(o.kept, how, o.named),
     // A worktree has only what is committed. In the folder, a worker reads the files as they are.
     ...(state.agentsInGit && !inFolder
       ? [`The repo has agents in Git already, and a worker then finds only the ones that are committed. Commit these before you start a worker${ignored.length ? ', with git add -f for the ignored ones' : ''}.`]
@@ -195,8 +232,12 @@ export interface AgentAdderDeps {
   probe: FolderProbe;
   /** The user's own agents folder. */
   userAgents: () => string;
-  /** The workspace's folders, and those sessions worked on the project's items in. */
-  folderCandidates: (project: string) => string[];
+  /** The workspace's folders. */
+  workspaceFolders: () => string[];
+  /** The folders where sessions worked on the items of `projects`, each with the project, newest first. */
+  sessionFolders: (projects: string[]) => Array<{ folder: string; project: string }>;
+  /** Asks for a new project for `place`, in the vault at `root`, and goes on to its agents (`ProjectAdder.forFolder`). It says itself what goes wrong. */
+  newProject: (root: string, place: Place) => Promise<void>;
   /** Runs the GitHub CLI; rejects when it can't. */
   gh: (args: string[], cwd: string) => Promise<string>;
   /** Tailor Agents with Claude in `repo` (vaultTailorCommand.ts). It says itself what goes wrong. False while an earlier start of it still asks something: this one is not begun then. */
@@ -230,9 +271,9 @@ export const folderPicker = (candidates: string[]): Parameters<typeof pickRepoFo
 });
 
 /** Start a Worker's folder picker, again after a folder that `check` refuses. Undefined when it is left. */
-export async function pickChecked<T extends object>(title: string, project: string | undefined, candidates: string[], check: (folder: string) => Promise<T | Refused>): Promise<T | undefined> {
+export async function pickChecked<T extends object>(title: string, candidates: string[], check: (folder: string) => Promise<T | Refused>): Promise<T | undefined> {
   for (;;) {
-    const picked = await pickRepoFolder(folderPicker(candidates), project, title);
+    const picked = await pickRepoFolder(folderPicker(candidates), undefined, title);
     if (!picked) {
       return undefined;
     }
@@ -257,23 +298,55 @@ export interface AgentStart {
   saveWorker: boolean;
 }
 
+/** The project a vault was just created with: it is taken without a question where nothing else says whose agents go in a folder (SA-833). */
+export interface JustMade {
+  root: string;
+  project: string;
+}
+
+/** What the agents are added for. */
+interface Chosen {
+  root: string;
+  project: string;
+  place: Place;
+  /** The project's own folder, when it is another one that is there. */
+  elsewhere?: string;
+  /** The other projects whose saved folder it is. */
+  also?: string[];
+}
+
+/** A folder that gets a project of its own first. */
+interface ForNew {
+  root: string;
+  place: Place;
+  project?: undefined;
+}
+
 /** How a run ended: `done` has said what came of it, `failed` why it stopped, and `left` and `busy` have said nothing. */
 export type AddOutcome = 'done' | 'left' | 'failed' | 'busy';
 
 /** The questions, the confirmation and what comes after. Until Add is clicked, leaving any step changes nothing. */
 export class AgentAdder {
   private running = false;
+  private readonly uses: FolderUses;
 
-  constructor(private readonly deps: AgentAdderDeps) {}
+  constructor(private readonly deps: AgentAdderDeps) {
+    this.uses = new FolderUses({ host: deps.host, probe: deps.probe, setting: () => config().get<unknown>(WORKER_PROJECTS_SETTING), check: (folder, root) => this.check(folder, root) });
+  }
 
   /** One at a time: the command run again while it asks something does nothing. */
-  async run(start?: AgentStart): Promise<AddOutcome> {
+  async run(start?: AgentStart, made?: JustMade): Promise<AddOutcome> {
     if (this.running) {
       return 'busy';
     }
+    let forNew: ForNew;
     this.running = true;
     try {
-      return (await this.ask(start)) ? 'done' : 'left';
+      const ended = await this.ask(start, made);
+      if (typeof ended === 'boolean') {
+        return ended ? 'done' : 'left';
+      }
+      forNew = ended;
     } catch (err) {
       this.deps.log(`Add agents: ${message(err)}`);
       void vscode.window.showErrorMessage(`The agents could not be added. ${message(err)}`);
@@ -281,20 +354,19 @@ export class AgentAdder {
     } finally {
       this.running = false;
     }
+    // Only now that this run is over: it runs this command again for the new project.
+    await this.deps.newProject(forNew.root, forNew.place);
+    return 'left';
   }
 
-  /** False when it was left, or there is no project to add agents for, which it has said. */
-  private async ask(start?: AgentStart): Promise<boolean> {
+  /** False when it was left, or there is no project to add agents for, which it has said. A folder when it gets a new project first. */
+  private async ask(start?: AgentStart, made?: JustMade): Promise<boolean | ForNew> {
     const setting = vaultSetting();
-    const vault = start ?? (await this.vault());
-    if (!vault) {
-      return false;
+    const chosen: Chosen | ForNew | undefined = start ? { ...start, place: await this.placeNow(start) } : await this.choose(made);
+    if (chosen?.project === undefined) {
+      return chosen ?? false;
     }
-    const { root, project } = vault;
-    const place = await (start ? this.placeNow(start) : this.pickPlace(root, project));
-    if (!place) {
-      return false;
-    }
+    const { root, project, place, elsewhere, also } = chosen;
     const { repo, dir } = place;
     if (roleFiles(dir).every((f) => f.exists)) {
       const { way, live } = await howWorkIn(dir);
@@ -303,7 +375,8 @@ export class AgentAdder {
         return false;
       }
       const rules = await this.offerRules(place, root, { way, named }, 'Nothing was added: the agents are there already.', true);
-      const there = `${dir} already has ${list(ROLES.map((r) => `${r}.md`))}, so nothing was added. For a fresh copy of one, rename or delete it and run ${TITLE}… again.${rules}`;
+      const whose = (await namedIn(dir)).every((f) => f.keys.includes(project)) ? ` They work on the vault's project ${project}.` : '';
+      const there = `${dir} already has ${list(ROLES.map((r) => `${r}.md`))}, so nothing was added.${whose} For a fresh copy of one, rename or delete it and run ${TITLE}… again.${rules}`;
       await this.offer(place, `${there}${start ? await this.nextStep(repo, project) : ''}`);
       return true;
     }
@@ -321,7 +394,7 @@ export class AgentAdder {
       return false;
     }
     const texts = await roleTexts(this.deps.extensionRoot, blanks, how);
-    const [state, gh] = await Promise.all([repoState(place, this.deps.userAgents()), how.way === 'pull-requests' && place.remote ? this.deps.gh(['--version'], repo).then(() => true, () => false) : false]);
+    const [state, work, gh] = await Promise.all([repoState(place, this.deps.userAgents()), workByRole(dir), how.way === 'pull-requests' && place.remote ? this.deps.gh(['--version'], repo).then(() => true, () => false) : false]);
     const answer = await vscode.window.showInformationMessage(
       `Add agents for ${project} to ${repo}?`,
       {
@@ -339,6 +412,10 @@ export class AgentAdder {
             start?.saveWorker && (!state.otherName.includes(WORKER) || state.elsewhere.some((e) => e.role === WORKER))
               ? projectEntry(config().get<unknown>(WORKER_PROJECTS_SETTING), project)
               : undefined,
+          kept: work.filter((w) => state.files.some((f) => f.role === w.role && f.exists)),
+          named: named.length > 0,
+          elsewhere,
+          also,
         }),
       },
       ADD,
@@ -350,6 +427,9 @@ export class AgentAdder {
     const now = await this.check(repo, root);
     if (vaultSetting() !== setting || 'refused' in now || !samePlace(now, place) || (how.way !== 'in-the-folder' && now.noBranches)) {
       throw new Error('The folder or the agent vault folder setting changed in the meantime. Nothing was added.');
+    }
+    if ((await namedIn(dir)).some((f) => f.keys.some((k) => k !== project))) {
+      throw new Error('The folder has agents of another project by now. Nothing was added.');
     }
     const roles = state.files.filter((f) => !f.exists).map((f) => f.role);
     const done = await writeRoles(dir, roles, texts);
@@ -380,10 +460,124 @@ export class AgentAdder {
     return true;
   }
 
-  /** The folder picker, with the project's saved folder first. Undefined when it is left. */
-  private pickPlace(root: string, project: string): Promise<Place | undefined> {
-    const saved = projectEntry(config().get<unknown>(WORKER_PROJECTS_SETTING), project).folder;
-    return pickChecked<Place>(TITLE, project, [...(saved ? [saved] : []), ...this.deps.folderCandidates(project)], (folder) => this.check(folder, root));
+  /**
+   * Asks for the folder, which decides the project (`agentsFor`, SA-833), and for the project only where it can't. The
+   * vault is held open for as long as it asks. Undefined when it is left, or no vault or project is there, which is said.
+   */
+  private async choose(made?: JustMade): Promise<Chosen | ForNew | undefined> {
+    const hold = this.deps.host.acquire();
+    try {
+      const root = await this.vault();
+      if (root === undefined) {
+        return undefined;
+      }
+      for (;;) {
+        const place = await this.pickPlace(root);
+        const found = place && (await this.whoseAgents(root, place, made));
+        if (found !== ANOTHER) {
+          return found;
+        }
+      }
+    } finally {
+      hold.dispose();
+    }
+  }
+
+  /** The folder picker: the window's folders, the saved ones of the vault's projects, and those where sessions worked on their items. Undefined when it is left. */
+  private async pickPlace(root: string): Promise<Place | undefined> {
+    for (;;) {
+      this.checkVault(root);
+      const saved = this.uses.savedFolders();
+      const open = await this.uses.openRows(this.deps.workspaceFolders(), root, saved);
+      const rows = [...open, ...(await this.uses.savedRows(open, root, saved))];
+      this.checkVault(root);
+      rows.push(...this.sessionRows());
+      const picked = await pickRepoFolder(folderPicker(rows.map((r) => r.folder)), undefined, TITLE, undefined, {
+        placeHolder: 'The folder the agents go in. It decides which project they work on.',
+        choose: 'the repo or folder the agents work in',
+        about: aboutFolder(rows),
+      });
+      if (!picked) {
+        return undefined;
+      }
+      const place = await this.check(picked, root);
+      if (!('refused' in place)) {
+        return place;
+      }
+      if (!(await sayRefused(picked, place, true))) {
+        return undefined;
+      }
+    }
+  }
+
+  /** The folders where sessions worked on the projects' items. They are not checked with Git, so a row says only whose sessions ran there. */
+  private sessionRows(): FolderRow[] {
+    const found = this.deps.sessionFolders(this.deps.host.projects().filter((p) => !p.hidden).map((p) => p.key));
+    const folderOf = (f: string) => normalizePath(mainCheckoutOf(f));
+    return found.map(({ folder }) => {
+      const keys = [...new Set(found.filter((f) => folderOf(f.folder) === folderOf(folder)).map((f) => f.project))];
+      return { folder, about: `sessions on ${list(keys)}'s items ran here` };
+    });
+  }
+
+  /** Whose agents go in `place`: asked, or confirmed, only where the folder doesn't decide it. `ANOTHER` for another folder, and undefined when it is left. */
+  private async whoseAgents(root: string, place: Place, made?: JustMade): Promise<Chosen | ForNew | typeof ANOTHER | undefined> {
+    this.checkVault(root);
+    const { host } = this.deps;
+    const saved = await this.uses.savedFolders();
+    this.checkVault(root);
+    const use = await this.uses.projectOf(place, saved);
+    this.checkVault(root);
+    const folderOf = (key: string) => saved.find((s) => s.there && s.project.key === key)?.folder;
+    const found = agentsFor(place.repo, use, host.projects(), folderOf);
+    if (found.kind === 'project') {
+      return { root, place, project: found.project.key, also: found.also.map((p) => p.key) };
+    }
+    if (found.kind === 'ask') {
+      const [only, ...others] = found.projects;
+      if (made && found.fresh && only?.key === made.project && !others.length && made.root === root && !folderOf(only.key)) {
+        return { root, place, project: only.key };
+      }
+      const picked = await this.askWhose(place, found, folderOf);
+      if (!picked) {
+        return undefined;
+      }
+      this.checkVault(root);
+      const { project } = picked;
+      // Saved for two projects, this folder is each one's own.
+      return project ? { root, place, project: project.key, elsewhere: use.saved.length ? undefined : folderOf(project.key) } : { root, place };
+    }
+    const go = found.kind === 'elsewhere' ? [`Go On for ${found.project.key}`] : [];
+    const answer = await vscode.window.showWarningMessage(found.text, { modal: true, detail: found.detail }, ...go, ANOTHER);
+    if (answer === undefined || answer === ANOTHER) {
+      return answer;
+    }
+    this.checkVault(root);
+    return found.kind === 'elsewhere' ? { root, place, project: found.project.key, elsewhere: folderOf(found.project.key) } : undefined;
+  }
+
+  /** The projects with no folder, then a new one, then those that work in another folder: in a second repo, a new project is what Enter takes. No `project` for a new one. Undefined when it is left. */
+  private async askWhose(place: Place, { projects, fresh, why }: { projects: VaultProject[]; fresh: boolean; why: string }, folderOf: (key: string) => string | undefined): Promise<{ project?: VaultProject } | undefined> {
+    const row = (project: VaultProject) => {
+      const folder = folderOf(project.key);
+      return { label: project.key, description: project.name, detail: fresh ? (folder ? `its folder is ${folder}` : 'no folder is saved for it') : undefined, project };
+    };
+    return vscode.window.showQuickPick<vscode.QuickPickItem & { project?: VaultProject }>(
+      [
+        ...projects.filter((p) => !fresh || !folderOf(p.key)).map(row),
+        ...(fresh ? [{ label: 'New project for this folder…', detail: 'a name and key of its own, then its agents' }] : []),
+        ...projects.filter((p) => fresh && folderOf(p.key)).map(row),
+      ],
+      { title: `${TITLE}: project`, placeHolder: `Whose agents go in ${path.basename(place.repo) || place.repo}? ${why}`, matchOnDescription: true, matchOnDetail: true, ignoreFocusOut: true },
+    );
+  }
+
+  /** Throws when the vault at `root` is no longer the one the setting names, or isn't open. */
+  private checkVault(root: string): void {
+    const { state } = this.deps.host;
+    if (!isVaultNow(root) || state.kind !== 'open' || state.root !== root) {
+      throw new Error(VAULT_CHANGED);
+    }
   }
 
   /** The folder of `start` as it is now: it may have been picked long ago. Throws when it, or the vault, is another. */
@@ -393,7 +587,7 @@ export class AgentAdder {
       throw new Error(`${place.repo} can't be used. ${now.refused}`);
     }
     if (!isVaultNow(root)) {
-      throw new Error('The agent vault folder setting changed in the meantime. Nothing was added.');
+      throw new Error(VAULT_CHANGED);
     }
     return now;
   }
@@ -468,39 +662,23 @@ export class AgentAdder {
     return ` ${RULES} were not added.`;
   }
 
-  /** The vault's root and the project the agents are for: asked only when there are several. Undefined when there is none, which is said. */
-  private async vault(): Promise<{ root: string; project: string } | undefined> {
+  /** The root of the vault, which has to be held open. Undefined when it isn't open or has no project in use, which is said. */
+  private async vault(): Promise<string | undefined> {
     const { host } = this.deps;
-    const hold = host.acquire();
-    let root: string;
-    let projects: Array<{ key: string; name: string }>;
-    try {
-      const state = await host.whenSettled();
-      if (state.kind !== 'open') {
-        const why = state.kind === 'refused' ? state.reason : state.kind === 'failed' ? state.message : 'It is still opening.';
-        void vscode.window.showWarningMessage(`No agents were added: the agent vault is not open. ${why}`);
-        return undefined;
-      }
-      root = state.root;
-      projects = host.projects().filter((p) => !p.hidden);
-    } finally {
-      hold.dispose();
+    const state = await host.whenSettled();
+    if (state.kind !== 'open') {
+      const why = state.kind === 'refused' ? state.reason : state.kind === 'failed' ? state.message : 'It is still opening.';
+      void vscode.window.showWarningMessage(`No agents were added: the agent vault is not open. ${why}`);
+      return undefined;
     }
-    if (!projects.length) {
+    if (host.projects().every((p) => p.hidden)) {
       const NEW = 'Add a Project…';
       void vscode.window
         .showWarningMessage('No agents were added: the agent vault has no project for them to work on. Add a Project to the Agent Vault… makes one, and goes on to its agents.', NEW)
         .then((picked) => picked === NEW && vscode.commands.executeCommand(ADD_PROJECT_COMMAND));
       return undefined;
     }
-    if (projects.length === 1) {
-      return { root, project: projects[0].key };
-    }
-    const picked = await vscode.window.showQuickPick(
-      projects.map((p) => ({ label: p.key, description: p.name })),
-      { title: `${TITLE}: project`, placeHolder: 'The project of the agent vault these agents will work on', matchOnDescription: true, ignoreFocusOut: true },
-    );
-    return picked && { root, project: picked.label };
+    return state.root;
   }
 
   private check(folder: string, vault: string) {

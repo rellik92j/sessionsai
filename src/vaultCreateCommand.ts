@@ -89,8 +89,8 @@ export interface VaultCreatorDeps {
   /** Loads the bundled `VaultService`. */
   service: () => Service;
   probe: FolderProbe;
-  /** Runs Add Agents to a Repo… (SA-500). */
-  addAgents: () => void;
+  /** Runs Add Agents to a Repo… (SA-500) for the vault at `root`, just made with `project`. */
+  addAgents: (made: { root: string; project: string }) => void;
   log: (line: string) => void;
   /** How long turning on history may take; `HISTORY_WAIT_MS` when left out. */
   historyWaitMs?: number;
@@ -271,7 +271,7 @@ export class VaultCreator {
       void vscode.window.showWarningMessage(problem);
     }
     if (await this.setFolder(root)) {
-      void this.offerSessions(root).catch((err) => log(`Agent vault: ${message(err)}`));
+      void this.offerSessions(root, vault.key).catch((err) => log(`Agent vault: ${message(err)}`));
     }
   }
 
@@ -291,7 +291,7 @@ export class VaultCreator {
    * Says the vault is ready, and offers it to sessions when they don't get one yet, then agents that work from it to a
    * repo. Only a click does either, and turning it on asks about the agents again.
    */
-  private async offerSessions(root: string): Promise<void> {
+  private async offerSessions(root: string, project: string): Promise<void> {
     const ON = 'Turn On';
     const AGENTS = 'Add Agents…';
     const TO_REPO = 'You can also add agents that work from it to a repo: an orchestrator, a worker and a reviewer.';
@@ -314,14 +314,14 @@ export class VaultCreator {
         return;
       }
       if (answer === AGENTS) {
-        this.deps.addAgents();
+        this.deps.addAgents({ root, project });
         return;
       }
       await config().update(GIVE_TO_SESSIONS_SETTING, true, vscode.ConfigurationTarget.Global);
       ready = 'The agent vault is turned on.';
     }
     if ((await vscode.window.showInformationMessage(`${ready} New sessions SessionsAI starts get it. ${TO_REPO}`, AGENTS)) === AGENTS && !stale()) {
-      this.deps.addAgents();
+      this.deps.addAgents({ root, project });
     }
   }
 }
