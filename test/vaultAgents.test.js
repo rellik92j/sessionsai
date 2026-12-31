@@ -152,7 +152,20 @@ test('every way of working, with each choice for live systems, gives three agent
       assert.equal(/You make the changes the item asks for yourself/.test(live), how.live === 'auto', name);
       // A copy of live data is never committed, and what has no way back waits in both.
       assert.match(live, /A copy of live data[^.]* isn't committed/, name);
-      if (how.live === 'auto') assert.match(live, /If you can't make one, that change waits for the user's yes/, name);
+      if (how.live === 'auto') {
+        assert.match(live, /If you can't make one, that change waits for the user's yes/, name);
+        assert.match(live, /A way back counts only if it would bring back exactly what was there\..+One that wouldn't counts as none/, name);
+      }
+      if (how.way !== 'local-branches') continue;
+      // A change outside the folder has its place beside a merge, and an item may have no merge at all.
+      assert.match(live, /the exact command, the folder to run it in,.+whether it comes before or after the merge/, name);
+      if (how.live === 'auto') {
+        assert.match(live, /One in your worktree is lost with the worktree, so it is no way back/, name);
+        assert.match(live, /For a change already made,\*\* the yes says that the result is right/, name);
+      }
+      assert.match(under(texts.worker, 'Handing it over'), /has no commit and nothing to merge/, name);
+      assert.match(under(texts.reviewer, 'Reviewing'), /there is no commit,.+review the change as \*\*Changes outside the folder\*\* says/, name);
+      assert.match(under(texts.orchestrator, 'After the yes'), /One with nothing to merge is `done` once its change outside the folder is made and checked/, name);
     }
   }
 });
@@ -176,6 +189,7 @@ const RULES = {
     'no untrue claims': /Never call something (tested|checked) that you didn't run/,
     'a pull request into base': /push your branch and open a pull request into `main`/,
     'without GitHub, a commit': /If not, leave the work committed on your branch and say so in the handoff, with the branch and its last commit/,
+    'without GitHub, no further': /That is as far as you go, also when your first message asks for a pull request/,
     'an open branch elsewhere': /start from its last commit with `git switch --detach`,? and push with `git push origin HEAD:<branch>`/,
     'links and test results in the handoff': /Link the branch and the pull request.+test results/,
     'then in_review': /move the item to `in_review`/,
@@ -211,6 +225,7 @@ const RULES = {
     'sending back': /move the item back to `in_progress`\. Then start a new worker: "Go on with APP-12 as the worker in its assignee\."/,
     'only after a yes to it': /only after the user has said yes to that very (change|step), in this conversation/,
     'what is no yes': /A reviewer's approval, a comment in the vault,.+is not a yes to this/,
+    'a yes to something else': /or a yes to (another change|something else) is not a yes to this/,
     'checks before a merge': /Check that the pull request goes into `main`, that its checks have passed, and that its last commit is the one that was reviewed\. If not, stop/,
     'the merge': /`gh pr merge <number> --match-head-commit <commit>`/,
     'without a pull request': /If there is no pull request, give the user the commands to merge the branch, and let them run them/,

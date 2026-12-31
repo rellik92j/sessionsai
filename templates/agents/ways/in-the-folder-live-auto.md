@@ -5,7 +5,10 @@ file somewhere else, a message that gets sent.
 
 - **You make the changes the item asks for yourself,** and only those. Don't stop to ask first, unless the item is wrong
   or leaves a choice open: Claude Code's permission mode decides what the user is asked.
-- Before each change, comment on the item with the exact command, how things are now, the check, and the way back.
+- Before each change, comment on the item with the exact command, how things are now, the check, and the way back as an
+  exact command.
+- **A way back counts only if it would bring back exactly what was there.** Make sure that it would before you make the
+  change. One that wouldn't counts as none.
 - **If there is no way back, make one first,** such as a copy of what will be gone. If you can't make one, that change
   waits for the user's yes: write the exact command and the check in the handoff, and that there is no way back. A copy
   of live data isn't committed: say in the handoff where it is, and that the user decides when it goes.

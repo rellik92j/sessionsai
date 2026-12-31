@@ -32,9 +32,15 @@ there are none, look at the result itself, and write down what you ran or compar
 2. Put the branch, its last commit, your evidence and the command that merges it in the handoff:
    `git merge --no-ff <branch>`, run in the main folder.
 
+An item that only changes something outside the folder has no commit and nothing to merge. Run `git switch --detach` all
+the same. Its handoff says that there is no commit, and is all that you hand over.
+
 {{LIVE}}
 
 ### Reviewing
+
+If the handoff says that there is no commit, stay in the folder you were started in, and review the change as **Changes
+outside the folder** says. Otherwise:
 
 1. Work only in the folder you were started in. Check out the commit without its branch
    (`git switch --detach <commit>`). The worker may still have the branch open.
@@ -52,7 +58,8 @@ To a merge (for a change outside the folder, that part says what to do):
 2. The orchestrator runs `git merge --no-ff <branch>` in the main folder. A worker gives the user that command instead.
 3. If it conflicts, run `git merge --abort`, and say which files.
 
-The item is `done` once the merge is made and nothing else of it waits.
+The item is `done` once the merge is made and nothing else of it waits. One with nothing to merge is `done` once its
+change outside the folder is made and checked, and nothing else of it waits.
 
 ### What waits for the user
 
