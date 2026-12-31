@@ -18,8 +18,6 @@ const {
   readRecords,
   recordedVault,
   removeWorktree,
-  withoutRecord,
-  withRecord,
   WorkerWorktreeCleaner,
   REMOVE,
   REVIEW,
@@ -138,13 +136,9 @@ test("only a folder named as Start a Worker names it, directly under the repo's 
   assert.equal(namedLikeOurs({ ...REC, path: path.join(REPO, '.claude', 'worktrees', 'x', 'worker-demo-2-abc123') }), false, 'nested deeper');
 });
 
-test('records: read leaves out what is not one; add replaces the same path; remove drops it', () => {
+test('records: read leaves out what is not one', () => {
   assert.deepEqual(readRecords(undefined), []);
   assert.deepEqual(readRecords([REC, OLD_REC, { path: 1 }, { ...REC, vault: 1 }, { ...REC, vaultUnresolved: 'x' }, { ...OLD_REC, vaultUnresolved: true }, null, 'x']), [REC, OLD_REC]);
-  const two = withRecord([REC], { ...REC, createdAt: 2 });
-  assert.equal(two.length, 1);
-  assert.equal(two[0].createdAt, 2);
-  assert.deepEqual(withoutRecord(two, WT), []);
 });
 
 test('a clean, closed worktree on a detached HEAD may go: done and disregard alike', async () => {
@@ -369,12 +363,12 @@ function cleaner(o = {}) {
   calls.info = [];
   calls.progress = [];
   calls.picks = [];
-  calls.saved = [];
   calls.offOff = 0;
   const c = new WorkerWorktreeCleaner({
     ...d,
-    records: () => list,
-    save: async (l) => void calls.saved.push((list = l)),
+    // New objects each time, as when they are read from disk.
+    records: () => list.map((r) => ({ ...r })),
+    drop: async (paths) => void (list = list.filter((r) => !paths.includes(r.path))),
     offerOn: () => o.offerOn ?? true,
     turnOfferOff: async () => void calls.offOff++,
     toast: async (m, actions) => (calls.toast.push({ m, actions }), o.choice),

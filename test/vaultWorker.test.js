@@ -292,20 +292,34 @@ ${cwd}\
     now: () => now,
     randomHex: () => 'abc123',
     ...(opts.usage ? { usage: async () => ((calls.usage = (calls.usage ?? 0) + 1), opts.usage()) } : {}),
-    worktreeMade: async (rec) => {
+    worktreeMade: (rec) => {
+      if (opts.recordFails) throw new Error('synthetic: disk full');
       calls.made = [...(calls.made ?? []), rec];
       records = [...records, { ...rec, createdAt: now }];
     },
     // `made` holds what is still recorded, or nothing.
     worktreeGone: async (dir) => {
       records = records.filter((r) => r.path !== dir);
-      calls.made = calls.made.filter((r) => r.path !== dir);
+      calls.made = (calls.made ?? []).filter((r) => r.path !== dir);
       if (!calls.made.length) delete calls.made;
     },
-    discardWorktree: async (repo, dir) => ((calls.discarded = [...(calls.discarded ?? []), { repo, dir }]), true),
+    discardWorktree: async (repo, dir) => ((calls.discarded = [...(calls.discarded ?? []), { repo, dir }]), !opts.discardFails),
   };
   return { starter: new WorkerStarter(deps), calls, advance: (ms) => (now += ms), setItem: (i) => (item = i) };
 }
+
+test('a worktree that cannot be recorded is given back, no worker starts, and the user is told why (SA-853)', async () => {
+  const wt = path.join(REPO, '.claude', 'worktrees', 'worker-demo-2-abc123');
+  for (const discardFails of [false, true]) {
+    const { starter, calls } = harness({ recordFails: true, discardFails });
+    assert.equal(await starter.start('DEMO-2'), false);
+    assert.equal(calls.start.length, 0);
+    assert.deepEqual(calls.discarded, [{ repo: REPO, dir: wt }]);
+    assert.deepEqual(calls.warn, [
+      `Could not start a worker on DEMO-2: Its worktree could not be recorded, so it would not get the repo's settings: synthetic: disk full. No worker was started.${discardFails ? ` Its worktree is still there, so remove it yourself: ${wt}` : ''}`,
+    ]);
+  }
+});
 
 test('a ready item with a remembered folder and agent starts in a new worktree with the repo settings', async () => {
   const { starter, calls } = harness();

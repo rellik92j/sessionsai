@@ -101,9 +101,10 @@ export interface WorkerStartDeps {
   start(how: 'chatHere' | 'terminal', opts: { cwd: string; agent?: string; prompt: string; name: string }): Promise<boolean | 'closed'>;
   /**
    * A worktree was made for a worker: recorded before the worker starts, since the record is what gives its processes the
-   * repo's settings (SA-604), and so that it can be offered for removal later (SA-459).
+   * repo's settings (SA-604), and so that it can be offered for removal later (SA-459). On disk once this returns; throws
+   * when it can't be written, and then no worker starts (SA-853).
    */
-  worktreeMade?(rec: { path: string; repo: string; key: string } & RecordedVault): Promise<void>;
+  worktreeMade?(rec: { path: string; repo: string; key: string } & RecordedVault): void;
   /** That worktree was removed again: its record goes too. */
   worktreeGone?(dir: string): Promise<void>;
   /** Removes the worktree of a start where nothing ran, if it holds only what was checked out; true when removed. */
@@ -346,7 +347,12 @@ export class WorkerStarter {
     const how = settings.startIn;
     const made = cwd !== where.repo;
     if (made) {
-      await d.worktreeMade?.({ path: cwd, repo: where.repo, key, ...home });
+      try {
+        d.worktreeMade?.({ path: cwd, repo: where.repo, key, ...home });
+      } catch (err) {
+        const left = (await this.giveBack(key, where.repo, cwd)) ? '' : ` Its worktree is still there, so remove it yourself: ${cwd}`;
+        throw new Error(`Its worktree could not be recorded, so it would not get the repo's settings: ${message(err)}. No worker was started.${left}`);
+      }
     }
     // Only a worker's worktree is given them: in the repo itself Claude Code reads its own.
     const first = await d.repoSettings.first(cwd, how === 'terminal');
@@ -422,9 +428,10 @@ export class WorkerStarter {
 
   /**
    * Nothing ran in `dir`, so the worktree made for the start goes again, and its record with it; one still holding
-   * anything stays recorded (SA-459). The removal has no time limit, so one still running after a second says so.
+   * anything stays recorded (SA-459). The removal has no time limit, so one still running after a second says so. False when
+   * it stays.
    */
-  private async giveBack(key: string, repo: string, dir: string): Promise<void> {
+  private async giveBack(key: string, repo: string, dir: string): Promise<boolean> {
     const d = this.deps;
     const discarded = await withSlowNotice(
       async () => (await d.discardWorktree?.(repo, dir)) ?? false,
@@ -434,6 +441,7 @@ export class WorkerStarter {
       d.log(`Start a worker on ${key}: removed ${dir}, the worktree made for a worker that never started.`);
       await d.worktreeGone?.(dir);
     }
+    return discarded;
   }
 
   /**
