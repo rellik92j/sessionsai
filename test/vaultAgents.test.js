@@ -167,13 +167,14 @@ test('every way of working, with each choice for live systems, gives three agent
         assert.match(live, /that change waits for the user's yes\. Write in the handoff the exact command,.+how things are now, the check, and that there is no way back/, name);
         assert.match(flat(texts.worker), /Read how things are now\. If that is no longer what the handoff says, stop/, name);
       }
+      // Ask first has the copy wait as well, so the handoff can't say where it is, only where it will be.
+      assert.equal(/waits for the same yes: it is the first step of what you prepare, and the change itself runs only once the copy is there\. Say in the handoff where the copy will be/.test(live), how.live === 'ask', name);
+      assert.doesNotMatch(live, /without a yes/, name);
       if (how.way !== 'local-branches') continue;
       // A change outside the folder has its place beside a merge, and an item may have no merge at all.
       assert.match(live, /the exact command, the folder to run it in,.+whether it comes before or after the merge/, name);
       assert.match(live, /One in your worktree is lost with the worktree, so it is no way back: put it somewhere that outlasts the worktree, outside the repo/, name);
-      // Ask first has every change outside the folder wait, and this copy is one.
-      assert.equal(/Making it is a change outside the folder too, so it waits for the same yes: it is the first step of what you prepare, and the change itself runs only once the copy is there\. Say in the handoff where the copy will be/.test(live), how.live === 'ask', name);
-      assert.doesNotMatch(live, /without a yes/, name);
+      assert.equal(/Making it is a change outside the folder too, so it waits/.test(live), how.live === 'ask', name);
       if (how.live === 'auto') {
         assert.match(live, /For a change already made,\*\* the yes says that the result is right/, name);
       }
@@ -362,12 +363,16 @@ test('where the agents may not go: a vault, the user\'s own folder, a link, a fo
   fs.rmSync(gone, { recursive: true });
   const emptyGit = folder({ 'notes.md': 'v1', 'sub/x': '' });
   fs.mkdirSync(path.join(emptyGit, '.git'));
+  const intoEmptyGit = path.join(folder(), 'notes');
+  fs.symlinkSync(path.join(emptyGit, 'sub'), intoEmptyGit, 'junction');
   const noHead = repoWith();
   fs.rmSync(path.join(noHead, '.git', 'HEAD'));
   const cases = [
-    // Git's message for these two is the one for a folder without Git.
+    // Git's message for these is the one for a folder without Git.
     [emptyGit, {}, /Git could not read it: .*not a git repository \(/],
     [path.join(emptyGit, 'sub'), {}, /Git could not read it: .*not a git repository \(/],
+    // Git goes up from the folder a link leads to, not from the link.
+    [intoEmptyGit, {}, /Git could not read it: .*not a git repository \(/],
     [noHead, {}, /Git could not read it: .*not a git repository \(/],
     [folder({ '.git': `gitdir: ${path.join(TEMP, 'nowhere')}\n` }), {}, /Git could not read it: /],
     // Without Git too.
@@ -401,6 +406,11 @@ test('a folder without Git, and a repo with no commit, are places for the agents
   const none = await placeOf(plain);
   assert.deepEqual({ ...none, noBranches: undefined }, { repo: plain, dir: path.join(plain, '.claude', 'agents'), git: 'none', remote: false, noBranches: undefined });
   assert.match(none.noBranches, /in no Git repository\..+make a first commit\.$/);
+  // A link in a repo to a folder outside it: Git goes up from that folder, and finds no repo.
+  const link = path.join(repoWith(), 'notes');
+  fs.symlinkSync(plain, link, 'junction');
+  const outside = await placeOf(link);
+  assert.deepEqual([outside.repo, outside.git, outside.noBranches], [link, 'none', none.noBranches]);
   const empty = folder({ 'notes.md': 'v1' });
   git(empty, 'init', '-q');
   const unborn = await placeOf(empty);

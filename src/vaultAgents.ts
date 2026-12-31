@@ -117,8 +117,9 @@ export async function checkRepo(picked: string, limits: RepoLimits): Promise<Rep
   } catch (err) {
     const notRun = typeof (err as { code?: unknown }).code === 'string';
     const why = notRun ? `Git could not be run (${message(err)}). Is it installed and on the PATH?` : `Git could not read it: ${message(err)}`;
-    // Git says "not a git repository (or any of the parent directories)" of a damaged .git too, so look for one.
-    if (gitAbove(picked) || (!notRun && !/not a git repository \(/i.test(message(err)))) {
+    // Git says "not a git repository (or any of the parent directories)" of a damaged .git too, so look for one. Git goes
+    // up from the folder that `picked` really is, not from a link to it.
+    if (gitAbove(real(picked)) || (!notRun && !/not a git repository \(/i.test(message(err)))) {
       return { refused: why };
     }
     noGit = notRun ? why : 'It is in no Git repository. Each worker works in a Git worktree of its own, so the agents need one: run git init there, and make a first commit.';
