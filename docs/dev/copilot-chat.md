@@ -87,8 +87,8 @@ copilot").
 
 ### Background work and Copilot's own turns (SA-781)
 
-Seen with 1.0.123 on Windows and a stand-in model, most cases once. 1.0.116, 1.0.117 and 1.0.122 ended a turn the same way
-and have the same calls. macOS and Linux were not tried. `scripts/check-copilot-background.mjs` repeats the main cases
+Seen with 1.0.123 on Windows and a stand-in model, most cases once; 1.0.129 gave the same in the script below. 1.0.116,
+1.0.117 and 1.0.122 ended a turn the same way and have the same calls. macOS and Linux were not tried. `scripts/check-copilot-background.mjs` repeats the main cases
 through `CopilotChat`.
 
 A command goes on in the background when it outlives its `initial_wait` or is started with `mode: "async"`. It is
@@ -105,16 +105,33 @@ A command goes on in the background when it outlives its `initial_wait` or is st
 
 - The answer to `session.send` comes before any record of its turn, so an `assistant.idle` before it is an earlier turn's.
   One after it, with nothing taken and no error, waits `TAKEN_WAIT_MS` for the message to be taken after all. Then the
-  message goes back to the box, and `session.queue.withdrawMessage { sessionId, messageId, expectedPrompt }` (the id is
-  `session.send`'s answer) takes it out of the runtime's queue, or it could still run. `removed: true` was seen for a
-  message queued behind a reply, which then never ran, while a command in the background went on. A message late by
-  itself was not seen.
+  chat asks for the message back, as below. A message late by itself was not seen.
 - `session.idle` can come during a later turn, and its `aborted` can be about an earlier one. It ends a turn only in a
   runtime that has not sent an `assistant.idle` yet, or after an error.
 - `session.send` takes a `clientTurnId`, which comes back with the turn. The chat does not use it.
 - A subagent's own records have an `agentId`. Its brief is a `user.message` that can come between `session.send` and the
   user's own message, so only the user's counts as taken (`isUserMessageRecord`), or a message lost to Stop would not come
   back to the box.
+
+**Taking a message back** (`withdrawMessage`, `endIfOver`). A message that was sent and not taken goes back to the box only
+once it is known that it won't run, or it could run and be in the box as well. The chat asks with
+`session.queue.withdrawMessage { sessionId, messageId, expectedPrompt }` (the id is `session.send`'s answer), at Stop and
+when it was not taken in time. Seen with 1.0.123 and 1.0.129:
+
+| When it is asked | `removed` | Seen besides |
+|---|---|---|
+| Still in the queue, also behind a reply | `true` | nothing; a reply that runs goes on |
+| Taken, and the model has not begun to answer | `true`, mostly with `interrupted: true` | that turn ends with `assistant.idle { aborted: true }`, before or after the answer, and the message leaves the log again (`session.snapshot_rewind`), also when its `user.message` came already |
+| The model has begun to answer, or has finished | `false` | nothing |
+| After a `session.abort` | mostly `false` | the abort had dropped it |
+
+- A command in the background goes on each time.
+- So it is asked before the abort: after one, `false` no longer means that the message was taken. Until the answer is there,
+  no idle ends the turn, since the message can be given back after its record and its idle.
+- `session.abort` with nothing running is answered, but no idle follows. So its answer ends a stopped turn whose message was
+  not taken.
+- With no answer in `WITHDRAW_WAIT_MS`, Stop goes by the abort. Otherwise the turn ends, the tab says that the message may have
+  been sent, and it comes back only if Copilot CLI gives it back later or exits without having taken it.
 
 **Own turns** (`beginOwnTurn`). When a command or subagent ends while the main agent is idle, Copilot goes on with nothing
 typed: a `system.notification` (`kind.type` `shell_completed` or `agent_idle`), a few ms later an `assistant.message` that
@@ -148,10 +165,8 @@ that broke. So a build that prints often stops, and a quiet server does not.
 - **Stop** ends the commands that are not detached, the one the reply waits for too (listed with `executionMode: "sync"`), and
   then aborts, `TREES_STOP_MS` later at the latest, or `TREES_KILL_MS` once the ending of the processes has begun. A busy
   computer once took longer than the first for its `taskkill`: the abort ended the shell, and what it ran went on. Delaying
-  `taskkill` by 2 s gives the same. With no attached command known to run, a message not taken yet is
-  aborted at once, so that it comes back to the box. With one, the message is usually taken by the time the command has ended
-  (in about 40 ms, seen), and is then a sent message whose reply was stopped: an abort sent at once would leave what the
-  shell ran. What is left that is not detached is cancelled once the turn has ended (`stopAttached`). Stop isn't offered while
+  `taskkill` by 2 s gives the same. A message not taken yet is asked for back first, and with no attached command known to
+  run the abort goes out right after. What is left that is not detached is cancelled once the turn has ended (`stopAttached`). Stop isn't offered while
   only background work runs.
 - **Ending the chat** (End chat, closing the tab, Continue in terminal, Resume, Rename, window close) stops everything
   first, detached too, since after the process has gone Copilot CLI no longer lists a detached command and nothing here can find

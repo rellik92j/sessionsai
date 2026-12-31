@@ -210,7 +210,7 @@ await run('messages and Stop', 'all', async (w) => {
   w.chat.interrupt();
   await gone('Stop as the message goes out, the attached command', again);
   await until('that turn to end', () => !w.chat.status.busy, 5000);
-  // Copilot CLI has usually taken it by the time the command has ended.
+  // Copilot CLI can have taken it before Stop.
   check('the message is back in the box or in the log, once', w.st.unsent.length + w.log().split('"content":"never taken"').length - 1, 1);
   const runtime = w.st.child;
   const ended = w.chat.end();
@@ -256,6 +256,26 @@ await run('a message is taken back', 'all', async (w) => {
   await w.say('hello');
   check('it never ran', w.log().includes('taken back'), false);
   check('the command goes on', alive(attached), true);
+});
+
+await run('Stop at any moment', 'all', async (w) => {
+  await w.say('hello');
+  const back = [];
+  for (const ms of [0, 2, 4, 6, 8, 10, 12, 15, 20, 30, 50, 100]) {
+    const text = `SLOW after ${ms}`;
+    const { sends } = w.st;
+    w.chat.send(text);
+    await until('the send', () => w.st.sends > sends);
+    await wait(ms);
+    w.chat.interrupt();
+    await until('the turn to end', () => !w.chat.status.busy, 5000);
+    await wait(100);
+    const inBox = w.st.unsent.filter((t) => t === text).length;
+    back.push(`${ms} ms: ${inBox ? 'back' : 'sent'}`);
+    check(`Stop ${ms} ms after the send: in the box or in the log, once`, inBox + w.log().split(`"content":"${text}"`).length - 1, 1);
+  }
+  console.log(`     ${back.join(', ')}`);
+  check('Copilot CLI stays', w.st.child.exitCode, null);
 });
 
 await run('a subagent asks', 'ask', async (w) => {

@@ -874,6 +874,15 @@ export class CopilotLive extends LiveChat {
     return changed;
   }
 
+  /** The session took the running turn's message (its record is `id`) and gave it back: its bubble is as before that. */
+  giveBack(id: string | undefined): void {
+    for (const p of this.pieces) {
+      if (id && p.kind === 'user' && p.uuid === id) {
+        p.uuid = undefined;
+      }
+    }
+  }
+
   /** The running turn's message never reached the session (Stop before it was taken): its bubble goes. */
   dropInFlight(): void {
     this.pieces = this.pieces.filter((p) => !(p.kind === 'user' && !p.uuid && !p.queued));
@@ -1061,6 +1070,8 @@ export const RUNTIME_CLOSE_MS = 3000;
  * a turn of Copilot's own that ended just as the message went out.
  */
 export const TAKEN_WAIT_MS = 4000;
+/** How long the runtime gets to say whether a message it is asked for could be taken back (withdrawMessage). */
+export const WITHDRAW_WAIT_MS = 2000;
 /** How long the runtime gets to say what it has running in the background. */
 export const TASKS_WAIT_MS = 2500;
 /** Ending a chat: how long stopping what runs in the background may take before the runtime is shut down all the same. */
@@ -1092,6 +1103,8 @@ export const SANDBOX_WAIT_MS = 5000;
 
 /** What the tab says of a message the runtime accepted and then never took. */
 const NOT_TAKEN = 'Copilot CLI did not take the message. It is back in the message box.';
+/** The same when it did not say either whether it had the message. */
+const MAYBE_SENT = "Copilot CLI didn't say whether it took your message, so it may have been sent. If it wasn't, it comes back to the message box, at the latest when the chat ends.";
 
 /** Why a message was not sent, in words for the tab as they are. */
 class NotSent extends Error {}
@@ -1100,6 +1113,15 @@ class NotSent extends Error {}
 interface WantedSandbox {
   config: SandboxConfig;
   kept?: 'off' | 'rules';
+}
+
+/**
+ * A request for the running turn's message back. `sent`: its turn ended with the message counted as sent, whose record is
+ * `record`; an answer after that can still say that it was not.
+ */
+interface Withdrawal {
+  sent?: boolean;
+  record?: string;
 }
 
 /** One runtime process (SA-395) and what the chat knows of it. */
@@ -1258,8 +1280,26 @@ export class CopilotChat implements SessionChat {
   private rtAccepted = false;
   /** The id the runtime gave that message. */
   private rtMessageId?: string;
+  /** The id of the record that said it was taken. */
+  private rtRecordId?: string;
   /** Waits for a sent message to be taken after all (TAKEN_WAIT_MS). */
   private takenTimer?: unknown;
+  /**
+   * The runtime was asked for the running turn's message back (withdrawMessage): no answer yet, it gave it back, or it
+   * did not, or could not say.
+   */
+  private recall?: 'asked' | 'back' | 'no';
+  private recallTimer?: unknown;
+  private withdrawal?: Withdrawal;
+  /**
+   * The main agent went idle since the runtime accepted the message, and has done nothing since. `taken`: after it took
+   * the message, so that the turn that ended is the message's own.
+   */
+  private rtIdle?: { taken: boolean; aborted: boolean };
+  /** The runtime has answered this turn's `session.abort`: a message not taken by then never will be. */
+  private rtAborted = false;
+  /** Messages the tab said may have been sent (MAYBE_SENT), until it is known. */
+  private maybeSent: string[] = [];
   /** The running turn is one Copilot CLI started itself (beginOwnTurn). */
   private ownTurn = false;
   /** What Copilot CLI had running in the background when last asked (readBackground). */
@@ -2017,6 +2057,7 @@ export class CopilotChat implements SessionChat {
   private handleRecord(ev: unknown): boolean {
     if (isUserMessageRecord(ev)) {
       this.taken = true;
+      this.rtRecordId = str(obj(ev)?.id);
     }
     const error = obj(ev)?.type === 'session.error' && !str(obj(ev)?.agentId) ? str(obj(obj(ev)?.data)?.message) : undefined;
     if (error) {
@@ -2293,11 +2334,25 @@ export class CopilotChat implements SessionChat {
   private pumpRuntime(proc: RuntimeProc): void {
     const text = this.queue.shift()!;
     this.beginTurn(text);
+    this.newRuntimeTurn();
+    this.opts.onChange();
+    void this.runtimeTurn(proc, text);
+  }
+
+  /** What a runtime turn knows of its message and its end, as before anything was sent. */
+  private newRuntimeTurn(): void {
     this.rtSent = false;
     this.rtAccepted = false;
     this.rtMessageId = undefined;
-    this.opts.onChange();
-    void this.runtimeTurn(proc, text);
+    this.rtRecordId = undefined;
+    this.rtIdle = undefined;
+    this.rtAborted = false;
+    this.recall = undefined;
+    this.withdrawal = undefined;
+    for (const timer of [this.abortTimer, this.takenTimer, this.recallTimer]) {
+      this.clock.clearTimeout(timer);
+    }
+    this.abortTimer = this.takenTimer = this.recallTimer = undefined;
   }
 
   /**
@@ -2330,14 +2385,15 @@ export class CopilotChat implements SessionChat {
         return;
       }
       this.rtSent = true;
-      const sent = await proc.rt.request('session.send', { sessionId, prompt: text }, () => {
+      await proc.rt.request('session.send', { sessionId, prompt: text }, (sent) => {
         if (current()) {
           this.rtAccepted = true;
+          this.rtMessageId = str(obj(sent)?.messageId);
+          if (this.stopping) {
+            this.stopSent(proc, sessionId);
+          }
         }
       });
-      if (current()) {
-        this.rtMessageId = str(obj(sent)?.messageId);
-      }
     } catch (err) {
       if (!current()) {
         return;
@@ -2650,6 +2706,12 @@ export class CopilotChat implements SessionChat {
     if (!ev || (sessionId && this.rtSession && sessionId !== this.rtSession.id)) {
       return;
     }
+    const known = this.maybeSent.length && isUserMessageRecord(ev) ? this.maybeSent.indexOf(str(obj(ev.data)?.content) ?? '') : -1;
+    if (known >= 0) {
+      // It was sent after all, and is not the running turn's message.
+      this.maybeSent.splice(known, 1);
+      return;
+    }
     if (ev.type === 'permission.requested') {
       this.answerPermission(sessionId ?? this.rtSession?.id, obj(ev.data), !!str(ev.agentId));
     } else if (ev.type === 'permission.completed') {
@@ -2666,6 +2728,9 @@ export class CopilotChat implements SessionChat {
     } else if (ev.type === 'session.idle') {
       this.onSessionIdle(aborted);
     } else if (this.busy || (main && WORKING.has(ev.type) && this.beginOwnTurn())) {
+      if (main && WORKING.has(ev.type)) {
+        this.rtIdle = undefined;
+      }
       if (this.handleRecord(ev)) {
         this.opts.onChange();
       }
@@ -2679,48 +2744,12 @@ export class CopilotChat implements SessionChat {
     }
   }
 
-  /**
-   * The main agent is done (`assistant.idle`), so its turn is over, whatever still runs in the background. One that comes
-   * before the runtime answered `session.send` belongs to an earlier turn. After it, the message may still be on its way:
-   * a turn of Copilot CLI's own can end just as the message goes out.
-   */
+  /** The main agent is done (`assistant.idle`), so its turn is over, whatever still runs in the background. */
   private onMainIdle(aborted: boolean): void {
     if (this.proc) {
       this.proc.tellsIdle = true;
     }
-    if (!this.busy || !this.rtSent) {
-      return;
-    }
-    if (this.taken || (this.stopping ? this.rtAccepted || aborted : this.rtAccepted && this.turnErrors.length > 0)) {
-      this.endTurnAtIdle(aborted);
-    } else if (this.rtAccepted && !this.stopping && this.takenTimer === undefined) {
-      const turn = this.turns;
-      this.takenTimer = this.clock.setTimeout(() => {
-        this.takenTimer = undefined;
-        if (this.busy && this.turns === turn && !this.taken && !this.stopping) {
-          this.opts.log('Copilot CLI went idle without taking the message.');
-          this.withdrawMessage();
-          if (!aborted) {
-            this.live.notice(NOT_TAKEN, 'error');
-          }
-          this.finishRuntimeTurn(!aborted, aborted);
-        }
-      }, TAKEN_WAIT_MS);
-    }
-  }
-
-  /**
-   * Has the runtime drop the message that goes back to the box, in case it is still in its queue: taken later than
-   * TAKEN_WAIT_MS it would run as well. This ends nothing in the background, as `session.abort` would.
-   */
-  private withdrawMessage(): void {
-    const sessionId = this.rtSession?.id;
-    if (this.proc && sessionId && this.rtMessageId && this.inFlight !== undefined) {
-      this.proc.rt
-        .request('session.queue.withdrawMessage', { sessionId, messageId: this.rtMessageId, expectedPrompt: this.inFlight })
-        .then((reply) => this.opts.log(`The message was ${obj(reply)?.removed === true ? 'still queued, and is taken back' : 'not queued'}.`))
-        .catch((err: Error) => this.opts.log(`session.queue.withdrawMessage: ${err.message}`));
-    }
+    this.noteIdle(aborted);
   }
 
   /**
@@ -2729,18 +2758,148 @@ export class CopilotChat implements SessionChat {
    * runtime that has not said that yet, or after an error.
    */
   private onSessionIdle(aborted: boolean): void {
-    if (!this.busy || !this.rtSent) {
+    if (!this.proc?.tellsIdle) {
+      this.noteIdle(aborted);
+    } else if (this.turnErrors.length) {
+      this.noteIdle(false);
+    }
+  }
+
+  /** An idle from before the runtime answered `session.send` belongs to an earlier turn. */
+  private noteIdle(aborted: boolean): void {
+    if (this.busy && this.rtAccepted) {
+      this.rtIdle = { taken: this.taken, aborted };
+      this.endIfOver();
+    }
+  }
+
+  /**
+   * Ends the running turn once it is over and it is known where its message is: taken by the session, which keeps it, or
+   * not, and then it goes back to the box. Called whenever something of that has come: an idle, the answer to
+   * withdrawMessage or to the abort. They come in any order, so while an answer to withdrawMessage is due nothing ends:
+   * it can give back a message whose record has come already.
+   *
+   * An idle with the message not taken can be the end of an earlier turn, one of Copilot CLI's own that ended just as
+   * the message went out, so the message may still be on its way. With Stop, only the abort says that it is not.
+   */
+  private endIfOver(): void {
+    const idle = this.rtIdle;
+    if (!this.busy || !this.rtAccepted || this.recall === 'asked') {
       return;
     }
-    if (!this.proc?.tellsIdle) {
-      this.endTurnAtIdle(aborted);
-    } else if (this.rtAccepted && this.turnErrors.length) {
-      this.endTurnAtIdle(false);
+    if (this.recall === 'back') {
+      if (idle || this.rtAborted) {
+        this.messageBack();
+      }
+    } else if (this.taken) {
+      if (idle?.taken) {
+        this.endTurnAtIdle(idle.aborted);
+      }
+    } else if (this.stopping) {
+      if (this.rtAborted || idle?.aborted) {
+        this.endTurnAtIdle(true);
+      }
+    } else if (idle && this.turnErrors.length > 0) {
+      // The message was refused, unless the error was an earlier turn's: then it would still run.
+      if (this.recall) {
+        this.endTurnAtIdle(idle.aborted);
+      } else {
+        this.withdrawMessage();
+      }
+    } else if (idle && this.recall === undefined && this.takenTimer === undefined) {
+      this.takenTimer = this.clock.setTimeout(() => {
+        this.takenTimer = undefined;
+        // At work again, it takes the message after that, and its next idle comes here.
+        if (this.rtIdle && !this.taken && !this.stopping) {
+          this.opts.log('Copilot CLI went idle without taking the message.');
+          this.withdrawMessage();
+        }
+      }, TAKEN_WAIT_MS);
     }
   }
 
   private endTurnAtIdle(aborted: boolean): void {
     this.finishRuntimeTurn(!this.stopping && !aborted && this.turnErrors.length > 0, this.stopping || aborted);
+  }
+
+  /** The runtime gave the message back, so the turn ends with it in the box. */
+  private messageBack(): void {
+    this.live.giveBack(this.rtRecordId);
+    this.taken = false;
+    if (!this.stopping && !this.turnErrors.length) {
+      this.live.notice(NOT_TAKEN, 'error');
+    }
+    this.finishRuntimeTurn(!this.stopping, this.stopping);
+  }
+
+  /**
+   * Asks the runtime for the message back, which goes to the box only once it says so: still in its queue, or taken with
+   * nothing answered yet, which ends that turn and takes the message out of the session again (seen). `removed: false` says
+   * that the message was taken, unless an abort dropped it first, so this goes out before the abort. It ends nothing in the
+   * background, as an abort would.
+   *
+   * One that says no, with no record of the message: with Stop the abort decides (endIfOver), and after an error the message
+   * was refused. Without either, or with no answer in WITHDRAW_WAIT_MS, the turn ends and the tab says that the message may
+   * have been sent; Stop waits for the abort then too.
+   */
+  private withdrawMessage(): void {
+    const proc = this.proc;
+    const sessionId = this.rtSession?.id;
+    const text = this.inFlight;
+    if (this.recall || !proc || !sessionId || text === undefined) {
+      return;
+    }
+    const asked: Withdrawal = {};
+    this.withdrawal = asked;
+    this.recall = 'asked';
+    this.recallTimer = this.clock.setTimeout(() => {
+      this.recall = 'no';
+      if (this.stopping || this.taken) {
+        this.endIfOver();
+      } else {
+        this.mayHaveBeenSent(text);
+      }
+    }, WITHDRAW_WAIT_MS);
+    void proc.rt
+      .request('session.queue.withdrawMessage', { sessionId, messageId: this.rtMessageId, expectedPrompt: text })
+      .then(
+        (reply) => obj(reply)?.removed === true,
+        (err: Error) => {
+          this.opts.log(`session.queue.withdrawMessage: ${err.message}`);
+          return false;
+        },
+      )
+      .then((removed) => {
+        this.opts.log(`The message ${removed ? 'is taken back' : 'was not given back'}.`);
+        if (this.withdrawal === asked) {
+          this.recall = removed ? 'back' : 'no';
+          if (removed) {
+            this.clock.clearTimeout(this.recallTimer);
+          }
+          this.endIfOver();
+        } else if (removed && asked.sent) {
+          // Too late for its turn, but it is out of the session, so it is not sent.
+          const told = this.maybeSent.indexOf(text);
+          if (told >= 0) {
+            this.maybeSent.splice(told, 1);
+          }
+          this.live.giveBack(asked.record);
+          this.opts.onUnsent([text]);
+          this.opts.onChange();
+        }
+      });
+  }
+
+  /**
+   * Nobody knows whether the runtime has the message. It counts as sent, or it could run and be in the box as well, until
+   * the runtime gives it back after all or exits without having taken it.
+   */
+  private mayHaveBeenSent(text: string): void {
+    this.maybeSent.push(text);
+    this.taken = true;
+    this.bindNew();
+    this.live.notice(MAYBE_SENT, 'error');
+    this.finishRuntimeTurn(true, false);
   }
 
   /**
@@ -2761,6 +2920,7 @@ export class CopilotChat implements SessionChat {
     this.tail = [];
     this.turnErrors = [];
     this.started = Date.now();
+    this.newRuntimeTurn();
     this.rtSent = true;
     this.rtAccepted = true;
     this.live.mode = this.mode;
@@ -2987,14 +3147,12 @@ export class CopilotChat implements SessionChat {
     if (!this.busy) {
       return;
     }
-    this.clock.clearTimeout(this.abortTimer);
-    this.abortTimer = undefined;
-    this.clock.clearTimeout(this.takenTimer);
-    this.takenTimer = undefined;
+    if (this.withdrawal && this.taken) {
+      Object.assign(this.withdrawal, { sent: true, record: this.rtRecordId });
+    }
+    this.newRuntimeTurn();
     const byStop = this.stopping;
     this.stopping = false;
-    this.rtSent = false;
-    this.rtAccepted = false;
     // A request nobody answered in time is still told so: Copilot CLI may be holding something on it. A background
     // subagent's can still be answered, unless the turn was stopped, which stops the subagent too.
     this.answerWaiting({ kind: 'user-not-available' }, 'The turn ended before it was answered.', stopped);
@@ -3038,10 +3196,8 @@ export class CopilotChat implements SessionChat {
   }
 
   /**
-   * Stop on a runtime turn: the commands it runs or has in the background end, but for a detached one, then
-   * `session.abort` (once the message is sent), and the runtime killed if the turn has not ended ABORT_WAIT_MS later, sent
-   * or not. The commands go first because the abort ends only their shells (killCommandTrees). With none
-   * known to run, a message not taken yet is aborted at once, or it would be taken meanwhile and not come back to the box.
+   * Stop on a runtime turn: once its message is sent, stopSent. The runtime is killed if the turn has not ended
+   * ABORT_WAIT_MS after the abort, or after Stop when it never came to that.
    */
   private abortRuntimeTurn(): void {
     const proc = this.proc;
@@ -3050,35 +3206,58 @@ export class CopilotChat implements SessionChat {
     }
     this.stopping = true;
     const sessionId = this.rtSession?.id;
-    if (this.rtSent && sessionId) {
-      this.opts.log('Stopping the turn: ending its commands, then asking the runtime to abort it.');
-      const turn = this.turns;
-      let sent = false;
-      const abort = () => {
-        limit.clear();
-        // A turn that ended meanwhile is not aborted: the next one could be.
-        if (sent || this.proc !== proc || !this.busy || this.turns !== turn) {
-          return;
-        }
-        sent = true;
-        proc.rt.request('session.abort', { sessionId }).catch((err: Error) => this.opts.log(`session.abort: ${err.message}`));
-        this.killUnlessEnded(proc);
-      };
-      const limit = this.timeLimit(this.windowCloses ? TREES_STOP_CLOSING_MS : TREES_STOP_MS, abort);
-      if (!this.taken && !this.background.some((t) => t.kind === 'command' && !t.detached)) {
-        abort();
-        return;
-      }
-      this.endCommands(proc, sessionId, (t) => !t.detached, limit)
-        .catch((err: Error) => this.opts.log(`Background tasks: ${err.message}`))
-        .then(abort);
+    if (this.rtAccepted && sessionId) {
+      this.stopSent(proc, sessionId);
     } else {
       // Nothing sent yet: runtimeTurn sees `stopping` once the request it waits on (resume, create, switchTo) answers,
-      // and ends the turn there. One that never answers is what the kill below is for.
-      this.opts.log('Stopping the turn before its message was sent.');
+      // and ends the turn there. Sent and not answered: its answer goes on with stopSent, since only it has the id to ask
+      // for the message with. One that never answers is what the kill below is for.
+      this.opts.log(`Stopping the turn before its message was ${this.rtSent ? 'accepted' : 'sent'}.`);
       this.stopAsking?.();
       this.killUnlessEnded(proc);
     }
+  }
+
+  /**
+   * Stops a turn whose message the runtime has: a message not taken yet is asked for back at once, the commands the turn
+   * runs or has in the background end, but for a detached one, then `session.abort`. The commands go before the abort
+   * because it ends only their shells (killCommandTrees). With none known to run, a message not taken is aborted at once.
+   */
+  private stopSent(proc: RuntimeProc, sessionId: string): void {
+    this.opts.log('Stopping the turn: ending its commands, then asking the runtime to abort it.');
+    this.clock.clearTimeout(this.abortTimer);
+    if (!this.taken) {
+      this.withdrawMessage();
+    }
+    const turn = this.turns;
+    const current = () => this.proc === proc && this.busy && this.turns === turn;
+    let sent = false;
+    const abort = () => {
+      limit.clear();
+      // A turn that ended meanwhile is not aborted: the next one could be.
+      if (sent || !current()) {
+        return;
+      }
+      sent = true;
+      proc.rt.request('session.abort', { sessionId }).then(
+        () => {
+          if (current()) {
+            this.rtAborted = true;
+            this.endIfOver();
+          }
+        },
+        (err: Error) => this.opts.log(`session.abort: ${err.message}`),
+      );
+      this.killUnlessEnded(proc);
+    };
+    const limit = this.timeLimit(this.windowCloses ? TREES_STOP_CLOSING_MS : TREES_STOP_MS, abort);
+    if (!this.taken && !this.background.some((t) => t.kind === 'command' && !t.detached)) {
+      abort();
+      return;
+    }
+    this.endCommands(proc, sessionId, (t) => !t.detached, limit)
+      .catch((err: Error) => this.opts.log(`Background tasks: ${err.message}`))
+      .then(abort);
   }
 
   /** Kills the runtime when the turn that is being stopped has not ended ABORT_WAIT_MS from now. */
@@ -3207,6 +3386,10 @@ export class CopilotChat implements SessionChat {
     } else {
       this.opts.onChange();
       this.pump();
+    }
+    if (this.maybeSent.length) {
+      // Not taken before it exited, so never.
+      this.opts.onUnsent(this.maybeSent.splice(0));
     }
   }
 }

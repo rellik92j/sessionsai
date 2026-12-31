@@ -150,7 +150,7 @@ function obj(v: unknown): Record<string, unknown> | undefined {
 export class CopilotRuntime {
   private readonly reader: FrameReader;
   private nextId = 1;
-  private readonly pending = new Map<number, { resolve: (v: unknown) => void; reject: (e: RuntimeError) => void; method: string; onReply?: () => void }>();
+  private readonly pending = new Map<number, { resolve: (v: unknown) => void; reject: (e: RuntimeError) => void; method: string; onReply?: (result: unknown) => void }>();
   private gone?: string;
 
   constructor(
@@ -189,7 +189,7 @@ export class CopilotRuntime {
    * `onReply` is called as the request is answered with a result, before anything the runtime sent after that answer is
    * handled. The promise says so only later, when events that came in the same chunk have been handled too.
    */
-  request(method: string, params: unknown, onReply?: () => void): Promise<unknown> {
+  request(method: string, params: unknown, onReply?: (result: unknown) => void): Promise<unknown> {
     if (this.gone !== undefined) {
       return Promise.reject(new RuntimeError(`${method}: ${this.gone}`));
     }
@@ -269,7 +269,7 @@ export class CopilotRuntime {
         const text = typeof error.message === 'string' ? error.message : 'unknown error';
         p.reject(new RuntimeError(text, typeof error.code === 'number' ? error.code : undefined));
       } else {
-        p.onReply?.();
+        p.onReply?.(msg.result);
         p.resolve(msg.result);
       }
       return;
