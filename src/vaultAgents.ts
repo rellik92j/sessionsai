@@ -37,6 +37,8 @@ export type HowWork = { way: 'pull-requests' } | { way: Exclude<Way, 'pull-reque
 const AGENTS_DIR = path.join('.claude', 'agents');
 
 const message = (err: unknown) => (err instanceof Error ? err.message : String(err));
+/** "a", "a and b", "a, b and c". */
+export const list = (words: readonly string[]) => [words.slice(0, -1).join(', '), words.at(-1)].filter(Boolean).join(' and ');
 
 /**
  * Git in `cwd`: only its folder decides which repository is asked, never a variable VS Code was started with. Its
@@ -79,8 +81,8 @@ export type RepoCheck = Place | { refused: string };
 
 export interface RepoLimits {
   probe: FolderProbe;
-  /** The root of the agent vault. */
-  vault: string;
+  /** The root of the agent vault, if there is one. */
+  vault?: string;
   /** The user's own agents folder (`userAgentsDir`). */
   userAgents: string;
 }
@@ -99,7 +101,7 @@ function gitAbove(dir: string): boolean {
 
 /** What `picked` is to the agents. A folder in a repo, or a worktree of one, stands for the repo's main checkout, where Start a Worker looks. Reads only. */
 export async function checkRepo(picked: string, limits: RepoLimits): Promise<RepoCheck> {
-  const isVault = (p: string) => vaultFolderState(p, limits.probe) === 'ok' || isInside(real(p), real(limits.vault));
+  const isVault = (p: string) => vaultFolderState(p, limits.probe) === 'ok' || (!!limits.vault && isInside(real(p), real(limits.vault)));
   const VAULT = { refused: "It is an agent vault. The agents go in the repo of the code they work on, not in the vault's folder." };
   if (isVault(picked)) {
     return VAULT;
@@ -322,6 +324,17 @@ export async function repoState({ repo, dir, git: has }: Place, userAgents: stri
     hides: added.filter((f) => at(f).some((a) => a.scope === 'user')).map((f) => f.role),
   };
 }
+
+// ------------------------------------------------------------------ the part that differs
+
+/**
+ * The parts named "How work is done here" in a role's text: each from its heading to just before the next line that
+ * starts with `## `, so the `###` headings are inside it. A file Add Agents wrote has exactly one.
+ */
+export const wayParts = (text: string): string[] =>
+  lf(text)
+    .split(/^(?=## )/m)
+    .filter((part) => /^## How work is done here[ \t]*(?:\n|$)/.test(part));
 
 // ------------------------------------------------------------------ writing
 

@@ -36,6 +36,8 @@ export const REQUIRED = [
   'templates/agents/orchestrator.md',
   'templates/agents/reviewer.md',
   'templates/agents/worker.md',
+  // What Tailor Agents with Claude… asks (src/vaultTailor.ts).
+  'templates/agents/tailor/tailor.md',
   'templates/agents/ways/in-the-folder.md',
   'templates/agents/ways/in-the-folder-live-ask.md',
   'templates/agents/ways/in-the-folder-live-auto.md',

@@ -19,6 +19,7 @@ const GOOD = [
   'templates/agents/orchestrator.md',
   'templates/agents/reviewer.md',
   'templates/agents/worker.md',
+  'templates/agents/tailor/tailor.md',
   'templates/agents/ways/in-the-folder.md',
   'templates/agents/ways/in-the-folder-live-ask.md',
   'templates/agents/ways/in-the-folder-live-auto.md',

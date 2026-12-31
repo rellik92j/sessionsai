@@ -152,10 +152,13 @@ interface FolderWorker {
   open?: () => boolean;
 }
 
-/** The folder picker: the setting's stale path named in the title, then the candidates, then Choose a folder…. */
+/**
+ * The folder picker: the setting's stale path named in the title, then the candidates, then Choose a folder…. With no
+ * `project` it is for a folder that has agents already.
+ */
 export async function pickRepoFolder(
-  d: Pick<WorkerStartDeps, 'folderCandidates' | 'isDirectory' | 'pick' | 'chooseFolder'>,
-  project: string,
+  d: Pick<WorkerStartDeps, 'isDirectory' | 'pick' | 'chooseFolder'> & { folderCandidates(project?: string): string[] },
+  project: string | undefined,
   title: string,
   stale?: string,
 ): Promise<string | undefined> {
@@ -170,10 +173,10 @@ export async function pickRepoFolder(
     seen.add(k);
     rows.push({ label: `$(root-folder) ${path.basename(main) || main}`, description: main, value: main });
   }
-  rows.push({ label: '$(folder-opened) Choose a folder…', description: 'the repo this project works in', value: CHOOSE });
+  rows.push({ label: '$(folder-opened) Choose a folder…', description: project ? 'the repo this project works in' : 'one that has agents', value: CHOOSE });
   const picked = await d.pick(rows, {
     title: stale ? `${title}: folder (${stale} is not a folder)` : `${title}: folder`,
-    placeHolder: `The folder of the repo ${project} works in`,
+    placeHolder: project ? `The folder of the repo ${project} works in` : 'The folder whose agents Claude should fit to how you work',
   });
   if (!picked) {
     return undefined;

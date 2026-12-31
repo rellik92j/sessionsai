@@ -169,6 +169,11 @@
         "category": "SessionsAI"
       },
       {
+        "command": "claudeSessions.vault.tailorAgents",
+        "title": "Tailor Agents with Claude…",
+        "category": "SessionsAI"
+      },
+      {
         "command": "claudeSessions.vault.openItem",
         "title": "Open Agent Vault Item…",
         "category": "SessionsAI"
@@ -436,9 +441,14 @@
           "group": "1_workers@1"
         },
         {
+          "command": "claudeSessions.vault.tailorAgents",
+          "when": "view == claudeSessions.vault && config.claudeSessions.agentVault.folder != ''",
+          "group": "1_workers@2"
+        },
+        {
           "command": "claudeSessions.vault.removeWorkerWorktrees",
           "when": "view == claudeSessions.vault",
-          "group": "1_workers@2"
+          "group": "1_workers@3"
         }
       ],
       "commandPalette": [
@@ -508,6 +518,10 @@
         },
         {
           "command": "claudeSessions.vault.addAgents",
+          "when": "config.claudeSessions.agentVault.folder != ''"
+        },
+        {
+          "command": "claudeSessions.vault.tailorAgents",
           "when": "config.claudeSessions.agentVault.folder != ''"
         },
         {
@@ -891,7 +905,7 @@
             "A terminal running the Claude Code CLI."
           ],
           "default": "chatHere",
-          "markdownDescription": "Where **Start a Worker** runs the worker's Claude Code session."
+          "markdownDescription": "Where **Start a Worker** runs the worker's Claude Code session, and where **Tailor Agents with Claude…** opens its own. In a Chat here tab, the message for tailoring waits for you to send it. In a terminal it is sent at once."
         },
         "claudeSessions.agentVault.workerWorktree": {
           "type": "boolean",

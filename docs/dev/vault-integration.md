@@ -568,6 +568,15 @@ writes three files into a repo's `.claude/agents/`, put together from the texts 
   nothing passes it settings and the clean-up never sees the folder. `WorkerStarter` remembers it for the window
   (`inFolders`), to ask before a second one starts in the same folder, by its real path. It counts while its tab or terminal
   is open, or while its session has another here.
+- **Tailor Agents with Claude… writes nothing** (SA-867, `src/vaultTailor.ts` and `src/vaultTailorCommand.ts`). It opens a Claude
+  Code session with `templates/agents/tailor/tailor.md` as its first message, and that session makes the changes.
+  - `wayParts` finds the part it may change by its heading, up to the next `## `. So no text in `ways/` may have a second
+    `## `, and a test holds that. Only the message keeps Claude to the part.
+  - The files must have the part once. Template 1 has none, so such a folder is refused.
+  - Chat here holds the message for the page and sends nothing (`TranscriptPanels.openWaiting`). `openNew`, which every other
+    start uses, is as it was. A terminal sends it at once: Claude Code has no documented way to only fill its box.
+  - The session gets no `--agent`, since the orchestrator's tools can't edit. A folder's `agent` setting still counts then.
+    `--agent ""` turned it off on a stand-in API with Claude Code 2.1.358, but that isn't documented, so it isn't used.
 - **They go in the main checkout,** where Start a Worker looks. By Claude Code's docs a worktree with a `.claude/agents` of its
   own reads only that one, so in a repo with agents in Git these have to be committed first (SA-594 refuses the start otherwise).
 - **No model is set,** so a role runs on the session's own: a fixed one would spend a new user's plan without asking.

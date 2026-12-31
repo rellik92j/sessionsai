@@ -609,7 +609,7 @@ test.after(() => Promise.all(hosts.map((h) => h.dispose())));
 const KEEP = Symbol('keep');
 const aboutRules = /Also have Claude Code ask before|publish can't be added\.$/;
 function adder(ui, { vault, settings = {}, candidates = [], gh = async () => 'gh version', userAgents = NO_USER } = {}) {
-  Object.assign(ui, { asked: [], updates: [], logs: [], copied: [], unsaved: [], settings: { 'agentVault.folder': vault, 'agentVault.giveToSessions': true, ...settings }, ...ui });
+  Object.assign(ui, { asked: [], tailored: [], updates: [], logs: [], copied: [], unsaved: [], settings: { 'agentVault.folder': vault, 'agentVault.giveToSessions': true, ...settings }, ...ui });
   const next = (list) => {
     const v = list?.shift();
     return typeof v === 'function' ? v() : v;
@@ -671,7 +671,7 @@ function adder(ui, { vault, settings = {}, candidates = [], gh = async () => 'gh
   try {
     delete require.cache[require.resolve('../out/vaultAgentsCommand')];
     const { AgentAdder } = require('../out/vaultAgentsCommand');
-    return new AgentAdder({ extensionRoot: EXT, host, probe, userAgents: () => userAgents, folderCandidates: () => candidates, gh, log: (l) => void ui.logs.push(l) });
+    return new AgentAdder({ extensionRoot: EXT, host, probe, userAgents: () => userAgents, folderCandidates: () => candidates, gh, tailor: (repo) => void ui.tailored.push(repo), log: (l) => void ui.logs.push(l) });
   } finally {
     Module._load = originalLoad;
   }
@@ -692,6 +692,14 @@ const said = (ui, text) => waitFor(ui, () => ui.asked.some((a) => text.test(a.te
 /** A fixed pause, only for a check that nothing happens: there is nothing to wait for then. */
 const settle = () => new Promise((r) => setTimeout(r, 100));
 const last = (ui) => ui.asked.at(-1);
+const TAILOR = 'Tailor with Claude…';
+const FITS = ' Claude can fit the agents there to how you work.';
+/** The command's last message as it first came, without what it says of Tailor (SA-867), which the test of that button checks. */
+const told = (ui) => {
+  const { text } = ui.asked.findLast((a) => /^Added |so nothing was added/.test(a.text ?? '')) ?? assert.fail(JSON.stringify(ui.asked));
+  assert.ok(text.endsWith(FITS), text);
+  return text.slice(0, -FITS.length);
+};
 const theFirst = () => true;
 const choose = (r) => /Choose a folder/.test(r.label);
 const confirmed = (ui) => ui.asked.find((a) => /^Add agents for /.test(a.text ?? ''));
@@ -713,14 +721,14 @@ test('the command: project, folder, branch and tests, a confirmation that says i
   assert.doesNotMatch(detail, /before you start a worker|PROTOCOL\.md|not given the agent vault/);
   const texts = await roleTexts(EXT, { key: 'WEB', base: 'main', tests: 'npm test' }, PULL_REQUESTS);
   for (const role of ROLES) assert.equal(fs.readFileSync(path.join(repo, '.claude', 'agents', `${role}.md`), 'utf8'), texts[role]);
-  assert.match(last(ui).text, /^Added worker\.md, reviewer\.md and orchestrator\.md to .+ Start WEB's workers in this repo as worker from now on in place of builder\?$/);
+  assert.match(told(ui), /^Added worker\.md, reviewer\.md and orchestrator\.md to .+ Start WEB's workers in this repo as worker from now on in place of builder\?$/);
   assert.deepEqual(ui.updates, [['agentVault.projects', { APP: { folder: second, agent: 'other' }, WEB: { folder: repo, agent: 'worker' } }, 1]]);
 
   // All three are there now: it says so, asks nothing more and changes nothing.
   const before = everything(repo);
   const again = { picks: [(r) => r.label === 'WEB', theFirst], rules: 'Not Now' };
   await adder(again, { vault, candidates: [repo] }).run();
-  assert.match(last(again).text, /already has worker\.md, reviewer\.md and orchestrator\.md, so nothing was added\. .+ run Add Agents to a Repo… again\.$/);
+  assert.match(told(again), /already has worker\.md, reviewer\.md and orchestrator\.md, so nothing was added\. .+ run Add Agents to a Repo… again\.$/);
   assert.equal(again.asked.length, 4, 'more was asked than the project, the folder and the rules');
   assert.deepEqual(everything(repo), before);
 });
@@ -746,7 +754,7 @@ test('the confirmation says what stands in the way: ignored files, agents in Git
     'has no PROTOCOL.md',
     'are not given the agent vault yet',
   ]) assert.ok(detail.includes(part), `the confirmation doesn't say ${part}: ${detail}`);
-  assert.match(last(ui).text, /Commit them before you start a worker\. Start APP's workers in this repo as worker from now on\?$/);
+  assert.match(told(ui), /Commit them before you start a worker\. Start APP's workers in this repo as worker from now on\?$/);
   assert.deepEqual(ui.updates, [], 'the setting was changed without a click');
 });
 
@@ -799,8 +807,8 @@ test('what changes while the boxes are open: a new file is kept, and another vau
   };
   const file = await run((repo) => put(repo, { '.claude/agents/worker.md': agentFile('someone') }));
   assert.equal(fs.readFileSync(path.join(file.dir, 'worker.md'), 'utf8'), agentFile('someone'));
-  assert.match(last(file.ui).text, /^Added reviewer\.md and orchestrator\.md to .+ worker\.md was there by then, and stays as it is\.$/);
-  assert.deepEqual(last(file.ui).buttons, [], 'an agent named worker that is not there was offered');
+  assert.match(told(file.ui), /^Added reviewer\.md and orchestrator\.md to .+ worker\.md was there by then, and stays as it is\.$/);
+  assert.deepEqual(last(file.ui).buttons, [TAILOR], 'an agent named worker that is not there was offered');
 
   const elsewhere = folder();
   for (const change of [
@@ -822,7 +830,7 @@ test("Use for APP's Workers: not offered when saved already, and nothing saved o
   const saved = { picks: [theFirst], inputs: [KEEP, KEEP], answers: ['Add'] };
   await adder(saved, { vault, settings: { 'agentVault.projects': { APP: { folder: repo, agent: 'worker' } } } }).run();
   await said(saved, /^Added /);
-  assert.deepEqual([last(saved).buttons, last(saved).kind], [[], 'info']);
+  assert.deepEqual([last(saved).buttons, last(saved).kind], [[TAILOR], 'info']);
 
   const moved = { picks: [theFirst], inputs: [KEEP, KEEP], answers: ['Add', () => ((moved.settings['agentVault.folder'] = 'another'), "Use for APP's Workers")] };
   await adder(moved, { vault, candidates: [repoWith()] }).run();
@@ -830,6 +838,35 @@ test("Use for APP's Workers: not offered when saved already, and nothing saved o
   await settle(); // Nothing is saved after that either.
   assert.deepEqual(moved.updates, []);
   assert.match(last(moved).text, /^Nothing was saved/);
+});
+
+test('Tailor with Claude…: the last message comes back with the button that was not clicked, in either order, and has it only where the agents can be tailored (SA-867)', async () => {
+  const vault = await makeVault();
+  const USE = "Use for APP's Workers";
+  const run = async (answers, files) => {
+    const repo = repoWith(files);
+    const ui = { picks: [theFirst], inputs: [KEEP, KEEP], answers };
+    await adder(ui, { vault, candidates: [repo] }).run();
+    return { ui, repo, dir: path.join(repo, '.claude', 'agents'), shown: () => ui.asked.slice(ui.asked.findIndex((a) => /^Added |so nothing was added/.test(a.text ?? ''))).map((a) => [a.text, a.buttons]) };
+  };
+  const first = await run(['Add', TAILOR, USE]);
+  await waitFor(first.ui, () => first.ui.updates.length, 'the setting to be saved');
+  await settle(); // Nothing more is said once both are done.
+  const question = "Start APP's workers in this repo as worker from now on?";
+  assert.deepEqual(first.shown(), [[`Added worker.md, reviewer.md and orchestrator.md to ${first.dir}. ${question}${FITS}`, [USE, TAILOR]], [question, [USE]]]);
+  assert.deepEqual(first.ui.tailored, [first.repo]);
+
+  const second = await run(['Add', USE, TAILOR]);
+  await waitFor(second.ui, () => second.ui.tailored.length, 'Tailor to be started');
+  assert.deepEqual(second.shown()[1], [`APP's workers start in this repo as worker from now on.${FITS}`, [TAILOR]]);
+  assert.deepEqual([second.ui.tailored, second.shown().length], [[second.repo], 2]);
+
+  // All three were there already: ones it can tailor, and ones it can't.
+  const files = Object.fromEntries(Object.entries(await filled()).map(([role, text]) => [`.claude/agents/${role}.md`, text]));
+  const there = await run([TAILOR], files);
+  assert.deepEqual([there.ui.tailored, there.shown().map(([, buttons]) => buttons)], [[there.repo], [[TAILOR]]]);
+  const own = await run([], Object.fromEntries(ROLES.map((role) => [`.claude/agents/${role}.md`, agentFile(role)])));
+  assert.deepEqual(own.shown().map(([text, buttons]) => [/fit the agents/.test(text), buttons]), [[false, []]]);
 });
 
 test('a failed write is said with what was and was not added; no vault or no project says so and asks nothing', async (t) => {
@@ -911,13 +948,13 @@ test('the rules: offered once the agents are written, with the path, each rule, 
     'may not have every way this repo publishes',
   ]) assert.ok(detail.includes(part), `the offer doesn't say ${part}: ${detail}`);
   assert.deepEqual(JSON.parse(fs.readFileSync(settingsFile(repo), 'utf8')), { permissions: { ask: NPM_RULES } });
-  assert.match(last(ui).text, /^Added worker\.md, reviewer\.md and orchestrator\.md to .+ Added 6 rules to .+settings\.json\. Start APP's workers in this repo as worker from now on\?$/);
+  assert.match(told(ui), /^Added worker\.md, reviewer\.md and orchestrator\.md to .+ Added 6 rules to .+settings\.json\. Start APP's workers in this repo as worker from now on\?$/);
 
   // With the agents and the rules there, nothing is offered, and it says both.
   const all = everything(repo);
-  const again = await addTo(repo, {}, vault);
+  const again = await addTo(repo, { answers: [] }, vault);
   assert.equal(again.asked.length, 2);
-  assert.match(last(again).text, /so nothing was added\. .+ The repo's settings have the rules that ask before a merge, release or publish\.$/);
+  assert.match(told(again), /so nothing was added\. .+ The repo's settings have the rules that ask before a merge, release or publish\.$/);
   assert.deepEqual(everything(repo), all);
 });
 
@@ -928,16 +965,16 @@ test('no to the rules leaves the agents added and no settings file; the command 
     const ui = await addTo(repo, { rules }, vault);
     assert.ok(offered(ui).detail.includes("Nothing at the repo's root says how it publishes"), offered(ui).detail);
     assert.doesNotMatch(offered(ui).detail, /npm publish|every way this repo publishes/);
-    assert.match(last(ui).text, /^Added worker\.md, reviewer\.md and orchestrator\.md to [^ ]+ Start APP's workers/);
+    assert.match(told(ui), /^Added worker\.md, reviewer\.md and orchestrator\.md to [^ ]+ Start APP's workers/);
     assert.deepEqual(fs.readdirSync(path.join(repo, '.claude')), ['agents']);
 
     put(repo, { '.claude/settings.json': '{\n  "permissions": {\n    "ask": ["Bash(gh pr merge:*)"],\n    "allow": ["Bash(gh pr merge *)"]\n  }\n}\n', '.gitignore': '.claude/\n' });
-    const again = await addTo(repo, { rules: 'Add Rules' }, vault);
+    const again = await addTo(repo, { rules: 'Add Rules', answers: [] }, vault);
     assert.equal(offered(again).text, 'Nothing was added: the agents are there already. Also have Claude Code ask before a merge, release or publish?');
     for (const part of ['settings.json (only these lines are added)', '• PowerShell(gh pr merge *)\n• Bash(gh release create *) and', 'Git ignores this file (.gitignore, line 1), so the rules stay on this computer.']) {
       assert.ok(offered(again).detail.includes(part), `the offer doesn't say ${part}: ${offered(again).detail}`);
     }
-    assert.match(last(again).text, /so nothing was added\. .+ Added 3 rules to .+settings\.json\.$/);
+    assert.match(told(again), /so nothing was added\. .+ Added 3 rules to .+settings\.json\.$/);
     assert.equal(fs.readFileSync(settingsFile(repo), 'utf8'), '{\n  "permissions": {\n    "ask": ["Bash(gh pr merge:*)", "PowerShell(gh pr merge *)", "Bash(gh release create *)", "PowerShell(gh release create *)"],\n    "allow": ["Bash(gh pr merge *)"]\n  }\n}\n');
   }
 });
@@ -970,7 +1007,7 @@ test('a settings file that can not be changed is left alone: it says why and giv
     assert.ok(detail.includes(json), detail);
     assert.deepEqual(ui.copied, rules ? [json] : []);
     assert.equal(fs.readFileSync(settingsFile(repo), 'utf8'), mine);
-    assert.match(last(ui).text, /^Added worker\.md, .+ The rules that ask before a merge, release or publish were not added\. Start APP's workers/);
+    assert.match(told(ui), /^Added worker\.md, .+ The rules that ask before a merge, release or publish were not added\. Start APP's workers/);
   }
   const editing = repoWith();
   put(editing, { '.claude/settings.json': '{}' });
@@ -994,11 +1031,11 @@ test('what goes wrong after Add Rules is said, and never hides that the agents w
   };
   const broken = await once((repo) => put(repo, { '.claude/settings.json': '{,}' }))();
   assert.match(refusal(broken.ui).detail, /is not plain JSON/);
-  assert.match(last(broken.ui).text, /^Added worker\.md, .+ were not added\. Start APP's/);
+  assert.match(told(broken.ui), /^Added worker\.md, .+ were not added\. Start APP's/);
   assert.equal(fs.readFileSync(settingsFile(broken.repo), 'utf8'), '{,}');
 
   const there = await run((repo) => put(repo, { '.claude/settings.json': JSON.stringify({ permissions: { ask: NPM_RULES } }) }));
-  assert.match(last(there.ui).text, /^Added worker\.md, .+ The rules that ask before a merge, release or publish were in .+settings\.json by then\. Start APP's/);
+  assert.match(told(there.ui), /^Added worker\.md, .+ The rules that ask before a merge, release or publish were in .+settings\.json by then\. Start APP's/);
 
   const gone = await run((repo) => fs.renameSync(path.join(repo, '.git'), path.join(repo, 'git-gone')));
   assert.match(last(gone.ui).text, /^Added worker\.md, .+ were not added: The folder changed in the meantime\./);
@@ -1009,7 +1046,7 @@ test('what goes wrong after Add Rules is said, and never hides that the agents w
   const locked = await once(() => undefined)();
   mocked.mock.restore();
   assert.match(refusal(locked.ui).detail, /settings\.json could not be written: a synthetic lock\. It was left as it is\./);
-  assert.match(last(locked.ui).text, /^Added worker\.md, .+ were not added\. Start APP's/);
+  assert.match(told(locked.ui), /^Added worker\.md, .+ were not added\. Start APP's/);
   assert.deepEqual(fs.readdirSync(path.join(locked.repo, '.claude')), ['agents']);
 });
 
@@ -1093,14 +1130,14 @@ test('a folder without Git gets agents for work in it: the other ways are refuse
   assert.doesNotMatch(detail, /\brepo\b|Git will|Git ignores/);
   assert.equal(offered(ui), undefined, 'rules were offered with nothing to merge, release or publish');
   assert.ok(!ui.asked.some((a) => a.kind === 'error'));
-  assert.match(last(ui).text, /^Added worker\.md, reviewer\.md and orchestrator\.md to \S+ Start APP's workers in this folder as worker from now on\?$/);
+  assert.match(told(ui), /^Added worker\.md, reviewer\.md and orchestrator\.md to \S+ Start APP's workers in this folder as worker from now on\?$/);
   assert.deepEqual(ui.updates, [['agentVault.projects', { APP: { folder: dir, agent: 'worker', worktree: false } }, 1]]);
 
   // Again: they are there, and it doesn't claim rules that aren't.
   const again = { picks: [theFirst] };
   await adder(again, { vault, candidates: [dir] }).run();
   assert.equal(again.asked.length, 2);
-  assert.match(last(again).text, /so nothing was added\. .+ again\.$/);
+  assert.match(told(again), /so nothing was added\. .+ again\.$/);
 
   // One that publishes is offered that rule, with nothing about Git. Leaving a refusal ends it.
   const npm = folder({ 'package.json': '{}' });
@@ -1122,21 +1159,21 @@ test('a repo with no commit gets agents for work in the folder, and one that was
   const repo = folder({ 'notes.md': 'v1' });
   git(repo, 'init', '-q');
   const inFolder = { APP: { folder: repo, agent: 'worker', worktree: false } };
-  const run = async (way, projects) => {
+  const run = async (way, projects, answers = ['Add', "Use for APP's Workers"]) => {
     fs.rmSync(path.join(repo, '.claude'), { recursive: true, force: true });
-    const ui = { way, answers: ['Add', "Use for APP's Workers"] };
+    const ui = { way, answers };
     await addIn(repo, ui, vault, { settings: { 'agentVault.projects': projects } });
     return ui;
   };
   const first = await run('In the folder', { APP: { folder: repo, agent: 'worker' } });
   await waitFor(first, () => first.updates.length, 'the setting to be saved');
-  assert.match(last(first).text, /Start APP's workers in this repo as worker from now on\?$/);
+  assert.match(told(first), /Start APP's workers in this repo as worker from now on\?$/);
   assert.deepEqual(first.updates[0][1], inFolder);
   assert.match(confirmed(first).detail, /Git will show the new files/);
 
-  const same = await run('In the folder', inFolder);
+  const same = await run('In the folder', inFolder, ['Add']);
   await settle(); // Nothing is saved.
-  assert.deepEqual([last(same).buttons, same.updates], [[], []]);
+  assert.deepEqual([last(same).buttons, same.updates], [[TAILOR], []]);
 
   // Back to branches: its workers get a worktree by the setting again.
   git(repo, 'add', 'notes.md');
