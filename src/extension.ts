@@ -1443,7 +1443,7 @@ export function activate(context: vscode.ExtensionContext): void {
     userAgents: () => userAgentsDir(),
     folderCandidates: projectFolders,
     gh,
-    tailor: (repo) => void agentTailor.run(repo),
+    tailor: (repo) => agentTailor.tryRun(repo),
     log: logChat,
   });
   context.subscriptions.push(vscode.commands.registerCommand(ADD_AGENTS_COMMAND, () => agentAdder.run()));

@@ -102,7 +102,7 @@ Run it from the Command Palette or the Agent Vault view's **…** menu, both onc
 
 **What Claude may change** is one part, the same in every file: from the heading "How work is done here" to the next heading of the same size. The rest says what holds everywhere, such as what counts as your yes. If you ask for something that goes against it, Claude is told to say so instead of writing it.
 
-**That limit is an instruction.** SessionsAI writes nothing itself and doesn't check the result, so read the new text before you rely on it. Claude Code guards the `.claude` folder, even if one of your rules allows the edit: in **Ask me** and **Accept edits** it asks you first, in **Auto** its own check decides, and in the `dontAsk` mode it refuses.
+**That limit is an instruction.** SessionsAI writes nothing itself and doesn't check the result, so read the new text before you rely on it. Claude Code guards the `.claude` folder, even if one of your rules allows the edit: in **Ask me** and **Accept edits** it asks you first, in **Auto** its own check decides, and in the `dontAsk` mode it refuses. In the `bypassPermissions` mode there is no such guard: Claude Code writes there without asking you.
 
 **To move between a worktree for each item and work in the folder itself**, don't use Tailor. Other lines in the files and a setting have to change too. Rename the three files so that they no longer end in `.md`, such as `worker.md.old`, and run Add Agents again for new ones. Then use Tailor for what you want to keep from the old ones.
 

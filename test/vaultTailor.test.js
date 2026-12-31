@@ -108,8 +108,12 @@ test('the prompt names the files, the part and its end, and leaves nothing to fi
     'from the line `## How work is done here` to just before the next line that starts with `## `',
     "Wait for my answers. Don't guess them.",
     "would move work from a git worktree for each item to this folder itself, or the other way round, don't write that",
-    'Change nothing outside this folder, and commit nothing.',
+    // A short answer to "What has to wait for your yes?" must not take a merge off the list.
+    'What already waits for my yes, under `### What waits for the user`, stays on that list unless I say to take it off. What I name as waiting is added to the list and replaces nothing on it.',
+    'Change only the part, in the files named above: no other file, in this folder or outside it, `.claude/settings.json` included, and nothing else outside this folder. Commit nothing.',
   ]) assert.ok(flat.includes(part), `the prompt doesn't say: ${part}`);
+  // The list is named as every way of working has it.
+  for (const how of HOWS) assert.equal((await written(how))['worker.md'].split('\n### What waits for the user\n').length, 2, JSON.stringify(how));
 });
 
 /**
@@ -242,9 +246,14 @@ test('a start that fails is told and logged, and the command run again while it 
   const command = tailor(ui, { workspace: [good] });
   const first = command.run();
   await command.run(good);
+  // Add Agents' last message is told, so that it can keep its button.
+  assert.equal(command.tryRun(good), false);
   leave(undefined);
   await first;
   assert.deepEqual([ui.asked.length, ui.starts], [1, []]);
   await command.run(good);
   assert.equal(ui.starts.length, 1, 'it stayed busy');
+  assert.equal(command.tryRun(good), true);
+  for (let i = 0; i < 500 && ui.starts.length < 2; i++) await new Promise((r) => setTimeout(r, 10));
+  assert.deepEqual(ui.starts.map((s) => s.cwd), [good, good]);
 });

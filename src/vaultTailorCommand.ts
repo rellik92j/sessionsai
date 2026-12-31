@@ -71,6 +71,15 @@ export class AgentTailor {
     }
   }
 
+  /** `run` for a click that must not be lost: false, and nothing done, while an earlier start still asks something. It doesn't wait for the rest. */
+  tryRun(folder: string): boolean {
+    if (this.running) {
+      return false;
+    }
+    void this.run(folder);
+    return true;
+  }
+
   /** The folders saved for the vault's projects, then the workspace's. */
   private folders(): string[] {
     const setting = config().get<unknown>(WORKER_PROJECTS_SETTING);

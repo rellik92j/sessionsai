@@ -153,8 +153,8 @@ export interface AgentAdderDeps {
   folderCandidates: (project: string) => string[];
   /** Runs the GitHub CLI; rejects when it can't. */
   gh: (args: string[], cwd: string) => Promise<string>;
-  /** Tailor Agents with Claude in `repo` (vaultTailorCommand.ts). It says itself what goes wrong. */
-  tailor: (repo: string) => void;
+  /** Tailor Agents with Claude in `repo` (vaultTailorCommand.ts). It says itself what goes wrong. False while an earlier start of it still asks something: this one is not begun then. */
+  tailor: (repo: string) => boolean;
   log: (line: string) => void;
 }
 
@@ -394,7 +394,8 @@ export class AgentAdder {
 
   /**
    * The command's last message: `done`, with `worker`'s button if it has one, and Tailor with Claude… if the agents in the
-   * folder can be tailored now (SA-867). After a click it comes back with the other button, so neither choice is lost.
+   * folder can be tailored now (SA-867). After a click it comes back with the other button, so neither choice is lost: also
+   * when the click on `worker`'s saved nothing, and with both when Tailor is busy.
    * The command doesn't wait for it: it can stay up for as long as the user likes.
    */
   private async offer({ repo, dir }: Place, done: string, worker?: WorkerOffer): Promise<void> {
@@ -406,14 +407,10 @@ export class AgentAdder {
         const parts = [text, use?.question, tailor && 'Claude can fit the agents there to how you work.'];
         const picked = await vscode.window.showInformationMessage(parts.filter(Boolean).join(' '), ...buttons);
         if (picked === TAILOR) {
-          tailor = false;
-          text = '';
-          this.deps.tailor(repo);
+          tailor = !this.deps.tailor(repo);
+          text = tailor ? `Tailor Agents with Claude is still open from an earlier start. Finish or close that first, then click again for the agents in ${dir}.` : '';
         } else if (use && picked === use.button) {
-          if (!(await use.save())) {
-            return;
-          }
-          text = use.saved;
+          text = (await use.save()) ? use.saved : `The agents are in ${dir}.`;
           use = undefined;
         } else {
           return;
@@ -422,10 +419,7 @@ export class AgentAdder {
           return;
         }
       }
-    })().catch((err) => {
-      this.deps.log(`Add agents: ${message(err)}`);
-      void vscode.window.showErrorMessage(`The claudeSessions.${WORKER_PROJECTS_SETTING} setting could not be changed: ${message(err)}`);
-    });
+    })().catch((err) => this.deps.log(`Add agents: ${message(err)}`));
   }
 
   /** The offer to start the project's workers as the new agent; undefined when they are already, or no such agent is there. Only the click saves it. */
@@ -452,8 +446,14 @@ export class AgentAdder {
           void vscode.window.showWarningMessage('Nothing was saved: the agent vault folder setting has changed since.');
           return false;
         }
-        await config().update(WORKER_PROJECTS_SETTING, withProjectEntry(config().get<unknown>(WORKER_PROJECTS_SETTING), project, entry), vscode.ConfigurationTarget.Global);
-        return true;
+        try {
+          await config().update(WORKER_PROJECTS_SETTING, withProjectEntry(config().get<unknown>(WORKER_PROJECTS_SETTING), project, entry), vscode.ConfigurationTarget.Global);
+          return true;
+        } catch (err) {
+          this.deps.log(`Add agents: ${message(err)}`);
+          void vscode.window.showErrorMessage(`The claudeSessions.${WORKER_PROJECTS_SETTING} setting could not be changed: ${message(err)}`);
+          return false;
+        }
       },
     };
   }

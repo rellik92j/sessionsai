@@ -628,7 +628,7 @@ function adder(ui, { vault, settings = {}, candidates = [], gh = async () => 'gh
   const vscode = {
     ConfigurationTarget: { Global: 1 },
     env: { clipboard: { writeText: async (text) => void ui.copied.push(text) } },
-    workspace: { textDocuments: [{ isDirty: false, uri: { scheme: 'file', fsPath: TEMP } }, ...ui.unsaved.map((fsPath) => ({ isDirty: true, uri: { scheme: 'file', fsPath } }))], getConfiguration: () => ({ get: (k, d) => ui.settings[k] ?? d, update: async (k, v, target) => (ui.updates.push([k, v, target]), void (ui.settings[k] = v)) }) },
+    workspace: { textDocuments: [{ isDirty: false, uri: { scheme: 'file', fsPath: TEMP } }, ...ui.unsaved.map((fsPath) => ({ isDirty: true, uri: { scheme: 'file', fsPath } }))], getConfiguration: () => ({ get: (k, d) => ui.settings[k] ?? d, update: async (k, v, target) => (ui.updateFails ? Promise.reject(new Error('a synthetic failure')) : (ui.updates.push([k, v, target]), void (ui.settings[k] = v))) }) },
     window: {
       showQuickPick: async (rows, o) => {
         ui.asked.push({ pick: o.title, rows });
@@ -671,7 +671,7 @@ function adder(ui, { vault, settings = {}, candidates = [], gh = async () => 'gh
   try {
     delete require.cache[require.resolve('../out/vaultAgentsCommand')];
     const { AgentAdder } = require('../out/vaultAgentsCommand');
-    return new AgentAdder({ extensionRoot: EXT, host, probe, userAgents: () => userAgents, folderCandidates: () => candidates, gh, tailor: (repo) => void ui.tailored.push(repo), log: (l) => void ui.logs.push(l) });
+    return new AgentAdder({ extensionRoot: EXT, host, probe, userAgents: () => userAgents, folderCandidates: () => candidates, gh, tailor: (repo) => !ui.tailorBusy?.shift() && !!ui.tailored.push(repo), log: (l) => void ui.logs.push(l) });
   } finally {
     Module._load = originalLoad;
   }
@@ -837,7 +837,6 @@ test("Use for APP's Workers: not offered when saved already, and nothing saved o
   await said(moved, /^Nothing was saved/);
   await settle(); // Nothing is saved after that either.
   assert.deepEqual(moved.updates, []);
-  assert.match(last(moved).text, /^Nothing was saved/);
 });
 
 test('Tailor with Claude…: the last message comes back with the button that was not clicked, in either order, and has it only where the agents can be tailored (SA-867)', async () => {
@@ -867,6 +866,44 @@ test('Tailor with Claude…: the last message comes back with the button that wa
   assert.deepEqual([there.ui.tailored, there.shown().map(([, buttons]) => buttons)], [[there.repo], [[TAILOR]]]);
   const own = await run([], Object.fromEntries(ROLES.map((role) => [`.claude/agents/${role}.md`, agentFile(role)])));
   assert.deepEqual(own.shown().map(([text, buttons]) => [/fit the agents/.test(text), buttons]), [[false, []]]);
+});
+
+test('Tailor with Claude… is not lost when Use for … Workers is refused or fails, or when Tailor still asks something from an earlier start (SA-867)', async () => {
+  const vault = await makeVault();
+  const USE = "Use for APP's Workers";
+  const QUESTION = "Start APP's workers in this repo as worker from now on?";
+  /** Runs the command, and gives what was said after its last message first came: `count` messages, and no more. */
+  const run = async (ui, count) => {
+    const repo = repoWith();
+    Object.assign(ui, { picks: [theFirst], inputs: [KEEP, KEEP], answers: ['Add', ...ui.answers] });
+    await adder(ui, { vault, candidates: [repo] }).run();
+    const after = () => ui.asked.slice(ui.asked.findIndex((a) => /^Added /.test(a.text ?? '')) + 1).map((a) => [a.kind, a.text, a.buttons]);
+    await waitFor(ui, () => after().length >= count, `${count} more messages`);
+    await settle(); // Nothing more is said.
+    return { repo, after: after(), dir: path.join(repo, '.claude', 'agents') };
+  };
+
+  const refused = { answers: [() => ((refused.settings['agentVault.folder'] = 'another'), USE), TAILOR] };
+  const r = await run(refused, 2);
+  assert.deepEqual(r.after, [['warning', 'Nothing was saved: the agent vault folder setting has changed since.', []], ['info', `The agents are in ${r.dir}.${FITS}`, [TAILOR]]]);
+  assert.deepEqual([refused.updates, refused.tailored], [[], [r.repo]]);
+
+  const failing = { updateFails: true, answers: [USE, TAILOR] };
+  const f = await run(failing, 2);
+  const failed = ['error', 'The claudeSessions.agentVault.projects setting could not be changed: a synthetic failure', []];
+  assert.deepEqual(f.after, [failed, ['info', `The agents are in ${f.dir}.${FITS}`, [TAILOR]]]);
+  assert.deepEqual([failing.tailored, failing.logs.at(-1)], [[f.repo], 'Add agents: a synthetic failure']);
+
+  // With Tailor clicked before, nothing is left to offer.
+  const both = { updateFails: true, answers: [TAILOR, USE] };
+  assert.deepEqual((await run(both, 2)).after, [['info', QUESTION, [USE]], failed]);
+
+  // Busy: it says why, and both buttons are still there.
+  const busy = { tailorBusy: [true], answers: [TAILOR, TAILOR, USE] };
+  const b = await run(busy, 2);
+  const why = `Tailor Agents with Claude is still open from an earlier start. Finish or close that first, then click again for the agents in ${b.dir}.`;
+  assert.deepEqual(b.after, [['info', `${why} ${QUESTION}${FITS}`, [USE, TAILOR]], ['info', QUESTION, [USE]]]);
+  assert.deepEqual([busy.tailored, busy.updates.length], [[b.repo], 1]);
 });
 
 test('a failed write is said with what was and was not added; no vault or no project says so and asks nothing', async (t) => {
