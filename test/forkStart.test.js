@@ -290,7 +290,7 @@ test('what a fork is called and what its tab says', () => {
   // Before a message that was picked (SA-739).
   const picked = fork.forkNotice({ picked: true });
   assert.match(picked, /^This fork has not started\. .* which is in the box to edit and send\. The original does not change\. Files stay as they are now, not as they were at that message, and both sessions work on them\.$/);
-  const parts = fork.forkNotice({ picked: true, half: true, compacted: true, missing: 2 });
+  const parts = fork.forkNotice({ picked: true, half: true, compacted: 'full', missing: 2 });
   assert.ok(parts.startsWith(`${picked} `));
   for (const part of [/had not finished/, /not the summary/, /2 of its images could not be put back\./]) {
     assert.match(parts, part);

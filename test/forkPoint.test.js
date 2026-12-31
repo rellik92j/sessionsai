@@ -6,7 +6,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const { parseTranscript } = require('../out/sessionParser');
-const { FORK_POINT_COMPACTED, FORK_POINT_GONE, forkPick, readOriginal } = require('../out/forkStart');
+const { FORK_POINT_COMPACTED, FORK_POINT_GONE, forkExtent, forkNotice, forkPick, newFork, readOriginal } = require('../out/forkStart');
 
 const fixture = (name) => fs.readFileSync(path.join(__dirname, 'fixtures', 'claude-code', name), 'utf8');
 const jsonl = (...recs) => recs.map((r) => JSON.stringify(r)).join('\n') + '\n';
@@ -96,6 +96,58 @@ test('the message right before an automatic compaction says that its point was k
   assert.deepEqual(forkPick(parseTranscript(log), at(5)), { refused: FORK_POINT_COMPACTED });
   assert.equal(readOriginal(log, { before: at(5), at: at(4) }).point.compacted, 'kept');
   assert.equal(readOriginal(log, { before: at(3), at: at(2) }).point.compacted, 'full');
+});
+
+/** What the check before a start says of the point of the message `id`. */
+const checked = (log, point) => forkExtent(newFork('original', point), { text: log, working: false });
+
+test('a compaction that names only the first and the last record it kept: those between them count as kept too', () => {
+  const log = fixture('compacted-segment-only.jsonl');
+  const at = (n) => `5a739100-0000-4000-8000-${String(n).padStart(12, '0')}`;
+  assert.deepEqual(points(log).map(([, point]) => point), [undefined, [at(3), at(2)], [at(5), at(4), 'compacted'], [at(12), at(11)]]);
+  assert.deepEqual(forkPick(parseTranscript(log), at(5)), { refused: FORK_POINT_COMPACTED });
+  // Also when it was compacted between the press and the first message.
+  assert.deepEqual(checked(log, { before: at(5), at: at(4) }), { refused: FORK_POINT_COMPACTED });
+  assert.equal(checked(log, { before: at(3), at: at(2) }).state.point.compacted, 'full');
+  // The way from the last to the first is not in the log: any of them may have been kept, so none before it is forked at.
+  for (const [end, gone] of [['headUuid', at(99)], ['tailUuid', at(99)], ['headUuid', undefined], ['tailUuid', null]]) {
+    const broken = jsonl(...log.trim().split('\n').map((l) => JSON.parse(l)).map((r) => (r.subtype === 'compact_boundary' ? { ...r, compactMetadata: { ...r.compactMetadata, preservedSegment: { ...r.compactMetadata.preservedSegment, [end]: gone } } } : r)));
+    assert.deepEqual(points(broken).map(([, point]) => point?.[2]), [undefined, 'compacted', 'compacted', undefined], `${end} ${gone}`);
+    assert.deepEqual(checked(broken, { before: at(3), at: at(2) }), { refused: FORK_POINT_COMPACTED });
+  }
+});
+
+test('a message that follows on from progress records is forked before at what those follow on from', () => {
+  const log = fixture('prompt-after-progress.jsonl');
+  const at = (n) => `5a739200-0000-4000-8000-${String(n).padStart(12, '0')}`;
+  assert.deepEqual(points(log), [
+    ['Remember the word apple.', undefined],
+    ['Remember the word banana.', [at(4), at(2)]],
+    ['Remember the word cherry.', [at(8), at(5)]],
+  ]);
+  for (const id of [at(4), at(8)]) {
+    const { point } = forkPick(parseTranscript(log), id);
+    assert.deepEqual(checked(log, point).point, point, 'the check before the start agrees');
+  }
+  const progress = (uuid, parentUuid) => ({ type: 'progress', uuid, parentUuid, data: { type: 'hook_progress' } });
+  // Nothing but progress before it, progress in a circle, or a record of a kind Claude Code doesn't know: no button.
+  assert.deepEqual(points(jsonl(progress('x1', null), user('p1', 'x1', 'one'))), [['one', undefined]]);
+  assert.deepEqual(points(jsonl(...FIRST, progress('x1', 'x2'), progress('x2', 'x1'), user('p2', 'x2', 'two')))[1], ['two', undefined]);
+  assert.deepEqual(points(jsonl(...FIRST, { type: 'new-kind', uuid: 'n1', parentUuid: 'a1' }, user('p2', 'n1', 'two')))[1], ['two', undefined]);
+  // A running turn that started after one is left out of a fork of the whole session at a record that is there.
+  const running = jsonl(...FIRST, progress('x1', 'a1'), user('p2', 'x1', 'two'), call('t1', 'p2', 'toolu_1'), progress('x2', 't1'), result('r1', 'x2', 'toolu_1'));
+  assert.deepEqual(forkExtent(newFork('original'), { text: running, working: true }).point, { before: 'p2', at: 'a1' });
+  assert.equal(readOriginal(jsonl(...running.trim().split('\n').map((l) => JSON.parse(l)), queued('q1', 'r1', 'also')), { before: 'q1', at: 'r1' }).point.half, true);
+});
+
+test('between two compactions the fork has the first one\'s summary, and the tab does not promise the full conversation', () => {
+  const compaction = (n, last) => [{ type: 'system', subtype: 'compact_boundary', uuid: `b${n}`, parentUuid: null, logicalParentUuid: last }, user(`u${n}`, `b${n}`, 'Summary', { isCompactSummary: true })];
+  const log = jsonl(...FIRST, user('p2', 'a1', 'two'), reply('a2', 'p2', 'ok'), ...compaction(1, 'a2'), user('p3', 'u1', 'three'), reply('a3', 'p3', 'ok'), user('p4', 'a3', 'four'), reply('a4', 'p4', 'ok'), ...compaction(2, 'a4'), user('p5', 'u2', 'five'));
+  const compacted = (before, at) => checked(log, { before, at }).state.point.compacted;
+  assert.deepEqual([compacted('p2', 'a1'), compacted('p3', 'u1'), compacted('p4', 'a3'), compacted('p5', 'u2')], ['full', 'since', 'since', undefined]);
+  assert.match(forkNotice({ picked: true, compacted: 'full' }), /the full conversation from before the original was compacted, not the summary/);
+  assert.match(forkNotice({ picked: true, compacted: 'since' }), /the summary of the compaction before the message, and all that came after it/);
+  assert.doesNotMatch(forkNotice({ picked: true, compacted: 'since' }), /full conversation/);
 });
 
 test("a subagent's own log has no points", () => {

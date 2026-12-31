@@ -126,6 +126,12 @@ What does not work or needs care:
   a turn, and keeps up to 9 records from before it, so the prompt's own parent can be among them (case `picked` of the
   driver, SA-739). It was so for 1 of 972 messages in the logs here. In a fork's own log such records come after the
   boundary, and there the point is as good as any other.
+  Older boundaries have only `preservedSegment`, with the first and the last record kept (`headUuid`, `tailUuid`), and
+  2.1.357 still goes by it: the fork gets the summary there too (scripted server, SA-739). The records between the two
+  are found along `parentUuid`. If that way is not in the log, every point before the boundary is refused.
+- **A `progress` record**, which older versions logged with a `uuid`, can be a prompt's parent. Naming it is refused with
+  `No message found`. Naming what it follows on from works, with the full history (2.1.357, scripted server, SA-739). So
+  step over them, as `ForkChain` in `src/sessionParser.ts` does for the button and for the check before a start.
 - **A line queued mid-turn can be logged twice** in older versions (seen on 2.1.292): as an attachment, and later as a
   `user` record that starts its own turn, with the attachment on its chain. Fork before the attachment, or the fork has
   the line in it already. That attachment can also fall between a tool call and its result.

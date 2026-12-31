@@ -7,7 +7,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { readLogTail } from './logTail';
 import { ideContextPlaceholder } from './editorContext';
-import { chainParent, compactionKept, imagesLabel, isUserInterrupt, type LoggedImage, records, rewoundRecords, startsTurn, type TranscriptEntry } from './sessionParser';
+import { chainParent, ForkChain, imagesLabel, isUserInterrupt, LINKED_TYPES, type LoggedImage, records, rewoundRecords, startsTurn, type TranscriptEntry } from './sessionParser';
 
 /** Where a fork leaves the original: it holds all that comes before the record `before`. */
 export interface ForkPoint {
@@ -119,10 +119,11 @@ export interface PickedPoint {
   /** The conversation has it: Claude Code finds no point that a rewind cut. */
   stands: boolean;
   /**
-   * The original was compacted after it. 'kept': the compaction kept the record `at`, and Claude Code then gives a fork at
-   * it the summary and not what came before (docs/dev/claude-fork.md section 3).
+   * The original was compacted after it. 'full': a fork there has all that came before. 'since': it was compacted before
+   * the message as well, so the fork has that summary and all since. 'kept': the compaction kept the record `at`, and Claude
+   * Code then gives a fork at it the summary and not what came before (docs/dev/claude-fork.md section 3).
    */
-  compacted?: 'full' | 'kept';
+  compacted?: 'full' | 'since' | 'kept';
   /** The turn before the message has no ending by then, as for a message sent into a running turn. */
   half: boolean;
 }
@@ -130,7 +131,7 @@ export interface PickedPoint {
 /** One main-thread record, as far as openTurn looks at it. */
 interface Link {
   parent?: string;
-  /** Its own `parentUuid`; `parent` also crosses a compaction. */
+  /** By its own `parentUuid`; `parent` also crosses a compaction. Both step over `progress` records. */
   parentUuid?: string;
   starts: boolean;
   /** What it says of its turn when it is the last to say anything: nothing, still running, or over (or not clear). */
@@ -227,15 +228,22 @@ export function readOriginal(text: string, point?: ForkPoint): OriginalState {
   /** The record `point.before` has come. */
   let passed = false;
   let compacted: PickedPoint['compacted'];
+  let compactedBefore = false;
+  const chain = new ForkChain();
   for (const r of records(text)) {
     if (!r || typeof r !== 'object' || r.isSidechain || typeof r.uuid !== 'string') {
       continue;
     }
+    chain.add(r);
     if (point && !passed) {
-      passed = r.uuid === point.before && r.parentUuid === point.at;
+      passed = r.uuid === point.before && chain.at(r) === point.at;
     }
-    if (passed && r.subtype === 'compact_boundary' && !cut?.has(r.uuid)) {
-      compacted = compacted === 'kept' || compactionKept(r).has(point!.at) ? 'kept' : 'full';
+    if (r.subtype === 'compact_boundary' && !cut?.has(r.uuid)) {
+      if (passed) {
+        compacted = compacted === 'kept' || chain.kept(r)(point!.at) ? 'kept' : compactedBefore ? 'since' : 'full';
+      } else {
+        compactedBefore = true;
+      }
     }
     // A rewind leaves a schedule and a goal as they are, so its records count for those.
     if (!passed && r.type === 'attachment' && r.attachment?.type === 'goal_status') {
@@ -255,14 +263,15 @@ export function readOriginal(text: string, point?: ForkPoint): OriginalState {
         }
       }
     }
-    if (cut?.has(r.uuid) || !['user', 'assistant', 'attachment', 'system'].includes(r.type)) {
+    if (cut?.has(r.uuid) || !LINKED_TYPES.has(r.type)) {
       continue;
     }
     const starts = startsTurn(r) !== undefined;
     messages ||= starts || r.type === 'assistant';
+    const parentUuid = typeof r.parentUuid === 'string' && r.parentUuid ? chain.past(r.parentUuid) : undefined;
     links.set(r.uuid, {
-      parent: chainParent(r),
-      ...(typeof r.parentUuid === 'string' && r.parentUuid ? { parentUuid: r.parentUuid } : {}),
+      parent: chain.past(chainParent(r)),
+      ...(parentUuid !== undefined ? { parentUuid } : {}),
       starts,
       turn: turnState(r),
       ends: r.type === 'assistant' && typeof r.message?.stop_reason === 'string' && !GOES_ON.has(r.message.stop_reason),
@@ -501,13 +510,14 @@ export const FORK_REWIND_NOTICE = 'Rewind works here once the fork has started.'
  * What the tab says while the fork has not started. `picked`: it is to start before a message that was picked, with
  * `half` and `compacted` as in PickedPoint, and `missing` of that message's images not back in the box.
  */
-export function forkNotice(is: { leavesOut?: boolean; background?: boolean; loop?: boolean; goal?: boolean; picked?: boolean; half?: boolean; compacted?: boolean; missing?: number }): string {
+export function forkNotice(is: { leavesOut?: boolean; background?: boolean; loop?: boolean; goal?: boolean; picked?: boolean; half?: boolean; compacted?: PickedPoint['compacted']; missing?: number }): string {
   return [
     is.picked
       ? 'This fork has not started. Your first message starts it as a new session with the conversation above, up to the message you picked, which is in the box to edit and send. The original does not change. Files stay as they are now, not as they were at that message, and both sessions work on them.'
       : 'This fork has not started. Your first message starts it as a new session with the conversation above. The original does not change. Both sessions work on the same files.',
     ...(is.half ? ['The turn before that message had not finished, so the fork has it only up to there.'] : []),
-    ...(is.compacted ? ['The fork has the full conversation from before the original was compacted, not the summary.'] : []),
+    ...(is.compacted === 'full' ? ['The fork has the full conversation from before the original was compacted, not the summary.'] : []),
+    ...(is.compacted === 'since' ? ['The fork has the conversation from before the original was last compacted: the summary of the compaction before the message, and all that came after it.'] : []),
     ...(is.missing ? [`${is.missing} of its images could not be put back.`] : []),
     ...(is.leavesOut ? ['Claude is still replying in the original. That turn is not part of the fork.'] : []),
     ...(is.background ? ["The original's background work stays with the original."] : []),

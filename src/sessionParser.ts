@@ -281,7 +281,7 @@ export interface TranscriptEntry {
    * On a user prompt in the main log (Claude Code only) with something said before it: where a fork that leaves the
    * session just before it does so (Fork from here, SA-739). `before` is the uuid of its own record, which for a prompt
    * folded in mid-turn is not `uuid`, and `at` that of the record before it. `compacted`: a compaction right after the
-   * prompt kept that record, and a fork at it would get the summary (compactionKept).
+   * prompt kept that record, and a fork at it would get the summary (ForkChain.kept).
    */
   forkAt?: { before: string; at: string; compacted?: true };
   /**
@@ -1986,14 +1986,60 @@ export const chainParent = (r: any): string | undefined => {
   return r.parentUuid == null && typeof r.logicalParentUuid === 'string' && r.logicalParentUuid ? r.logicalParentUuid : undefined;
 };
 
+/** The records Claude Code has a conversation of once it has read a log; it reads over the others (seen on 2.1.357). */
+export const LINKED_TYPES: ReadonlySet<unknown> = new Set(['user', 'assistant', 'attachment', 'system']);
+
 /**
- * The records from before a compact boundary that the compaction kept beside its summary. Claude Code 2.1.357 then has them
- * after the summary, so a fork at one of them gets the summary and not the conversation before (docs/dev/claude-fork.md).
+ * Where a fork can leave a session, for the parser and for the check before a start (readOriginal), which have to agree.
+ * Give it each main-thread record that has a uuid, in the log's order (docs/dev/claude-fork.md section 3).
  */
-export const compactionKept = (boundary: any): ReadonlySet<string> => {
-  const kept = boundary?.compactMetadata?.preservedMessages;
-  return new Set([kept?.uuids, kept?.allUuids].flatMap((ids) => (Array.isArray(ids) ? ids.filter((id) => typeof id === 'string') : [])));
-};
+export class ForkChain {
+  private readonly seen = new Map<string, { type: unknown; parent?: string }>();
+
+  add(r: any): void {
+    this.seen.set(r.uuid, { type: r.type, ...(typeof r.parentUuid === 'string' && r.parentUuid ? { parent: r.parentUuid } : {}) });
+  }
+
+  /** `id`, or what it follows on from when it is a `progress` record: Claude Code ties what comes after one to that. */
+  past(id: string | undefined): string | undefined {
+    const been = new Set<string>();
+    while (id !== undefined && this.seen.get(id)?.type === 'progress') {
+      if (been.has(id)) {
+        return undefined;
+      }
+      been.add(id);
+      id = this.seen.get(id)!.parent;
+    }
+    return id;
+  }
+
+  /** The record to name for a fork that leaves the session just before `r`; none when Claude Code would not find one. */
+  at(r: any): string | undefined {
+    const id = this.past(typeof r.parentUuid === 'string' && r.parentUuid ? r.parentUuid : undefined);
+    return id !== undefined && LINKED_TYPES.has(this.seen.get(id)?.type) ? id : undefined;
+  }
+
+  /**
+   * Whether a compaction kept a record from before its boundary beside its summary. Claude Code then has it after the
+   * summary, so a fork at it gets the summary and not the conversation before. Older boundaries name only the first and
+   * the last record kept. When the way between those two is not in the log, any record may be one of them.
+   */
+  kept(boundary: any): (id: string) => boolean {
+    const { preservedMessages: messages, preservedSegment: segment } = boundary?.compactMetadata ?? {};
+    const lists = [messages?.uuids, messages?.allUuids].filter(Array.isArray);
+    const ids = new Set<unknown>(lists.flat());
+    if (lists.length || !segment || typeof segment !== 'object') {
+      return (id) => ids.has(id);
+    }
+    for (let id = segment.tailUuid; !ids.has(id) && this.seen.has(id); id = this.seen.get(id)!.parent) {
+      ids.add(id);
+      if (id === segment.headUuid) {
+        return (one) => ids.has(one);
+      }
+    }
+    return () => true;
+  }
+}
 
 /**
  * How a main-thread record starts a turn, for the file checkpoint a mid-turn message can go back to (SA-418): 'prompt'
@@ -2367,9 +2413,12 @@ function buildTranscript(text: string, options: TranscriptOptions, index?: Rewin
   const turnPrompts = new Map<string, string | undefined>();
   /** The main-log records with something said on the way to them, themselves included: a prompt or a reply (SA-739). */
   const talked = new Set<string>();
+  const forkChain = new ForkChain();
   /** Where a fork that leaves the session just before the record does so; none with nothing before it to fork. */
-  const forkAt = (r: any): TranscriptEntry['forkAt'] =>
-    !options.sidechain && typeof r.uuid === 'string' && talked.has(r.parentUuid) ? { before: r.uuid, at: r.parentUuid } : undefined;
+  const forkAt = (r: any): TranscriptEntry['forkAt'] => {
+    const at = options.sidechain || typeof r.uuid !== 'string' ? undefined : forkChain.at(r);
+    return at !== undefined && talked.has(at) ? { before: r.uuid, at } : undefined;
+  };
   /** Rewound-away records at or after a cut prompt: their turn is not shown, so their cost goes to no shown prompt. */
   const cutTurns = new Set<string>();
   /** The entries of prompts queued mid-turn, so a user record repeating one shows once. */
@@ -2498,6 +2547,7 @@ function buildTranscript(text: string, options: TranscriptOptions, index?: Rewin
       pendingCommand = undefined;
     }
     if (!options.sidechain && typeof r.uuid === 'string') {
+      forkChain.add(r);
       const starts = startsTurn(r);
       const parent = chainParent(r);
       turnPrompts.set(r.uuid, starts === 'prompt' ? r.uuid : starts || !parent ? undefined : turnPrompts.get(parent));
@@ -2535,9 +2585,9 @@ function buildTranscript(text: string, options: TranscriptOptions, index?: Rewin
     }
 
     if (r.type === 'system' && r.subtype === 'compact_boundary') {
-      const kept = compactionKept(r);
+      const kept = forkChain.kept(r);
       for (const e of entries) {
-        if (e.forkAt && kept.has(e.forkAt.at)) {
+        if (e.forkAt && kept(e.forkAt.at)) {
           e.forkAt.compacted = true;
         }
       }

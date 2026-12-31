@@ -384,7 +384,7 @@ To try another direction from a point further back, hover one of your messages i
 - **Files stay as they are now**, not as they were at that message. To put files back as well, use [Rewind](#rewind-to-an-earlier-prompt), which changes the session itself.
 - **It works while Claude is replying**, also where Rewind is greyed out, and with the session open in a terminal.
 - **On a message marked sent mid-turn**, the fork holds the turn it was sent in only up to there. The tab says so.
-- **On a message from before a compaction**, the fork has the full conversation from then, not the summary. If Claude Code compacted the conversation by itself right after the message, the button is greyed out, since a fork there would only get the summary.
+- **On a message from before a compaction**, the fork has the full conversation from then, not the summary. If there was an earlier compaction before the message, the fork has that one's summary and everything since. If Claude Code compacted the conversation by itself right after the message, the button is greyed out, since a fork there would only get the summary.
 - **Your first message has no such button**, as there is nothing before it, and neither do slash commands.
 - **Mode, model and effort** are the original's newest, not those from back then.
 - **The tab doesn't follow the original.** If you rewind the original to before that point before you send, the fork can't start any more. Your message stays in the box, and the tab says why.

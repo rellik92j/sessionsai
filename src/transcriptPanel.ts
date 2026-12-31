@@ -5634,7 +5634,7 @@ export class TranscriptPanels {
                   goal: extent.state.goal,
                   picked: !!fork.fork.point,
                   half: extent.state.point?.half,
-                  compacted: !!extent.state.point?.compacted,
+                  compacted: extent.state.point?.compacted,
                   missing: fork.missing,
                 });
           fork.readAfter = Date.now() + Math.max(FORK_READ_PAUSE_MS, FORK_READ_PAUSE_TIMES * (Date.now() - began));
