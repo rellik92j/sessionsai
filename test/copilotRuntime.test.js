@@ -3222,7 +3222,7 @@ test('ending the chat ends no command whose process id was free meanwhile: it ma
     const killed = [];
     const told = [];
     const gone = new Set();
-    const options = { killTrees: async (pids) => void killed.push(...pids), isRunning: (pid) => !gone.has(pid), onLeftRunning: (t) => told.push(t) };
+    const options = { killTrees: async (pids) => void killed.push(...pids), isRunning: (pid) => !gone.has(pid), onLeft: (t) => told.push(t) };
     const { chat, child, fire } = await answered([server, other, shellTask('0', 'npm run build')], options, cancels);
     fire(DETACHED_LOOK_MS);
     // Its process ends, and another program has the id by the next look but one; Copilot CLI still lists it as running.
@@ -3244,7 +3244,7 @@ test('a detached command never looked at is not ended by its id; one started dur
   const run = async (hears) => {
     const killed = [];
     const told = [];
-    const made = await answered([], { killTrees: async (pids) => void killed.push(...pids), onLeftRunning: (t) => told.push(t) }, cancels);
+    const made = await answered([], { killTrees: async (pids) => void killed.push(...pids), onLeft: (t) => told.push(t) }, cancels);
     made.chat.send('two');
     await settle();
     made.child.event(userRecord('u2', 'two'));
@@ -3269,7 +3269,7 @@ test('a detached command never looked at is not ended by its id; one started dur
 
 test('commands that could not be ended in time as the chat ended are named too', async () => {
   const told = [];
-  const { chat, child, fire } = await answered([server, shellTask('0', 'npm run build')], { killTrees: () => new Promise(() => undefined), onLeftRunning: (t) => told.push(t) });
+  const { chat, child, fire } = await answered([server, shellTask('0', 'npm run build')], { killTrees: () => new Promise(() => undefined), onLeft: (t) => told.push(t) });
   void chat.end();
   await settle();
   fire(TASKS_STOP_MS);

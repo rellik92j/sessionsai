@@ -4008,7 +4008,7 @@ export class TranscriptPanels {
               launch: () => copilotLaunch(tab.session),
               spawn: spawnCopilot,
               killTrees: (pids) => killCommandTrees(pids),
-              onLeftRunning: (text) => this.leftRunning(tab.session, text),
+              onLeft: (text) => this.chatLeft(tab.session, text),
               // SA-395: one long-lived runtime process for the tab, or a process per message where it cannot be used.
               runtime: true,
             })
@@ -4903,10 +4903,10 @@ export class TranscriptPanels {
   }
 
   /**
-   * A Copilot CLI chat that has ended may have left something running: the session's tabs say so, and a message does too,
-   * since the tab may be closed, or go on to the terminal (Continue in terminal), whose own notice replaces it.
+   * A Copilot CLI chat that has ended may have left something running, or the session in Assisted for the terminal: the
+   * session's tabs say so, and a message does too, since the tab may be closed, or go on to the terminal (Continue in terminal), whose own notice replaces it.
    */
-  private leftRunning(session: SessionInfo, text: string): void {
+  private chatLeft(session: SessionInfo, text: string): void {
     if (this.windowClosing) {
       return;
     }
@@ -5001,6 +5001,12 @@ export class TranscriptPanels {
       this.tabs().some((t) => !t.run && sessionKey(t.session) === key && !!t.chat?.active) ||
       [...this.closing.values()].some((c) => c.key === key)
     );
+  }
+
+  /** A chat with the session, its process gone, has yet to say that the terminal finds the session in Assisted. */
+  chatLeftInAssisted(session: SessionInfo): boolean {
+    const key = sessionKey(session);
+    return this.tabs().some((t) => !t.run && sessionKey(t.session) === key && t.chat instanceof CopilotChat && t.chat.leftInAssisted);
   }
 
   /**

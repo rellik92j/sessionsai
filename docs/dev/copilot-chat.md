@@ -581,7 +581,9 @@ In a chat the runtime does nothing on the judge's word. It sends `permission.req
 - A session in Allow All in the terminal goes back to `manual` as well: something still running in the background could
   otherwise run unasked. The tab says so (`terminalModeLost`).
 - A session in Assisted in the terminal is left in it, and only cleared on leaving, so nothing is written.
-- When VS Code is killed the log keeps Assisted.
+- When VS Code is killed the log keeps Assisted. So it does when Copilot CLI dies, or has to be killed, before `manual` is
+  set. No process is started only to put it back: the next message does (`followModeButton`). Until then the chat says so once
+  another mode is picked or it has ended (`stillAssisted`, SA-895), and Continue in terminal or Resume ends such a chat first.
 
 **Where it can't be had:**
 
