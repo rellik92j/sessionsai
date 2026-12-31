@@ -52,7 +52,8 @@
 //   a client-composed turn asking to pass a message on "with SendMessage" (SA-279): a SendMessage call that puts the
 //                 message in that agent's inbox, checked before every other script
 //   anything else a slow reply: REPLY_LINES lines, one every LINE_MS; with "slowly" in the message, one every
-//                 SLOW_LINE_MS, for a scenario with many steps to take while it runs
+//                 SLOW_LINE_MS, for a scenario with many steps to take while it runs; with "quick reply", one every
+//                 QUICK_LINE_MS, for a scenario that only waits for the turn to end (SA-799)
 //   "limits"      a slow reply that also sends a rate_limit_event (doc section 11) before its result: 42% of the
 //                 5-hour window in the first such turn, 86% in later ones, and 12% of the weekly window
 // A get_usage control request is answered with the figures the last rate_limit_event gave (none before one), as a
@@ -63,7 +64,8 @@
 // Started with no --resume and --no-session-persistence ("Check now"), it only answers initialize (with the login's
 // account) and get_usage; see below. Started so without --setting-sources (the `/` menu's probe, SA-187), it only
 // answers initialize with the commands below. Started so with `--setting-sources user` (the chat bar's defaults probe,
-// SA-266), it only answers get_settings, with the model and the model's own default effort.
+// SA-266) in a folder other than Check now's own `sessionsai-usage-*`, it only answers get_settings, with the model and
+// the model's own default effort.
 // In a chat, get_settings says that it took the `--settings` file, or, for one with `language: "e2e-refused"`, that it
 // refused it for that key (SA-622). Noted as `settings-asked`, with `refused`.
 // A remote_control control request turns Remote Control on or off (docs/dev/claude-stream-json.md section 10), with a
@@ -71,6 +73,11 @@
 // `--model` and the set_model control request pick the model init and the assistant records report: an alias resolves
 // to claude-<alias>-stand-in, a name with "unknown" in it is refused, and with neither it is claude-stand-in.
 // A new session started with `--name` logs the name as its custom title before anything else (doc section 15a).
+// `--fork-session` with `--resume` makes the session a fork (docs/dev/claude-fork.md, SA-737): at its first message a new
+// log, under `--session-id` when given, gets the original's conversation, up to `--resume-session-at` when given, and the
+// original's log is left alone. An original or a point that is not there is an error result with no init and exit 1, and
+// an id that has a log is refused on stderr. Noted as `forked` or `fork-refused`.
+// A plain `--resume` of a session that has no log is refused the same way (SA-809), noted as `resume-refused`.
 // With no --permission-mode, --model or --effort, the folder's `.claude/settings.json` decides each, if it sets one;
 // for the mode, `<CLAUDE_CONFIG_DIR>/settings.json` (the user's settings) decides next.
 // `--effort` and an apply_flag_settings control request with `effortLevel` set the level each assistant record logs as
@@ -122,6 +129,8 @@ const REPLY_LINES = 12;
 const LINE_MS = 450;
 // A "slowly" slow reply's pace: about 18 s in all, so a scenario's steps under a loaded machine end well inside it.
 const SLOW_LINE_MS = 1500;
+// A "quick reply" slow reply's pace: about 0.3 s in all.
+const QUICK_LINE_MS = 25;
 // Under the extension's 3 s grace for a process whose stdin has closed, after which it kills the process.
 const LINGER_MS = 2500;
 const MODEL = process.env.SESSIONSAI_E2E_MODEL || 'claude-stand-in';
@@ -149,7 +158,10 @@ const args = process.argv.slice(2);
 // process (New Session, Chat Here; docs/dev/claude-stream-json.md section 15): its id is made up now, and its log is
 // written only once the first message comes, before that turn's init names the session, as Claude Code does.
 const newSession = !args.includes('--resume') && !args.includes('--no-session-persistence');
-const sessionId = newSession ? randomUUID() : args[args.indexOf('--resume') + 1];
+const flag = (name) => (args.includes(name) ? args[args.indexOf(name) + 1] : undefined);
+/** The session this process forks. With the original's own id there is no fork: the turn goes to its log, as in Claude Code. */
+const forkOf = args.includes('--fork-session') && flag('--session-id') !== flag('--resume') ? flag('--resume') : undefined;
+const sessionId = newSession ? randomUUID() : forkOf ? (flag('--session-id') ?? randomUUID()) : args[args.indexOf('--resume') + 1];
 /** A settings file's object, or {} when it is missing or not one. */
 const readSettings = (file) => {
   try {
@@ -289,10 +301,10 @@ function note(event, extra = {}) {
 }
 
 /** The session's log: <CLAUDE_CONFIG_DIR>/projects/<any folder>/<id>.jsonl. */
-function findLog() {
+function findLog(id = sessionId) {
   const projects = path.join(process.env.CLAUDE_CONFIG_DIR ?? '', 'projects');
   for (const dir of existsSync(projects) ? readdirSync(projects) : []) {
-    const file = path.join(projects, dir, `${sessionId}.jsonl`);
+    const file = path.join(projects, dir, `${id}.jsonl`);
     if (existsSync(file)) {
       return file;
     }
@@ -304,7 +316,7 @@ function findLog() {
 // ask get_usage (docs/dev/claude-stream-json.md section 11). This mode answers that with fixed figures, 23% of the
 // 5-hour window and 64% of the weekly one, and exits when stdin closes. Its events carry no session id.
 // The `/` menu's probe (SA-187) starts it the same way, but in the session's own folder and without
-// `--setting-sources project`: it only answers `initialize`, with the same commands and details a chat's process lists,
+// `--setting-sources`: it only answers `initialize`, with the same commands and details a chat's process lists,
 // and writes nothing. Its events are `commands-probe-start` (args, cwd), `commands-probe-initialize` and
 // `commands-probe-exit`, with no session id. While <CLAUDE_CONFIG_DIR>/e2e-commands-probe-fail exists, it writes a line
 // to stderr and exits with code 1 before answering, as a Claude Code that cannot start does.
@@ -404,9 +416,9 @@ if (!args.includes('--resume') && args.includes('--no-session-persistence') && a
   await new Promise(() => {});
 }
 
-// The chat bar's defaults probe (SA-266) starts it as Check now does, but with `--setting-sources user` and every hook
-// off: it only answers get_settings, with an `applied` block in Claude Code's shape, the model `--model` resolves to
-// (else MODEL) and MODEL_DEFAULT_EFFORT, the model's own default, whatever the user's top-level effortLevel says, as
+// The chat bar's defaults probe (SA-266) starts it with `--setting-sources user` and every hook off, as Check
+// now does, so the folder tells them apart: `sessionsai-usage-*` is Check now's. The probe only answers get_settings,
+// with an `applied` block in Claude Code's shape, the model `--model` resolves to (else MODEL) and MODEL_DEFAULT_EFFORT, the model's own default, whatever the user's top-level effortLevel says, as
 // Claude Code does for a current model (SA-235). It writes nothing. Its events are `defaults-probe-start` (args, cwd),
 // `defaults-probe-asked` and `defaults-probe-exit`, with no session id. While <CLAUDE_CONFIG_DIR>/e2e-defaults-probe-fail
 // exists, it writes a line to stderr and exits with code 1 before answering, as a Claude Code that cannot start does.
@@ -415,7 +427,7 @@ if (!args.includes('--resume') && args.includes('--no-session-persistence') && a
 // Windows registry, the macOS plist, server-managed settings) and so wins first, as Claude Code's first-wins ranking
 // has it; else the sandbox's managed folder (SESSIONSAI_E2E_MANAGED_SETTINGS): its managed-settings.json, then each
 // managed-settings.d/*.json not starting with a dot, in name order, a later file's value replacing an earlier one's.
-if (!args.includes('--resume') && args.includes('--no-session-persistence') && args.includes('-p') && args[args.indexOf('--setting-sources') + 1] === 'user') {
+if (!args.includes('--resume') && args.includes('--no-session-persistence') && args.includes('-p') && args[args.indexOf('--setting-sources') + 1] === 'user' && !path.basename(process.cwd()).startsWith('sessionsai-usage-')) {
   const record = (event, extra = {}) => {
     if (eventsFile) appendFileSync(eventsFile, JSON.stringify({ t: Date.now(), pid: process.pid, event, ...extra }) + '\n');
   };
@@ -538,37 +550,26 @@ if (!args.includes('--resume') && args.includes('--no-session-persistence') && a
 
 /** A new session's log: <CLAUDE_CONFIG_DIR>/projects/<the folder, every other character a dash>/<id>.jsonl. */
 const newLog = () => path.join(process.env.CLAUDE_CONFIG_DIR ?? '', 'projects', process.cwd().replace(/[^a-zA-Z0-9]/g, '-'), `${sessionId}.jsonl`);
-const logFile = newSession ? newLog() : findLog();
-if (!sessionId || !args.includes('-p') || !logFile) {
-  process.stderr.write(`stand-in claude: no session ${sessionId} under CLAUDE_CONFIG_DIR, or not started with -p\n`);
+const logFile = newSession || forkOf ? newLog() : findLog();
+/** Says why it can't go on, as Claude Code does, on stderr and, `asResult`, as an error result with no init; then exits with 1. */
+async function refuse(event, why, asResult) {
+  note(event, { why });
+  if (asResult) {
+    const result = { type: 'result', subtype: 'error_during_execution', duration_ms: 0, is_error: true, num_turns: 0, stop_reason: null, session_id: sessionId, errors: [why], result_index: 0 };
+    await new Promise((r) => process.stdout.write(JSON.stringify(result) + '\n', r));
+  }
+  await new Promise((r) => process.stderr.write(`${why}\n`, r));
+  process.exit(1);
+}
+if (sessionId && args.includes('-p') && !logFile) await refuse('resume-refused', `No conversation found with session ID: ${sessionId}`, true);
+if (!sessionId || !args.includes('-p')) {
+  process.stderr.write('stand-in claude: no session id, or not started with -p\n');
   note('refused', { args });
   process.exit(1);
 }
 
-/** `--name` (Continue in New Session into Chat here, SA-353): the name a new session starts with. */
-const sessionName = newSession && args.includes('--name') ? args[args.indexOf('--name') + 1] : undefined;
-
-/**
- * A new session's log is created by its first message (ensureLog), as Claude Code creates it. Started with `--name`,
- * its first records are the name, as a custom-title and an agent-name, as Claude Code 2.1.339 writes them in print
- * mode (docs/dev/claude-stream-json.md section 15a). A later process resumes it with no `--name`, and writes none.
- */
-function ensureLog() {
-  if (newSession && !existsSync(logFile)) {
-    mkdirSync(path.dirname(logFile), { recursive: true });
-    if (sessionName) {
-      appendFileSync(logFile, JSON.stringify({ type: 'custom-title', customTitle: sessionName, sessionId }) + '\n');
-      appendFileSync(logFile, JSON.stringify({ type: 'agent-name', agentName: sessionName, sessionId }) + '\n');
-      note('named', { name: sessionName });
-    }
-    appendFileSync(logFile, JSON.stringify({ type: 'session-owner', sessionId }) + '\n');
-    note('log-created', { file: logFile });
-  }
-}
-
-let lastUuid = (() => {
-  if (!existsSync(logFile)) return null;
-  const lines = readFileSync(logFile, 'utf8').split('\n').filter((l) => l.trim());
+/** The uuid the conversation in these log lines goes on from. */
+function leafOf(lines) {
   for (let i = lines.length - 1; i >= 0; i--) {
     try {
       const r = JSON.parse(lines[i]);
@@ -580,7 +581,61 @@ let lastUuid = (() => {
     }
   }
   return null;
+}
+
+/** What a fork copies of the original: the records its conversation goes through, up to the point given, in the log's order. */
+const forkCopy = await (async () => {
+  if (!forkOf) return undefined;
+  if (findLog()) return refuse('fork-refused', `Error: Session ID ${sessionId} is already in use.`, false);
+  const original = findLog(forkOf);
+  if (!original) return refuse('fork-refused', `No conversation found with session ID: ${forkOf}`, true);
+  const lines = readFileSync(original, 'utf8').split('\n').filter((l) => l.trim());
+  const byId = new Map();
+  for (const line of lines) {
+    try {
+      const r = JSON.parse(line);
+      if (r.uuid && !r.isSidechain) byId.set(r.uuid, r);
+    } catch {
+      // A torn line: not copied.
+    }
+  }
+  const onChain = new Set();
+  for (let id = leafOf(lines); id && !onChain.has(id); id = byId.get(id)?.parentUuid ?? byId.get(id)?.logicalParentUuid) onChain.add(id);
+  const at = flag('--resume-session-at');
+  if (at !== undefined && !onChain.has(at)) return refuse('fork-refused', `No message found with message.uuid of: ${at}`, true);
+  for (let id = at === undefined ? undefined : leafOf(lines); id && id !== at; id = byId.get(id)?.parentUuid ?? byId.get(id)?.logicalParentUuid) onChain.delete(id);
+  return { at, records: [...byId.values()].filter((r) => onChain.has(r.uuid)).map((r) => ({ ...r, sessionId })) };
 })();
+
+/** `--name` (Continue in New Session into Chat here, SA-353): the name a new session or a fork starts with. */
+const sessionName = (newSession || forkOf) && args.includes('--name') ? args[args.indexOf('--name') + 1] : undefined;
+
+/**
+ * A new session's log is created by its first message (ensureLog), as Claude Code creates it. Started with `--name`,
+ * its first records are the name, as a custom-title and an agent-name, as Claude Code 2.1.339 writes them in print
+ * mode (docs/dev/claude-stream-json.md section 15a). A later process resumes it with no `--name`, and writes none.
+ */
+function ensureLog() {
+  if ((newSession || forkOf) && !existsSync(logFile)) {
+    mkdirSync(path.dirname(logFile), { recursive: true });
+    if (sessionName) {
+      appendFileSync(logFile, JSON.stringify({ type: 'custom-title', customTitle: sessionName, sessionId }) + '\n');
+      appendFileSync(logFile, JSON.stringify({ type: 'agent-name', agentName: sessionName, sessionId }) + '\n');
+      note('named', { name: sessionName });
+    }
+    appendFileSync(logFile, JSON.stringify({ type: 'session-owner', sessionId }) + '\n');
+    note('log-created', { file: logFile });
+    if (forkCopy) {
+      const { at, records } = forkCopy;
+      const lines = [{ type: 'derived-from', v: 1, sessionId, sessions: [{ type: 'claude_code_session', id: forkOf, via: 'fork' }] }, ...records];
+      appendFileSync(logFile, lines.map((r) => JSON.stringify(r) + '\n').join(''));
+      lastUuid = records.at(-1)?.uuid ?? null;
+      note('forked', { original: forkOf, ...(at === undefined ? {} : { at }), records: records.length });
+    }
+  }
+}
+
+let lastUuid = existsSync(logFile) ? leafOf(readFileSync(logFile, 'utf8').split('\n').filter((l) => l.trim())) : null;
 const cwd = process.cwd();
 
 // A session whose log says "no auto mode" plays a Claude Code that does not offer auto (an older version, or an account
@@ -1042,11 +1097,11 @@ function interrupted(started, messageId, partial) {
   note('turn-end', { how: 'interrupted' });
 }
 
-async function slowReply(started, n, limits = false, slowly = false, held = false) {
+async function slowReply(started, n, limits = false, slowly = false, held = false, quick = false) {
   const messageId = `msg_e2e_${n}a`;
   stream({ type: 'message_start', message: { id: messageId, role: 'assistant', model, content: [] } }, messageId);
   const lines = Array.from({ length: REPLY_LINES }, (_, i) => (i === REPLY_LINES - 1 ? `Line ${i + 1} of the stand-in reply. Done.` : `Line ${i + 1} of the stand-in reply.`));
-  const { text, cut } = await streamText(messageId, 0, lines, slowly ? SLOW_LINE_MS : LINE_MS, held ? HELD_LINES : 0);
+  const { text, cut } = await streamText(messageId, 0, lines, slowly ? SLOW_LINE_MS : quick ? QUICK_LINE_MS : LINE_MS, held ? HELD_LINES : 0);
   if (cut) {
     return interrupted(started, messageId, text);
   }
@@ -2367,7 +2422,7 @@ async function runTurn(text, blocks, composed = false) {
   } else if (/\bbackground shells\b/i.test(text)) {
     await backgroundShellsReply(started, n, /\bbackground shells that report\b/i.test(text));
   } else {
-    await slowReply(started, n, /limits/i.test(text), /\bslowly\b/i.test(text), /\buntil released\b/i.test(text));
+    await slowReply(started, n, /limits/i.test(text), /\bslowly\b/i.test(text), /\buntil released\b/i.test(text), /\bquick reply\b/i.test(text));
   }
   turn = undefined;
 }

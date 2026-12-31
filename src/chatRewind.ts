@@ -39,6 +39,8 @@ export interface RewindBackground {
   kept: number;
 }
 
+/** In a fork, when files would go back. */
+export const REWIND_FORK_FILES = "This session is a fork, and its files are shared with the original. The original's later changes to these files are undone too.";
 /** What the message box says when `/rewind` is typed in it (SA-330): Claude Code does not run it here. */
 export const REWIND_COMMAND_NOTICE = 'Use the Rewind button on a prompt to rewind here.';
 
@@ -107,6 +109,8 @@ const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? o
  * undefined when none did. Code Only is offered when files changed since that prompt, and says it undoes the whole
  * turn's changes and later turns' too. Conversation and Code never is: the conversation would go back to partway
  * through the turn and the files to its start, so Claude would remember edits that are gone (SA-418).
+ *
+ * `fork`: the session is a fork, whose checkpoints go back into the original (SA-737).
  */
 export function rewindConfirm(
   prompt: string,
@@ -114,6 +118,7 @@ export function rewindConfirm(
   folder: string | undefined,
   background: RewindBackground = { cutAgents: 0, cutShells: 0, kept: 0 },
   midTurn?: MidTurnRewind,
+  fork = false,
 ): { message: string; detail: string; buttons: string[]; stopThen?: string } {
   const quote = quoted(prompt);
   const lines: string[] = [];
@@ -161,6 +166,9 @@ export function rewindConfirm(
       '',
       dry?.canRewind ? 'Claude changed no files since this prompt.' : noCodeReason(dry?.error),
     );
+  }
+  if (fork && code) {
+    lines.push('', REWIND_FORK_FILES);
   }
   const buttons = !code ? [REWIND_CONVERSATION] : midTurn ? [REWIND_CONVERSATION, REWIND_CODE] : [REWIND_BOTH, REWIND_CONVERSATION, REWIND_CODE];
   const stopThen = background.cutShells > 0 ? buttons[0] : undefined;

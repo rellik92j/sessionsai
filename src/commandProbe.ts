@@ -5,6 +5,7 @@
 // window for one with a stored list (SA-193, decided in transcriptPanel.ts). No VS Code imports here, so it can be
 // unit-tested with plain Node.
 
+import { onText } from './childOutput';
 import type { ChatChild, Spawner } from './claudeChat';
 import { initializeLine } from './slashCommands';
 import { controlReply } from './usageCheck';
@@ -175,8 +176,8 @@ export class CommandsProber {
     };
     let buf = '';
     proc.stdin?.on('error', (err) => this.opts.log(`Commands probe stdin: ${err.message}`));
-    proc.stdout?.on('data', (chunk) => {
-      buf += String(chunk);
+    onText(proc.stdout, (text) => {
+      buf += text;
       let nl: number;
       while ((nl = buf.indexOf('\n')) >= 0) {
         const line = buf.slice(0, nl).trim();
@@ -190,8 +191,7 @@ export class CommandsProber {
         letGo();
       }
     });
-    proc.stderr?.on('data', (chunk) => {
-      const text = String(chunk);
+    onText(proc.stderr, (text) => {
       this.opts.log(`Commands probe stderr: ${text.trimEnd()}`);
       stderrTail.push(...text.split(/\r?\n/).filter((l) => l.trim()));
       stderrTail.splice(0, Math.max(0, stderrTail.length - 3));

@@ -356,7 +356,9 @@ You can change an item from its panel, and its status, priority, assignee and la
 - **Labels:** click a label, or **Labels…** / **Add label…**. Tick the labels the item should have, and tick **New label…** to type one. A label has at most 60 characters and no comma.
 - **Summary:** double-click it, or click the pencil beside it. **Enter** saves, **Escape** cancels.
 - **Description:** click **Edit** beside the Description section's title. You edit it as [formatted text or as Markdown](#editing-a-description). **Save** (or **Ctrl+Enter**) writes it, and **Cancel** leaves it as it was.
-- **Comment:** type in the box at the end of the Comments section and click **Comment as user** (or press **Ctrl+Enter**). A comment can't be edited or removed afterwards, by you or by an agent.
+- **Comment:** type in the box at the end of the Comments section and click **Comment as user** (or press **Ctrl+Enter**). A comment can't be edited or removed afterwards, by you or by an agent. While it is being added, the box is locked and says so, also when you switch to another tab and back. If it can't be added, your text stays in the box.
+
+Text you haven't saved or sent [is kept](#text-you-havent-saved-or-sent) when you close the tab.
 
 If the vault refuses a change, the panel shows the vault's reason.
 
@@ -386,6 +388,18 @@ A description is Markdown in the item's file, and there are two editors for it. 
 **The Markdown editor** has the text itself, with a preview under it.
 
 Some descriptions only open as Markdown, because the formatted editor would change them or can't show them: those with a nested list, a table or a horizontal rule, for example. The panel then names the first line that is in the way. Change it, and **Formatted** opens the text.
+
+### Text you haven't saved or sent
+
+A summary, description or comment you were typing is still there when you close the item's tab or reload the window, and open the item again. It shows only for that item in that vault, not for an item with the same key in another vault.
+
+- **Where it is kept:** on this computer, in VS Code's storage for SessionsAI. It isn't written to the vault or to Git, so agents can't see it there.
+- **How long:** until you save or send it, or throw it away. To throw it away, click **Cancel** under the summary or description, or empty the comment box.
+- **If the item changed meanwhile:** your text comes back all the same, with the description or summary treated as [any other draft](#when-an-agent-changes-the-item-at-the-same-time). **Save** asks before it overwrites newer text.
+- **If the item was deleted:** its text is kept, but you can't see it unless the item comes back.
+- **If you close the tab while a comment is being added:** it is still added, once. Open the item again and the box says so until it is done. If the window was reloaded meanwhile, SessionsAI may not know whether the comment was added. It then says so and keeps your text, so look at the comments before you send it again.
+- **If you close the tab, or switch to another, while a summary or description is being saved:** it is still saved. When you come back the editor is closed, or still open with what you typed after **Save**. If the save failed, your text is there with the reason.
+- **With the same item open in two windows:** the text you typed last is the one kept.
 
 ### When an agent changes the item at the same time
 

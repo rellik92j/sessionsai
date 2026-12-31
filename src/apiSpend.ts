@@ -5,6 +5,7 @@
 // Code's own figure is used when it reports one. No VS Code imports here, so it can be unit-tested with plain Node.
 
 import type { StoredBilling } from './loginBilling';
+import { countedOnce } from './repeatedRequests';
 import { SessionInfo } from './sessionParser';
 import { utcMonthKey, utcMonthStart } from './usage';
 import { monthReset } from './usageLimits';
@@ -29,11 +30,12 @@ export interface SpendView {
   pct?: number;
   /** Claude Code sessions with any cost this month (`local` only). */
   sessions?: number;
-  /** When the month started: 00:00 UTC on the 1st, ms since epoch. */
+  /** When the figure's month started: 00:00 UTC on the 1st, ms since epoch. */
   from: number;
   /**
    * When the figure goes back to 0: 00:00 UTC on the 1st of the next month, or for Claude Code's figure the reset a
-   * rate_limit_event reported, when one did (monthReset).
+   * rate_limit_event reported, when one did (monthReset). Claude Code's figure is of the month it was read in, so this
+   * may have passed: the page then shows it as reset, not as the new month's (SA-775).
    */
   resetsAt: number;
   /** How the login is billed, when a check or a chat has said: through the API, or a plan billed by usage. */
@@ -48,18 +50,20 @@ export interface SpendView {
  * The cost of every Claude Code session in `now`'s month, in UTC (each session's `usage.monthly`, which is by UTC
  * month): a session started last month counts only what it spent this month, split at the request. So for someone in
  * UTC-7 a request at 6 PM on the 31st counts in the next month, as the account's own figure does. Sessions of other
- * tools, which are not billed to the account, are left out. A session with no usage, and a figure that is not a finite
+ * tools, which are not billed to the account, are left out. A request that a fork's log repeats counts once, in the
+ * original (repeatedRequests.ts), so a fork that made none of its own this month is not one of the sessions. A session with no usage, and a figure that is not a finite
  * number, are skipped.
  */
 export function monthSpend(sessions: readonly SessionInfo[], now = Date.now()): { usd: number; sessions: number; from: number; resetsAt: number } {
   const month = utcMonthKey(now);
+  const once = countedOnce(sessions);
   let usd = 0;
   let count = 0;
   for (const s of sessions) {
     if (s.source !== 'claude') {
       continue;
     }
-    const c = s.usage?.monthly?.[month];
+    const c = (once.get(s) ?? s.usage)?.monthly?.[month];
     if (typeof c === 'number' && Number.isFinite(c) && c > 0) {
       usd += c;
       count++;
@@ -78,14 +82,15 @@ export function spendLimit(v: unknown): number | undefined {
  * its limit, if it reports one; the setting is not used. Otherwise this month's local sum, against the setting's
  * limit when one is set. `billing` is what was learned, if anything: a limit set before any
  * check has said is shown against the local sum with no kind. `overageResetsAt` is the reset a rate_limit_event last
- * reported for paid usage, which Claude Code's figure takes when it fits (monthReset). The local sum always runs to
- * 00:00 UTC on the 1st, the boundary it is split at.
+ * reported for paid usage, which Claude Code's figure takes when it fits (monthReset). That figure's month is the one it
+ * was read in (`billing.at`), which may be over by `now`. The local sum always runs to 00:00 UTC on the 1st, the boundary
+ * it is split at.
  */
 export function spendView(sessions: readonly SessionInfo[], limit: unknown, billing?: StoredBilling, now = Date.now(), overageResetsAt?: number): SpendView {
   const setting = spendLimit(limit);
   const who = billing && billing.billing !== 'plan' ? { billing: billing.billing, ...(billing.kind ? { kind: billing.kind } : {}) } : {};
   const reported = billing?.billing === 'usage' ? billing.reported : undefined;
-  if (reported) {
+  if (billing && reported) {
     // Claude Code's figure stands on its own: the setting, which is for a local sum, is not mixed in.
     return {
       source: 'claude',
@@ -94,8 +99,8 @@ export function spendView(sessions: readonly SessionInfo[], limit: unknown, bill
       ...(reported.limit !== undefined ? { limit: reported.limit, limitFrom: 'claude' as const } : {}),
       ...(reported.limit !== undefined && reported.pct !== undefined ? { pct: reported.pct } : {}),
       // A monthly figure, starting again at 00:00 UTC on the 1st unless the API said otherwise (doc section 11).
-      from: utcMonthStart(now),
-      resetsAt: monthReset(now, overageResetsAt),
+      from: utcMonthStart(billing.at),
+      resetsAt: monthReset(billing.at, overageResetsAt),
       ...who,
       ...(reported.note ? { note: reported.note } : {}),
     };

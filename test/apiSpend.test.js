@@ -143,3 +143,20 @@ test("Claude Code's figure resets when a rate_limit_event said the overage does;
   // The local sum is split at 00:00 UTC, so it resets there whatever was reported.
   assert.equal(spendView(sessions, 0, seat(), NOW, reported).resetsAt, NOVEMBER.resetsAt);
 });
+
+test("Claude Code's figure from last month is last month's: its reset has passed until it is read again (SA-775)", () => {
+  const read = Date.parse('2026-12-31T23:50:00Z');
+  const january = Date.UTC(2027, 0, 1);
+  const now = january + 5 * 60_000;
+  const seat = (at) => ({ billing: 'usage', kind: 'Claude Enterprise, billed by usage', at, reported: { used: 40, currency: 'USD', limit: 100 } });
+  const span = (v) => [v.from, v.resetsAt];
+  // Before the month ends, and five minutes after: the same span, whose end has now passed.
+  assert.deepEqual(span(spendView([], 0, seat(read), read)), [Date.UTC(2026, 11, 1), january]);
+  assert.deepEqual(span(spendView([], 0, seat(read), now)), [Date.UTC(2026, 11, 1), january]);
+  // The new month's reset, reported by an event since, is not this figure's.
+  assert.equal(spendView([], 0, seat(read), now, Date.UTC(2027, 1, 1)).resetsAt, january);
+  // Read again in January, even at the same amount: January's.
+  assert.deepEqual(span(spendView([], 0, seat(now), now)), [january, Date.UTC(2027, 1, 1)]);
+  // The local sum is worked out for the month it is, whenever the billing was learned.
+  assert.deepEqual(span(spendView([], 0, { billing: 'api', at: read }, now)), [january, Date.UTC(2027, 1, 1)]);
+});

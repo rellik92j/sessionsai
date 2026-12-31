@@ -5,7 +5,7 @@
 import { promises as fs } from 'fs';
 import { DIFF_TOOLS, proposedContent } from './proposedEdit';
 import { LogRecordRef, originalFileOf, PatchHunk, patchHunks, TranscriptEntry, TranscriptPart } from './sessionParser';
-import { fileAccess, filePathOf } from './tools';
+import { changedFilesOf, filePathOf } from './tools';
 
 type ToolPart = Extract<TranscriptPart, { kind: 'tool_use' }>;
 
@@ -113,11 +113,8 @@ export function firstChangeOf(entries: readonly TranscriptEntry[], path: string)
       continue;
     }
     for (const p of e.parts) {
-      if (p.kind === 'tool_use' && !p.result?.isError) {
-        const access = fileAccess(p.name, p.args);
-        if (access && access !== 'read' && filePathOf(p.args) === path) {
-          return p;
-        }
+      if (p.kind === 'tool_use' && changedFilesOf(p).includes(path)) {
+        return p;
       }
     }
   }
@@ -309,16 +306,12 @@ export function changesByFile(entries: readonly TranscriptEntry[]): Map<string, 
       continue;
     }
     for (const p of e.parts) {
-      if (p.kind === 'tool_use' && !p.result?.isError) {
-        const access = fileAccess(p.name, p.args);
-        const file = access && access !== 'read' ? filePathOf(p.args) : undefined;
-        if (file) {
-          const list = out.get(file);
-          if (list) {
-            list.push(p);
-          } else {
-            out.set(file, [p]);
-          }
+      for (const file of p.kind === 'tool_use' ? changedFilesOf(p) : []) {
+        const list = out.get(file);
+        if (list) {
+          list.push(p as ToolPart);
+        } else {
+          out.set(file, [p as ToolPart]);
         }
       }
     }

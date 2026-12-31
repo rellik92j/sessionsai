@@ -458,13 +458,24 @@ async function sidebarPlus(ctx) {
 /** The session's transcript tab. A terminal the session was resumed in has a tab with the title in it too, so not that. */
 const transcriptTab = (ctx) => ctx.page.locator('.tabs-container .tab', { hasText: ctx.title }).filter({ hasNotText: 'Claude Code' });
 
-/** Changes one user setting in the sandbox's settings.json (VS Code picks it up from disk). */
-async function setSetting(ctx, key, value) {
+/**
+ * Changes one user setting (undefined removes it), `claudeSessions.*` or `terminal.integrated.env.*`, in the sandbox's
+ * settings.json, and returns once VS Code has read it from there: the Claude Code stub reports both as VS Code sees them.
+ */
+export async function setSetting(ctx, key, value) {
+  const own = key.startsWith('claudeSessions.');
+  assert(own || key.startsWith('terminal.integrated.env.'), `the Claude Code stub does not report ${key}, so nothing says when VS Code has read it`);
+  const name = own ? key.slice('claudeSessions.'.length) : key;
+  const seen = () => events(ctx.s).filter((e) => e.event === (own ? 'settings' : 'terminal-env'));
+  const holds = (e) => JSON.stringify(e.values[name]) === JSON.stringify(value);
+  await waitFor('the Claude Code stub to report the settings', () => seen().length, 20_000);
+  if (holds(seen().at(-1))) return;
+  const since = seen().at(-1).i;
   const file = path.join(ctx.s.userData, 'User', 'settings.json');
   const settings = JSON.parse(readFileSync(file, 'utf8'));
   settings[key] = value;
   writeFileSync(file, JSON.stringify(settings, null, 2));
-  await sleep(1_500);
+  await waitFor(`VS Code to pick up ${key} = ${JSON.stringify(value)}`, () => seen().some((e) => e.i > since && holds(e)), 10_000);
 }
 
 /** Types `text` in the message box and picks a route in its ⌃ menu: a target, and optionally "same" or "handoff". */

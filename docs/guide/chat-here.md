@@ -91,6 +91,8 @@ A line above the message box says what the chat is doing, such as **Claude is wo
 
 If Claude is still replying when you end the chat or close the tab, the reply is not cut off: it finishes and is saved to the session, and then the process exits. Messages still queued come back to the message box instead of being sent. Until then the tab shows the reply finishing, and **Stop** still interrupts it. If you closed the tab, opening the session's transcript again shows the same finishing reply, with **Stop**. A message you sent just before the process ended comes back to the message box too if Claude Code hadn't begun on it.
 
+If Claude Code can't resume the session, because its log was deleted or moved while the tab was open, say, the tab shows Claude Code's reason, and your message and any queued behind it come back to the message box. If the log is gone for good, carry on in a new session.
+
 A message you send meanwhile isn't lost or refused. It shows below the transcript with a **waits for the previous reply to finish** pill, the Send button reads **Queue**, and once the reply is saved and the old process has exited, the message starts a new chat. If that new chat can't start (the session is open in a terminal now, say), the message returns to the box. **Resume**, **Open in Claude Code Chat** or sending to the CLI also put waiting messages back in the box, so they don't take the session straight back.
 
 Closing the tab sends nothing. Closing the window gives a running reply a moment to finish, then interrupts it.
@@ -360,6 +362,21 @@ Nothing runs until you send the first message. That message starts Copilot CLI i
 
 If Copilot CLI refuses the first message before taking it (a model your account doesn't have, say), the message goes back to the box and the tab stays a new session, so your next message starts afresh. If Copilot CLI can't be started at all (not installed, say), the tab says why when you send, and your message goes back to the box. The `claudeSessions.copilotCommand` setting says which `copilot` to run.
 
+### Fork a session
+
+**Fork Session** copies a Claude Code session into a new one that carries on by itself, so you can try another direction and keep the original as it is. It's in a card's right-click menu, and in the ⌄ next to **Continue in new session** in a transcript.
+
+A new tab opens with the conversation so far, marked **Not started**, and a **Forked from** label that opens the original. Nothing runs yet, so closing the tab leaves nothing behind. Your first message starts the fork, in the original's folder and with everything above it in Claude's memory. The tab then becomes the new session's own, named "Fork: " and the original's title.
+
+- **Until your first message the tab follows the original.** If you go on chatting there, the new turns show in the fork's tab a moment later, and the fork starts with them.
+- **While Claude is replying in the original**, the turn it is on is left out of the fork, and the tab says so. If that is the session's first turn, there is nothing to fork yet, and no tab opens.
+- **The original can stay open**, here or in a terminal. A fork is a session of its own, so the two don't get in each other's way, but both work on the same files.
+- **Mode, model and effort** start as they would if you went on in the original (see [Where the pickers start](#where-the-pickers-start)), or as you picked them in its tab. You can change them before the first message.
+- **Background work stays with the original.** A repeating `/loop` or a `/goal` that is still set can carry on in the fork as well. The tab tells you when the original has one.
+- **If the fork can't start**, your message goes back to the box and the tab says why.
+
+[Rewind](#rewind-to-an-earlier-prompt) works in a fork once it has started, also to a prompt from before the fork. If you put files back there, the original's later changes to those files are undone too, and the dialog says so.
+
 ### Continue a session in a new tab here
 
 To carry a session from any tool (Claude Code, Copilot CLI or VS Code Chat) over to a fresh Claude Code session in a tab like this, pick **Chat here** in **Continue in New Session with Tool or Model…** (a card's right-click menu, or the ⌄ next to **Continue in new session** in a transcript), or **New Chat here session** in the ⌃ menu next to **Send**. The new tab opens in the session's folder and is sent a handoff of where the session left off at once, so the session starts straight away: Claude summarizes and waits, or carries on with the message you typed. As with any send to another tool, the old transcript tab then closes unless you turned `claudeSessions.closeTranscriptOnResume` off. See [In another tool, or with another model](continuing-sessions.md#in-another-tool-or-with-another-model).
@@ -476,6 +493,20 @@ The permission button in the message box picks what Copilot may do, and whether 
 
 Only **Ask me** shows cards. In the other three, a tool call the mode does not allow is declined, with a note in the tab naming the mode that would let it run, and Copilot carries on without it. A change applies at once, to the next tool call, even while Copilot is replying. Cards that are waiting when you pick another mode are answered by that mode.
 
+The button also decides for a session that runs with Allow All or Assisted permissions in the terminal. The tab says so once, and the terminal keeps its own setting. If Copilot CLI doesn't switch the session to the button's setting, your message isn't sent: it goes back in the box, and the tab says what to do.
+
+What you had Copilot CLI remember in the terminal counts in every mode here, **Read only** included. That is what you answered with "don't ask again … in this repo", and the paths and folders you let it use for the session. For file edits, the answer for the repo covers the session's folder and your computer's Temp folder, not files elsewhere. `/reset-allowed-tools` in the terminal clears the approvals saved for the repo.
+
+**Copilot CLI's sandbox** is on in Chat here when it's on in your Copilot CLI settings, which `/sandbox enable` in the terminal does, with the same rules. The tab says so once.
+
+- **When a change counts:** from your next message, and the tab tells you when the sandbox goes on or off. If Copilot can change your Copilot CLI settings file from inside the sandbox, as in a chat on your home folder, turning the sandbox off or changing its rules counts only once you end the chat and start it again. The tab says that too.
+- **Leaving the sandbox:** Copilot can ask to run something outside it. With **Ask me** you get a card that says so, for that one call. The other three decline it, with a note in the tab. **Allow for this session** and what you had Copilot CLI remember never cover it.
+- **Commands that go on running by themselves,** such as a dev server Copilot starts detached, can only run outside the sandbox, so they need your approval each time.
+- **MCP servers** run in the sandbox too, unless you turned that off in Copilot CLI. The [agent vault](agent-vault.md) server that SessionsAI gives a session can't start in there, so the chat has no vault tools. With `"sandboxMcpServers": false` under `sandbox` in your Copilot CLI settings it works, but then all your MCP servers run outside the sandbox.
+- **If the setting can't be read,** or Copilot CLI doesn't apply it, your message isn't sent: it goes back in the box, and the tab says what to do.
+- **If your computer can't run the sandbox,** commands fail, and the tab says why. `/sandbox disable` in the terminal turns it off.
+- **On for one terminal session only** (`--sandbox`, `/sandbox enable session`): Copilot CLI doesn't save that, so Chat here can't see it.
+
 A card shows what Copilot wants to do: the whole command, or the file with its change. It works as a [Claude Code card](#permission-cards) does:
 
 - **Allow** lets it run this once.
@@ -509,6 +540,8 @@ Which levels a model takes depends on the model, and **Auto** takes none. While 
 
 ### What it needs
 
-Chat here runs `copilot` (`copilot.exe` on Windows) from the PATH, or `claudeSessions.copilotCommand`. An npm `.cmd` shim is run through cmd.exe, which is safe here because the message is not on its command line.
+Chat here runs `copilot` (`copilot.exe` on Windows) from the PATH, or `claudeSessions.copilotCommand`. When npm installed Copilot CLI on Windows, `copilot` is a script, `copilot.cmd`: SessionsAI starts the program it names directly, here and in **Continue in terminal**. If your `terminal.integrated.env.windows` setting has a `PATH`, **Continue in terminal** runs the script instead, so that it finds the Node.js your terminals use. Any other `.cmd` or `.bat`, such as pnpm's, Volta's or one of your own, runs through cmd.exe. That is safe here because your message is not on its command line.
+
+Through a script that runs in cmd.exe, a command that Copilot runs in cmd.exe needs `.\` before the name of a script in the current folder: `.\build` rather than `build`. To avoid that, set `claudeSessions.copilotCommand` to the full path of `copilot.exe`.
 
 The same guards as for Claude Code apply: Chat here refuses while the session is open in one of SessionsAI's terminals, and asks first when something else wrote its log in the last few seconds.

@@ -4,6 +4,8 @@
   const saved = vscode.getState() || {};
   /** Group key -> true when collapsed. Missing keys fall back to the extension's default. */
   const collapsed = saved.collapsed || {};
+  /** The same for a search, which starts with every group open and leaves `collapsed` as it was. Emptied when it ends. */
+  let collapsedInSearch = saved.collapsedInSearch || {};
   let query = saved.query || '';
   let state = null;
   /**
@@ -22,6 +24,7 @@
     ['OR', 'Either the word before or after'],
     ['file:', 'Changed a file with this in its path'],
     ['skill:', 'Used a skill with this in its name'],
+    ['source:', 'From claude, copilot or chat, among the sources shown'],
     ['has:commits', 'Made git commits'],
     ['has:pr', 'Opened a pull request'],
     ['has:edits', 'Changed files'],
@@ -64,7 +67,7 @@
   const $sources = document.getElementById('sources');
   $q.value = query;
 
-  const save = () => vscode.setState({ collapsed, query });
+  const save = () => vscode.setState({ collapsed, collapsedInSearch, query });
 
   // ---------- helpers ----------
 
@@ -120,6 +123,12 @@
   /** Asks the extension to search for the current query. */
   function requestSearch() {
     if (searching()) vscode.postMessage({ type: 'search', query });
+  }
+
+  /** Changes the query. The results kept no longer answer it, even if they once answered the same words. */
+  function setQuery(value) {
+    if (value !== query) search.query = null;
+    query = value;
   }
 
   const searchPending = () => searching() && search.query !== query;
@@ -205,6 +214,15 @@
     return '';
   }
 
+  /** For a fork (SA-733): which session it came from. It opens that one, unless that one's log is gone. */
+  function forkTag(s) {
+    if (!s.fork) return '';
+    const inside = `<i class="codicon codicon-repo-forked"></i><span>${esc(s.fork.text)}</span>`;
+    return s.fork.opens
+      ? `<button class="tag fork" data-action="openForkOrigin" title="${esc(s.fork.tip)}">${inside}</button>`
+      : `<span class="tag fork" title="${esc(s.fork.tip)}">${inside}</span>`;
+  }
+
   /**
    * While a vault:KEY search shows the row (SA-456): whether the session worked on the item or only touched it. A row
    * whose own item tag already names the key needs no second one for working on it.
@@ -252,6 +270,7 @@
       s.prNumber
         ? `<button class="tag pr" data-action="openPr" title="Open pull request ${esc(s.prRepository || '')}#${s.prNumber}"><i class="codicon codicon-git-pull-request"></i>#${s.prNumber}</button>`
         : '',
+      forkTag(s),
       vaultTag(s),
       vaultMatchTags(s),
       ...statTags(s, now),
@@ -284,10 +303,12 @@
     return s.excerpt ? `<div class="excerpt">${hl(s.excerpt, toks)}</div>` : '';
   }
 
+  const isClosed = (g) => (searching() ? !!collapsedInSearch[g.key] : collapsed[g.key] ?? !g.expanded);
+
   function renderGroup(g, toks, now) {
     const sessions = g.sessions.filter(matches);
     if (!sessions.length) return '';
-    const isCollapsed = searching() ? false : collapsed[g.key] ?? !g.expanded;
+    const isCollapsed = isClosed(g);
     const avatar =
       g.kind === 'project'
         ? `<span class="avatar" style="--hue:${g.hue}">${esc(initials(g.label))}</span>`
@@ -351,6 +372,7 @@
   }
 
   function render() {
+    if (!searching()) collapsedInSearch = {};
     renderSources();
     document.querySelectorAll('[data-group]').forEach((b) => {
       const on = state && b.dataset.group === state.groupBy;
@@ -415,12 +437,51 @@
 
   const cardOf = (id) => $list.querySelector(`.card[data-id="${CSS.escape(id)}"]`);
 
-  /** Draws the list again, and keeps the keyboard on the card that has it. */
+  const headerOf = (key) => $list.querySelector(`.group[data-key="${CSS.escape(key)}"] > .group-header`);
+
+  /**
+   * While the mouse button is down, a redraw waits for its release: it would take away the element pressed, and the
+   * browser makes no click of a press and a release on two elements. Not longer than PRESS_MS, as the page hears nothing
+   * of a release outside the view.
+   */
+  const PRESS_MS = 3000;
+  let pressed = false;
+  let redrawDue = false;
+  let pressTimer;
+  function released() {
+    clearTimeout(pressTimer);
+    pressed = false;
+    // The click comes right after the release, in the same task.
+    setTimeout(() => redrawDue && redraw());
+  }
+  window.addEventListener(
+    'pointerdown',
+    () => {
+      clearTimeout(pressTimer);
+      pressed = true;
+      pressTimer = setTimeout(released, PRESS_MS);
+    },
+    true,
+  );
+  window.addEventListener('pointerup', released, true);
+
+  /** The user is in the search box, so no press on the list is under way: draws at once what waited for its release. */
+  function endPress() {
+    clearTimeout(pressTimer);
+    pressed = false;
+    if (redrawDue) redraw();
+  }
+
+  /** Draws the list again, and keeps the keyboard on the card or group header that has it. */
   function redraw() {
-    const focusedId = document.activeElement?.closest?.('.card')?.dataset.id;
+    redrawDue = pressed;
+    if (pressed) return;
+    const focused = document.activeElement;
+    const focusedId = focused?.closest?.('.card')?.dataset.id;
+    const focusedKey = focused?.closest?.('.group-header')?.parentElement.dataset.key;
     const askedFrom = returnTo;
     render();
-    const el = focusedId && cardOf(focusedId);
+    const el = focusedId ? cardOf(focusedId) : focusedKey !== undefined && headerOf(focusedKey);
     if (el) {
       navItems().forEach((n) => (n.tabIndex = -1));
       el.tabIndex = 0;
@@ -429,6 +490,7 @@
     // The focus above is not the user's. Gone from the list: the keyboard must not go to it when it comes back later, for
     // another reason.
     returnTo = askedFrom && cardOf(askedFrom) ? askedFrom : null;
+    if (openWhenAnswered) openFirstResult();
   }
 
   /** Roving tabindex: exactly one card/header is in the tab order. */
@@ -478,6 +540,10 @@
     const now = Date.now();
     $list.querySelectorAll('time[data-t]').forEach((el) => {
       el.textContent = relative(Number(el.dataset.t), now);
+      if (now - Number(el.dataset.t) < LIVE_MS) return;
+      const card = el.closest('.card.is-live');
+      card?.classList.remove('is-live');
+      card?.querySelector('.live').remove();
     });
     $list.querySelectorAll('.tag.cache[data-expires]').forEach((el) => {
       const left = cacheLeft(Number(el.dataset.expires), now);
@@ -521,7 +587,7 @@
       const key = header.parentElement.dataset.key;
       const group = state.groups.find((g) => g.key === key);
       const nowCollapsed = !header.parentElement.classList.contains('collapsed');
-      collapsed[key] = nowCollapsed;
+      (searching() ? collapsedInSearch : collapsed)[key] = nowCollapsed;
       save();
       // Render the cards lazily on expand, and drop them on collapse, as render() does for a collapsed group. Hidden cards
       // left in the list would still be arrow-key steps that cannot take focus, so ArrowDown stopped at this header (SA-102).
@@ -599,31 +665,62 @@
   });
 
   let searchTimer;
-  $q.addEventListener('input', () => {
+  /** Searches for what the box says now. The list may wait for a release to be redrawn: `endPress` first to read it after. */
+  function searchBox() {
     clearTimeout(searchTimer);
-    searchTimer = setTimeout(() => {
-      query = $q.value;
-      save();
-      requestSearch();
-      render();
-    }, 60);
+    setQuery($q.value);
+    save();
+    requestSearch();
+    redraw();
+  }
+
+  /**
+   * Enter was pressed before the box's own results were in: their first one opens once they are (SA-758). The keyboard
+   * stays in the box until then. Typing, Escape, or the focus going elsewhere, in the page or out of it, takes the Enter back.
+   */
+  let openWhenAnswered = false;
+  function openFirstResult() {
+    openWhenAnswered = !state?.loaded || searchPending();
+    if (openWhenAnswered) return;
+    // From the results, not from the list, which may be an older one. A group closed during the search comes last.
+    const found = state.groups.filter((g) => g.sessions.some(matches));
+    const group = found.find((g) => !isClosed(g)) ?? found[0];
+    if (group) run('openTranscript', group.sessions.find(matches).id);
+  }
+  document.addEventListener('focusin', (e) => {
+    if (e.target !== $q) openWhenAnswered = false;
+  });
+  window.addEventListener('blur', () => (openWhenAnswered = false));
+
+  $q.addEventListener('input', () => {
+    openWhenAnswered = false;
+    // Here and not when the timer fires: a press on a card may have begun by then.
+    endPress();
+    clearTimeout(searchTimer);
+    searchTimer = setTimeout(searchBox, 60);
   });
   $q.addEventListener('keydown', (e) => {
     if (e.key === 'Escape' && $q.value) {
       e.stopPropagation();
+      openWhenAnswered = false;
       $q.value = '';
       query = '';
       save();
       render();
     } else if (e.key === 'ArrowDown' || e.key === 'Enter') {
+      if (e.key === 'Enter') openWhenAnswered = false; // this one opens the result, not the redraw below
+      endPress();
+      // Typed just now: the search does not wait for the timer, whose redraw would take the focus off a card.
+      if ($q.value !== query) searchBox();
+      if (e.key === 'Enter' && searching()) {
+        e.preventDefault();
+        openFirstResult();
+        return;
+      }
       const first = $list.querySelector('.card') || navItems()[0];
       if (first) {
         e.preventDefault();
-        if (e.key === 'Enter' && query) {
-          run('openTranscript', first.dataset.id);
-        } else {
-          first.focus();
-        }
+        first.focus();
       }
     }
   });
@@ -712,6 +809,8 @@
   window.addEventListener('message', (e) => {
     const msg = e.data;
     if (msg?.type === 'state') {
+      // Results from before the sessions were read say nothing about them.
+      if (!state?.loaded) search.query = null;
       state = msg;
       // Sessions may have changed; refresh transcript matches (the previous ones stay shown meanwhile).
       requestSearch();
@@ -722,11 +821,11 @@
         redraw();
       }
     } else if (msg?.type === 'setQuery') {
-      clearTimeout(searchTimer);
-      $q.value = query = msg.query || '';
-      save();
-      requestSearch();
-      render();
+      openWhenAnswered = false;
+      $q.value = msg.query || '';
+      collapsedInSearch = {};
+      endPress();
+      searchBox();
       $q.focus();
     } else if (msg?.type === 'focusSearch') {
       $q.focus();

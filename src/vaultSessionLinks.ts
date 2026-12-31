@@ -3,10 +3,11 @@
 // `<role>@<branch>`, and an item carries its branch as a `branch` link and in its assignee. The vault is read through
 // AgentVaultHost (SA-433) only; this module gets its items as data. No VS Code imports, so the tests run it as it is.
 
+import { originalsOf } from './forks';
 import type { VaultRole, VaultRoleOf } from './query';
 import type { SessionInfo } from './sessionParser';
 import type { AgentVaultHost, Disposable, VaultRules } from './vaultHost';
-import { branchOfName, VaultWork } from './vaultWork';
+import { branchOfName, ownVaultWork, VaultWork } from './vaultWork';
 
 /** Each status's codicon and words, as the Agent Vault view and the item panel draw them. */
 export const VAULT_STATUS_ICONS: Record<string, string> = {
@@ -386,10 +387,10 @@ export function itemSessionViews(
 }
 
 /** The sessions and runs that worked on `key`: owned first, then touched, each newest first. */
-export function itemSessions(
+export function itemSessions<S extends Pick<SessionInfo, 'key' | 'lastTime' | 'startTime'>>(
   key: string,
-  sessions: readonly Pick<SessionInfo, 'key' | 'gitBranch' | 'vaultWork' | 'lastTime' | 'startTime'>[],
-  itemsOf: (s: Pick<SessionInfo, 'key' | 'gitBranch' | 'vaultWork'>) => SessionItems,
+  sessions: readonly S[],
+  itemsOf: (s: S) => SessionItems,
 ): ItemSessionRow[] {
   const rows: ItemSessionRow[] = [];
   for (const s of sessions) {
@@ -464,6 +465,8 @@ export interface SessionVaultLinksDeps {
   host: LinksHost;
   /** The agent vault folder setting as it is now: nothing is held while it is empty. */
   folder: () => string;
+  /** The loaded sessions, among which a fork's original is looked for. */
+  sessions: () => readonly SessionInfo[];
 }
 
 /**
@@ -473,6 +476,8 @@ export interface SessionVaultLinksDeps {
  */
 export class SessionVaultLinks {
   private readonly cache = new SessionItemsCache();
+  /** Each fork without the vault work it copied, and the reading of its original that was told by (SA-786). */
+  private readonly forks = new WeakMap<SessionInfo, { original: SessionInfo; own: Pick<SessionInfo, 'gitBranch' | 'vaultWork'> }>();
   private hold: Disposable | undefined;
   private wanted = false;
 
@@ -523,21 +528,39 @@ export class SessionVaultLinks {
     return hasLinks(index) ? index : undefined;
   }
 
+  /**
+   * The session as its items are worked out: a fork without the vault work it copied from its original, which is that
+   * session's. Its git branch counts as any session's does. A fork whose original is gone keeps all of it.
+   */
+  private own(session: SessionInfo): Pick<SessionInfo, 'gitBranch' | 'vaultWork'> {
+    const original = session.vaultCalls ? originalsOf(session, this.deps.sessions()).originals[0] : undefined;
+    if (!original) {
+      return session;
+    }
+    const known = this.forks.get(session);
+    if (known?.original === original) {
+      return known.own;
+    }
+    const own = { gitBranch: session.gitBranch, vaultWork: ownVaultWork(session, original) };
+    this.forks.set(session, { original, own });
+    return own;
+  }
+
   /** What a session owns and touched. */
-  items(session: Pick<SessionInfo, 'gitBranch' | 'vaultWork'>): SessionItems {
-    return this.cache.get(session, this.index());
+  items(session: SessionInfo): SessionItems {
+    return this.cache.get(this.own(session), this.index());
   }
 
   /** The session's row and header chip; for `run`, that run's own. */
-  chip(session: Pick<SessionInfo, 'gitBranch' | 'vaultWork'>, run?: string): SessionChip | undefined {
+  chip(session: SessionInfo, run?: string): SessionChip | undefined {
     const index = this.index();
-    return index ? sessionChip(this.cache.get(session, index), index, run) : undefined;
+    return index ? sessionChip(this.items(session), index, run) : undefined;
   }
 
   /** The sessions and runs that worked on `key`, owned first, newest first. */
   sessionsFor(key: string, sessions: readonly SessionInfo[]): ItemSessionRow[] {
     const index = this.index();
-    return index && index.items.has(key) ? itemSessions(key, sessions, (s) => this.cache.get(s, index)) : [];
+    return index && index.items.has(key) ? itemSessions(key, sessions, (s) => this.items(s)) : [];
   }
 
   /** The item's latest HANDOFF, read through the host; undefined when there is none or the vault is not open. */

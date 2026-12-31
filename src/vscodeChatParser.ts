@@ -6,30 +6,52 @@ import {
   SessionInfo,
   TranscriptEntry,
   TranscriptPart,
-  joinSearchText,
   oneLine,
   records,
   shortArgs,
   toolHint,
   truncate,
 } from './sessionParser';
+import { longCommand } from './tools';
 
 type ToolUsePart = Extract<TranscriptPart, { kind: 'tool_use' }>;
 
-/** A file link's path for display: file:///c%3A/repo/a.ts -> c:/repo/a.ts. */
+/** A file link's path: file:///c%3A/repo/a.ts -> c:/repo/a.ts, file://server/share/a.ts -> //server/share/a.ts. */
 function linkPath(uri: string): string {
   try {
     const u = new URL(uri);
-    return u.protocol === 'file:' ? decodeURIComponent(u.pathname).replace(/^\/([A-Za-z]:)/, '$1') : uri;
+    const file = u.protocol === 'file:' && decodeURIComponent(u.pathname).replace(/^\/([A-Za-z]:)/, '$1');
+    return file ? (u.host ? `//${u.host}${file}` : file) : uri;
   } catch {
     return uri;
   }
 }
 
+/** A link in a tool message: label and address, with limits so that a long message is not searched from every bracket. */
+const LINK = /\[([^\]]{0,500})\]\(([^)\s]{1,4000})\)/g;
+
 /** A tool message as plain text: VS Code writes file links with empty text ("Read [](file:///…)"), shown as the path. */
 function plainMessage(text: string): string {
-  return text.replace(/\[([^\]]*)\]\(([^)\s]+)\)/g, (_, label: string, uri: string) => label || linkPath(uri));
+  return text.replace(LINK, (_, label: string, uri: string) => label || linkPath(uri));
 }
+
+/**
+ * The files a tool message is about. VS Code writes each as a link with no text ("Generating patch (3 lines) in
+ * [](file:///…), [](file:///…)"); without one, the first link counts (a skill's file, linked by the skill's name).
+ */
+function linkedFiles(message: string): string[] {
+  const links = [...message.matchAll(LINK)].filter((m) => m[2].startsWith('file:'));
+  const bare = links.filter((m) => !m[1]);
+  const files = (bare.length ? bare : links.slice(0, 1)).map((m) => linkPath(m[2]));
+  return [...new Set(files)].filter((f) => !f.startsWith('file:'));
+}
+
+/**
+ * Whether the user denied (0) or skipped (5) a saved tool call: `isConfirmed.type`, or `false` in older logs. It is saved
+ * as complete all the same. Mostly the call never ran, but VS Code saves the same when a tool ran (a page fetch, say) and
+ * the user kept its result back, and nothing in the log tells the two apart.
+ */
+const wasDeclined = (part: Record<string, any>) => part.isConfirmed === false || part.isConfirmed?.type === 0 || part.isConfirmed?.type === 5;
 
 const isObject = (v: unknown): v is Record<string, any> => !!v && typeof v === 'object' && !Array.isArray(v);
 
@@ -203,8 +225,16 @@ function toolPart(part: Record<string, any>): ToolUsePart {
     }
   }
   const message = md(part.pastTenseMessage) || md(part.invocationMessage);
+  // An edit's log often names its file only in the message, and sometimes only in the one shown while it ran.
+  const past = linkedFiles(md(part.pastTenseMessage));
+  const linked = past.length ? past : linkedFiles(md(part.invocationMessage));
   let result: ToolUsePart['result'];
-  if (details && Array.isArray(details.output)) {
+  if (wasDeclined(part)) {
+    result = { text: 'This tool call, or the use of its result, was not allowed.', isError: true, declined: true, declinedBy: 'user' };
+  } else if (part.resultError) {
+    // The tool's error, or `true` when it gave none.
+    result = { text: truncate(typeof part.resultError === 'string' ? part.resultError : 'The tool call failed.'), isError: true };
+  } else if (details && Array.isArray(details.output)) {
     const text = details.output.map((o: unknown) => md(o) || (isObject(o) && o.type !== 'embed' ? JSON.stringify(o) : '')).join('\n');
     result = { text: truncate(text), isError: !!details.isError };
   } else if (details && (details.isError || typeof details.output === 'string')) {
@@ -220,6 +250,8 @@ function toolPart(part: Record<string, any>): ToolUsePart {
     hint: message ? oneLine(plainMessage(message), 140) : toolHint(input),
     input: truncate(typeof input === 'string' ? input : JSON.stringify(input ?? {}, null, 2)),
     args: shortArgs(input),
+    ...(linked.length ? { linkedFiles: linked } : {}),
+    ...longCommand(String(part.toolId ?? ''), input),
     result,
   };
 }
@@ -354,7 +386,7 @@ export function parseChatSession(text: string, filePath: string, id: string, cwd
     info.startTime = Math.min(...times);
     info.lastTime = Math.max(...times);
   }
-  info.searchText = joinSearchText(searchParts);
+  info.searchText = searchParts.join('\n');
 
   if (typeof session.customTitle === 'string' && session.customTitle.trim()) {
     info.title = oneLine(session.customTitle);

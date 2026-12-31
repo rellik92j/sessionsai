@@ -55,7 +55,8 @@ test.after(() => {
 });
 
 // SA-266: a Claude Code tab's chips ask Claude Code what it applies where no settings file decides, with one short
-// process (src/defaultsProbe.ts) started in the background as the tab is drawn. The tests count the processes
+// process (src/defaultsProbe.ts) started in the background as the tab is drawn. Check now reads the user's settings too, but runs in a
+// `sessionsai-usage-` folder, which tells it apart. The tests count the processes
 // their own cp.spawn sees, so a defaults probe is set aside here by its args and never reaches them: it is answered by
 // a fake process, with `defaultsProbe.applied` (the model it was asked about, else that `model`), or, while that is
 // unset, it fails as a Claude Code that cannot start does. `defaultsProbe.managed`, when set, is reported as the managed
@@ -66,8 +67,11 @@ const childProcess = require('child_process');
 const defaultsProbes = [];
 /** What a defaults probe is answered with, set by a test (above). */
 const defaultsProbe = { applied: undefined, managed: undefined, hold: undefined };
-const isDefaultsProbe = (args) =>
-  Array.isArray(args) && !args.includes('--resume') && args.includes('--setting-sources') && args[args.indexOf('--setting-sources') + 1] === 'user';
+const isDefaultsProbe = (args, opts) =>
+  Array.isArray(args) &&
+  !path.basename(String(opts?.cwd ?? '')).startsWith('sessionsai-usage-') &&
+  !args.includes('--resume') &&
+  args.includes('--setting-sources') && args[args.indexOf('--setting-sources') + 1] === 'user';
 function fakeDefaultsProbe(args, opts) {
   const applied = defaultsProbe.applied;
   const sources = defaultsProbe.managed ? [{ source: 'policySettings', settings: defaultsProbe.managed }] : undefined;
@@ -110,7 +114,7 @@ function fakeDefaultsProbe(args, opts) {
     enumerable: true,
     get: () => {
       const inner = current;
-      const wrapped = (exe, args, opts) => (isDefaultsProbe(args) ? fakeDefaultsProbe(args, opts) : inner(exe, args, opts));
+      const wrapped = (exe, args, opts) => (isDefaultsProbe(args, opts) ? fakeDefaultsProbe(args, opts) : inner(exe, args, opts));
       wrapped.inner = inner;
       return wrapped;
     },
@@ -420,6 +424,16 @@ function wholeLines(file) {
   return fs.existsSync(file) ? fs.readFileSync(file, 'utf8').split('\n').slice(0, -1) : [];
 }
 
+/**
+ * The chat bar's last state posted since the last message was taken (`sent`), or undefined. Wait on this for a turn to
+ * end or its process to exit. The tab posts its state a moment after a change (LIVE_REDRAW_MS), so just after a send the
+ * last state of all can still be the one from before the message, which says idle too (SA-618).
+ */
+function stateSinceSent(posts) {
+  const sent = posts.findLastIndex((m) => m.type === 'sent');
+  return sent < 0 ? undefined : posts.slice(sent).findLast((m) => m.type === 'chatState');
+}
+
 /** The last activation's context.subscriptions, until its window closes. */
 let subscriptions = [];
 
@@ -658,6 +672,7 @@ module.exports = {
   fakeVscode,
   waitFor,
   wholeLines,
+  stateSinceSent,
   deactivateBundle,
   removeTempFolder,
   waitForLoadedState,

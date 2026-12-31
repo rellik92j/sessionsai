@@ -5,6 +5,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+require('./helpers/gitAnswers');
 const { AgentVaultHost, BUNDLED_HOST_PATH, BUNDLED_RULES_PATH } = require('../out/vaultHost');
 const { buildVaultView, snapshotWith, STATUS_ORDER, statusOrder, statusLabel } = require('../out/vaultItems');
 const { buildItemModel } = require('../out/vaultItemModel');
@@ -16,7 +17,7 @@ const { buildTabBase, buildTabModel } = require('../out/vaultTabModel');
 const EXT = path.join(__dirname, '..');
 const HOST = path.join(EXT, BUNDLED_HOST_PATH);
 const RULES = path.join(EXT, BUNDLED_RULES_PATH);
-const { VaultService } = require(HOST);
+const { BriefVaultService } = require('./helpers/briefVault');
 const rules = require(RULES);
 
 const temps = [];
@@ -37,7 +38,7 @@ test.after(async () => {
 async function makeVault() {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'sessionsai-vault-items-'));
   temps.push(root);
-  const svc = new VaultService({ log: () => undefined });
+  const svc = new BriefVaultService({ log: () => undefined });
   try {
     await svc.init(root);
     await svc.createProject({ key: 'DEMO', name: 'Demo work' });

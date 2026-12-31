@@ -5,6 +5,7 @@ import { evaluate, fieldsMatch, Query, snippet, sourceAllowed, VaultRole, vaultK
 import { SessionInfo } from './sessionParser';
 import { SessionStore, sortTime } from './sessionStore';
 import { isClaude, isEmptySession, NO_FOLDER, sessionFolder, sessionKey, SessionSource, SOURCE_IDS, sourceOf } from './sources';
+import { SubagentLogs } from './subagentLogs';
 
 export type GroupBy = 'project' | 'date';
 
@@ -55,6 +56,11 @@ export class SessionModel {
   sources: ReadonlySet<SessionSource> = new Set(SOURCE_IDS);
 
   constructor(private readonly store: SessionStore) {}
+
+  /** What was read of the sessions' subagent logs, so a transcript does not read them again. */
+  get subagentLogs(): SubagentLogs {
+    return this.store.subagentLogs;
+  }
 
   get allSessions(): SessionInfo[] {
     return this.sessions;

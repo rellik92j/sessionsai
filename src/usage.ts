@@ -91,6 +91,27 @@ export interface TokenCounts {
   output: number;
 }
 
+/** One API request's cost, for adding sessions together without counting a request twice (repeatedRequests.ts). */
+export interface RequestCost {
+  /** The same in every log that holds the request; absent for a cost no request of the log accounts for. */
+  id?: string;
+  /** When it was sent, ms since epoch. */
+  time: number;
+  /** Model price key, or the name Copilot CLI uses. */
+  model: string;
+  cost: number;
+}
+
+/** Cost by local day and model, and by UTC month: `UsageSummary`'s `daily` and `monthly`. */
+export type CostByTime = Pick<UsageSummary, 'daily' | 'monthly'>;
+
+export function addCost(to: CostByTime, { time, model, cost }: RequestCost): void {
+  const day = (to.daily[dayKey(time)] ??= {});
+  day[model] = (day[model] ?? 0) + cost;
+  const month = utcMonthKey(time);
+  to.monthly[month] = (to.monthly[month] ?? 0) + cost;
+}
+
 export interface UsageSummary {
   /** Tokens across the whole session, subagents included. */
   tokens: TokenCounts;
@@ -144,27 +165,54 @@ export interface UsageSummary {
   premiumRequests?: number;
 }
 
-interface Request {
-  model: string;
-  usage: any;
+/**
+ * What is kept of a request's logged `usage`: every figure `UsageCollector` reads. A subagent log's requests are kept
+ * between reads of it (subagentLogs.ts), so a figure it starts to read must be added here and in `requestUsage`.
+ */
+export interface RequestUsage {
+  input: number;
+  /** All cache writes, whatever their TTL. */
+  cacheWrites: number;
+  /** Those with a one-hour TTL; logs from before the breakdown existed have none, so theirs count as 5-minute writes. */
+  cacheWrite1h: number;
+  cacheRead: number;
+  output: number;
+  searches: number;
   speed?: string;
   geo?: string;
+}
+
+/** One API request, as the lines that log it give it. */
+export interface LoggedRequest {
+  id: string;
+  model: string;
+  usage: RequestUsage;
   time?: number;
+}
+
+interface Request extends LoggedRequest {
   subagent: boolean;
 }
 
 const zero = (): TokenCounts => ({ input: 0, cacheWrite5m: 0, cacheWrite1h: 0, cacheRead: 0, output: 0 });
 const num = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? v : 0);
 
-/** Splits a request's cache writes by TTL; logs from before the breakdown existed count as 5-minute writes. */
-function writes(usage: any): { w5: number; w1h: number } {
-  const total = num(usage.cache_creation_input_tokens);
-  const split = usage.cache_creation;
-  if (split && typeof split === 'object') {
-    const w1h = num(split.ephemeral_1h_input_tokens);
-    return { w5: Math.max(0, total - w1h), w1h };
+function requestUsage(usage: any): RequestUsage {
+  const u: RequestUsage = {
+    input: num(usage.input_tokens),
+    cacheWrites: num(usage.cache_creation_input_tokens),
+    cacheWrite1h: num(usage.cache_creation?.ephemeral_1h_input_tokens),
+    cacheRead: num(usage.cache_read_input_tokens),
+    output: num(usage.output_tokens),
+    searches: num(usage.server_tool_use?.web_search_requests),
+  };
+  if (typeof usage.speed === 'string') {
+    u.speed = usage.speed;
   }
-  return { w5: total, w1h: 0 };
+  if (typeof usage.inference_geo === 'string') {
+    u.geo = usage.inference_geo;
+  }
+  return u;
 }
 
 /**
@@ -178,6 +226,18 @@ const timeOf = (r: any): number | undefined => {
   const t = typeof r?.timestamp === 'string' ? Date.parse(r.timestamp) : NaN;
   return Number.isNaN(t) ? undefined : t;
 };
+
+/** The API request an assistant record belongs to, timed by the record; undefined for one that says no usage or model. */
+export function loggedRequest(r: any): LoggedRequest | undefined {
+  const msg = r?.message;
+  const usage = msg?.usage;
+  const model = msg?.model;
+  if (!usage || typeof model !== 'string' || model.startsWith('<')) {
+    return undefined;
+  }
+  const id = msg.id ?? r.requestId ?? r.uuid;
+  return typeof id === 'string' ? { id, model, usage: requestUsage(usage), time: timeOf(r) } : undefined;
+}
 
 /**
  * Collects the usage of every API request in a session. Claude Code logs one line per content block, each repeating
@@ -239,68 +299,65 @@ export class UsageCollector {
 
   /** Adds an assistant record; `subagent` for sidechain records and subagent logs. */
   add(r: any, subagent: boolean): void {
-    const msg = r?.message;
-    const usage = msg?.usage;
-    const model = msg?.model;
-    if (!usage || typeof model !== 'string' || model.startsWith('<')) {
+    const req = loggedRequest(r);
+    if (!req) {
       return;
     }
-    const id = msg.id ?? r.requestId ?? r.uuid;
-    if (typeof id !== 'string') {
-      return;
-    }
-    const t = timeOf(r);
-    const prev = this.requests.get(id);
-    this.requests.set(id, {
-      model,
-      usage,
-      speed: usage.speed,
-      geo: usage.inference_geo,
-      // Later blocks of a reply keep the time its first one gave it. A subagent's request is timed from its first
-      // block: only the day it fell on is read.
-      time: prev ? (prev.time ?? t) : subagent ? t : this.sentTime(t),
-      subagent,
-    });
+    this.addRequest(req, subagent);
     if (!subagent && typeof r.effort === 'string') {
       this.effort = r.effort;
     }
   }
 
-  summary(): UsageSummary | undefined {
+  /** Adds one request, or the next line of one already added: the later line's figures count. */
+  addRequest(req: LoggedRequest, subagent: boolean): void {
+    const prev = this.requests.get(req.id);
+    this.requests.set(req.id, {
+      ...req,
+      // Later blocks of a reply keep the time its first one gave it. A subagent's request is timed from its first
+      // block: only the day it fell on is read.
+      time: prev ? (prev.time ?? req.time) : subagent ? req.time : this.sentTime(req.time),
+      subagent,
+    });
+  }
+
+  /**
+   * The requests added so far, in the order they began, each once. Adding them to another collector gives what adding
+   * their lines there one by one would, whatever it already holds.
+   */
+  added(): LoggedRequest[] {
+    return [...this.requests.values()].map(({ subagent: _, ...req }) => req);
+  }
+
+  /** `requestCosts`, when given, is filled with each request that has a time and a cost: those in `daily`. */
+  summary(requestCosts?: RequestCost[]): UsageSummary | undefined {
     if (!this.requests.size) {
       return undefined;
     }
     const tokens = zero();
     const costs = { ...zero(), webSearch: 0 };
     let subagentCost = 0;
-    const daily: Record<string, Record<string, number>> = {};
-    const monthly: Record<string, number> = {};
+    const byTime: CostByTime = { daily: {}, monthly: {} };
     const unpriced = new Set<string>();
     let last: Request | undefined;
     let ttlMs: number | undefined;
     const peaks = new Map<string, number>();
 
-    for (const req of this.requests.values()) {
+    for (const [id, req] of this.requests) {
       const u = req.usage;
-      const { w5, w1h } = writes(u);
-      const t: TokenCounts = {
-        input: num(u.input_tokens),
-        cacheWrite5m: w5,
-        cacheWrite1h: w1h,
-        cacheRead: num(u.cache_read_input_tokens),
-        output: num(u.output_tokens),
-      };
+      const w1h = u.cacheWrite1h;
+      const w5 = Math.max(0, u.cacheWrites - w1h);
+      const t: TokenCounts = { input: u.input, cacheWrite5m: w5, cacheWrite1h: w1h, cacheRead: u.cacheRead, output: u.output };
       for (const k of Object.keys(tokens) as (keyof TokenCounts)[]) {
         tokens[k] += t[k];
       }
       const p = priceFor(req.model);
-      const searches = num(u.server_tool_use?.web_search_requests);
-      let cost = searches * WEB_SEARCH_PRICE;
-      costs.webSearch += searches * WEB_SEARCH_PRICE;
+      let cost = u.searches * WEB_SEARCH_PRICE;
+      costs.webSearch += u.searches * WEB_SEARCH_PRICE;
       if (p) {
         const prompt = t.input + t.cacheWrite5m + t.cacheWrite1h + t.cacheRead;
         const r: Rates = p.long && prompt > p.long.above ? p.long : p;
-        const mult = (req.speed === 'fast' && p.fast ? 2 : 1) * (req.geo === 'us' ? 1.1 : 1);
+        const mult = (u.speed === 'fast' && p.fast ? 2 : 1) * (u.geo === 'us' ? 1.1 : 1);
         const c: TokenCounts = {
           input: (t.input * r.input * mult) / M,
           cacheWrite5m: (t.cacheWrite5m * r.cacheWrite5m * mult) / M,
@@ -316,11 +373,9 @@ export class UsageCollector {
         unpriced.add(req.model);
       }
       if (req.time !== undefined && cost > 0) {
-        const day = (daily[dayKey(req.time)] ??= {});
-        const key = modelKey(req.model);
-        day[key] = (day[key] ?? 0) + cost;
-        const month = utcMonthKey(req.time);
-        monthly[month] = (monthly[month] ?? 0) + cost;
+        const one = { id, time: req.time, model: modelKey(req.model), cost };
+        addCost(byTime, one);
+        requestCosts?.push(one);
       }
       if (req.subagent) {
         subagentCost += cost;
@@ -334,14 +389,14 @@ export class UsageCollector {
     }
 
     const cost = costs.input + costs.cacheWrite5m + costs.cacheWrite1h + costs.cacheRead + costs.output + costs.webSearch;
-    const summary: UsageSummary = { tokens, costs, cost, subagentCost, requests: this.requests.size, unpriced: [...unpriced], effort: this.effort, daily, monthly };
+    const summary: UsageSummary = { tokens, costs, cost, subagentCost, requests: this.requests.size, unpriced: [...unpriced], effort: this.effort, ...byTime };
     if (last) {
       const u = last.usage;
-      const used = num(u.input_tokens) + num(u.cache_read_input_tokens) + num(u.cache_creation_input_tokens);
+      const used = u.input + u.cacheRead + u.cacheWrites;
       const limit = priceFor(last.model)?.context ?? K200;
       // Older models could run with a 1M window (beta); never show more than 100%.
       summary.context = { tokens: used, limit: used > limit ? M : limit };
-      summary.lastCacheRead = num(u.cache_read_input_tokens);
+      summary.lastCacheRead = u.cacheRead;
       summary.lastModel = last.model;
       summary.peakContext = peaks.get(last.model) ?? 0;
       if (last.time !== undefined && ttlMs !== undefined) {

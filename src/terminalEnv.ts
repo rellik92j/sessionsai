@@ -14,6 +14,9 @@ export const envKey = (env: object, name: string, platform: string): string | un
 
 const asObject = (v: unknown) => (v && typeof v === 'object' ? (v as Record<string, unknown>) : {});
 
+/** Whether `terminal.integrated.env` sets `name`, or takes it away, for the program an extension's terminal starts. */
+export const setsVariable = (name: string, { env }: TerminalEnvSettings, platform: string = process.platform): boolean => envKey(asObject(env), name, platform) !== undefined;
+
 /**
  * The value of the variable `name` in a terminal of VS Code's default profile: the profile's own, else the terminal
  * setting's, else the one in `env`, VS Code's environment. In a setting, anything but a string takes the variable away, and

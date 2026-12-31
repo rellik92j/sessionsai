@@ -40,6 +40,17 @@ test('a conversation rewound in place shows the live branch only, with one line 
   ]);
 });
 
+test('with `until`, what comes before that record shows, as in a fork from there, and a rewind before it still counts (SA-737)', () => {
+  const uuidOf = (text) => IN_PLACE.split('\n').filter(Boolean).map((l) => JSON.parse(l)).find((r) => r.type === 'user' && JSON.stringify(r.message).includes(text)).uuid;
+  const seen = [];
+  const all = parseTranscript(IN_PLACE);
+  const before = parseTranscript(IN_PLACE, { until: uuidOf('which words did I ask'), onRecord: (r) => seen.push(r) });
+  assert.deepEqual(shape(before), shape(all).slice(0, 3));
+  assert.equal(seen.length, IN_PLACE.split('\n').filter(Boolean).length, 'the caller still gets the whole log');
+  assert.deepEqual(parseTranscript(IN_PLACE, { until: uuidOf('Remember the word apple') }), []);
+  assert.deepEqual(shape(parseTranscript(IN_PLACE, { until: 'not there' })), shape(all));
+});
+
 test('a conversation resumed at an earlier entry leaves out the turns after it, with no marker in the log', () => {
   assert.doesNotMatch(RESUMED_AT, /"rewound"/);
   assert.deepEqual(shape(parseTranscript(RESUMED_AT)), [

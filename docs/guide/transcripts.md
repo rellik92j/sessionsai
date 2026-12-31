@@ -70,7 +70,7 @@ If a Claude Code conversation was rewound (with `/rewind` in a terminal, or by r
 
 ## Search in a transcript
 
-If you opened the transcript from a [search](sidebar-and-search.md#search), your search words are highlighted and it starts at the first match. Step through matches with F3 / Shift+F3, and press Esc to clear them.
+If you opened the transcript from a [search](sidebar-and-search.md#search), your search words are highlighted and it starts at the first match. Step through matches with F3 / Shift+F3, and press Esc to clear them. Messages that arrive while the transcript is open are highlighted and counted too.
 
 ## Session details
 
@@ -78,11 +78,13 @@ The **Session details** panel (the sidebar button at the top right) lists what t
 
 - files changed;
 - commits (click one to see its changes);
-- pull requests;
+- [what its subagents changed and committed](#what-the-subagents-changed), in a closed **By subagents** group;
+- every pull request it opened, its subagents' included (click one to open it on GitHub);
+- sessions [forked](sidebar-and-search.md#forked-sessions) from this one (click one to open its transcript);
 - its to-do list as it left it;
 - skills and slash commands (a skill counts once it loaded, so one that failed to load or was refused isn't listed; a Copilot CLI plugin's skill is named `<plugin>:<skill>`, as in the `skill:` filter);
 - subagents;
-- MCP servers;
+- MCP servers whose tools it called (one that was only connected isn't listed);
 - web lookups;
 - files read;
 - tool calls, with failures;
@@ -116,9 +118,19 @@ Click a commit to open its changes in VS Code's multi-file changes editor, title
 
 Click a skill to find the other sessions that used it.
 
+### What the subagents changed
+
+**Files changed** and **Commits** list what the main session did itself. What its subagents did, and any subagents those started, is in a group of its own below them, **By subagents**. It starts closed, with the number of files and commits beside its name, and isn't there when the subagents changed and committed nothing.
+
+Each file and each commit is listed once, however many subagents changed it. A subagent often works in a git worktree, a copy of the project under `.claude/worktrees/`, and a file changed in several of them is still one row, shown by its place in the project. Click it to open the file where a subagent last changed it. If that worktree is gone, the project's own copy opens, and a message says so when the file is in neither. Hover it to **find sessions that changed** the file. Commits work as the main session's do.
+
+While the session runs, the group is brought up to date each time the main session goes on, such as when a subagent finishes.
+
+A GitHub Copilot CLI session has no such group yet. To see what one of its subagents changed, open that subagent's run: its own Session details lists it.
+
 ## The top bar
 
-Besides **Resume**, **Continue in new session** and its ⌄ menu (see [Continuing sessions](continuing-sessions.md)), and **Open in chat** for a Claude Code session when the Claude Code extension is installed, the top bar has:
+Besides **Resume**, **Continue in new session** and its ⌄ menu (see [Continuing sessions](continuing-sessions.md), and [Fork a session](chat-here.md#fork-a-session) for its **Fork Session**), and **Open in chat** for a Claude Code session when the Claude Code extension is installed, the top bar has:
 
 - the pencil, to [rename](sidebar-and-search.md#rename-a-session) a Claude Code or Copilot CLI session;
 - **Reload**;

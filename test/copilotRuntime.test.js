@@ -8,8 +8,9 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { EventEmitter } = require('events');
+const { emitCut, halves } = require('./helpers/splitOutput');
 const { FrameReader, frame, outsidePath, permissionAnswer, RUNTIME_ARGS, sessionApproval, wireAnswer, writeTargets } = require('../out/copilotRuntime');
-const { CopilotChat, ABORT_WAIT_MS, KILL_WAIT_MS, RUNTIME_CLOSE_MS } = require('../out/copilotChat');
+const { CopilotChat, ABORT_WAIT_MS, KILL_WAIT_MS, MODE_WAIT_MS, RUNTIME_CLOSE_MS, SANDBOX_WAIT_MS } = require('../out/copilotChat');
 const { TRUST_WAIT_MS } = require('../out/copilotTrust');
 
 const { copilotFiles } = require('../out/proposedEdit');
@@ -438,12 +439,15 @@ test("a hook's own question is answered in the words Copilot CLI's terminal uses
 
 /**
  * A runtime child: answers requests by `replies` (method → result, or a function of params; an Error answers with an
- * error), records every request, and lets a test push session events.
+ * error), records every request, and lets a test push session events. Its session is in the `manual` permission mode,
+ * and the user has the sandbox off.
  */
 function fakeRuntime(replies = {}) {
+  replies = { [GET_MODE]: { mode: 'manual' }, [SETTINGS]: settingsOf({ enabled: false }), [GET_STATE]: { config: { enabled: false } }, ...replies };
   const child = new EventEmitter();
   const reader = new FrameReader();
   child.requests = [];
+  child.replies = replies;
   child.killed = 0;
   child.pid = 777;
   child.stdout = new EventEmitter();
@@ -477,8 +481,9 @@ function fakeRuntime(replies = {}) {
     setImmediate(() => child.emit('exit', null, 'SIGTERM'));
   };
   child.event = (event, sessionId = 'sess-1') => child.stdout.emit('data', Buffer.from(frame({ jsonrpc: '2.0', method: 'session.event', params: { sessionId, event } })));
-  // Without the one read of the user's settings before a session is opened, which has tests of its own.
-  child.methods = () => child.requests.filter((m) => m.method && m.method !== SETTINGS).map((m) => m.method);
+  // Without the reads before each message, of the user's settings, the permission mode and the sandbox, which have tests
+  // of their own.
+  child.methods = () => child.requests.filter((m) => m.method && ![SETTINGS, GET_MODE, GET_STATE].includes(m.method)).map((m) => m.method);
   return child;
 }
 
@@ -487,6 +492,14 @@ const ADD_SESSION = 'session.permissions.folderTrust.addSessionTrusted';
 const ADD = 'session.permissions.folderTrust.addTrusted';
 const UPDATE = 'session.options.update';
 const SETTINGS = 'user.settings.get';
+const GET_STATE = 'session.sandbox.getState';
+const HOST = 'sandbox.getHostSupport';
+/** Copilot CLI's own sandbox settings, as 1.0.123 gives them under `default`; not all of them. */
+const SANDBOX_DEFAULTS = { enabled: false, addCurrentWorkingDirectory: true, allowBypass: true, auth: { git: true, gh: true }, userPolicy: { network: { allowOutbound: true, allowLocalNetwork: true } } };
+/** A `user.settings.get` reply for a user who has `value` under `sandbox`. */
+const settingsOf = (value, more = {}) => ({ settings: { sandbox: { value, default: SANDBOX_DEFAULTS, isDefault: false }, ...more } });
+const GET_MODE = 'session.permissions.getMode';
+const CLEAR_MODE = 'session.permissions.clearResumeEscalation';
 const ready = { connect: { ok: true, protocolVersion: 4, version: '1.0.123' }, [IS_TRUSTED]: { trusted: false } };
 
 /** COPILOT_HOME of the chats under test. */
@@ -528,7 +541,7 @@ function makeChat(child, extra = {}) {
 }
 
 const tick = () => new Promise((r) => setImmediate(r));
-async function settle(n = 10) {
+async function settle(n = 20) {
   for (let i = 0; i < n; i++) await tick();
 }
 
@@ -1047,6 +1060,200 @@ test('a chat with no folder of its own does not ask, and keeps the options its s
   assert.deepEqual(child.methods(), ['connect', 'session.resume', 'session.send']);
 });
 
+// ---------- the session's own permission mode (docs/dev/copilot-chat.md, "The session's permission mode") ----------
+
+/** A runtime whose session is in `mode` until it is cleared. */
+function inMode(mode, replies = {}) {
+  const state = { mode };
+  const child = fakeRuntime({ ...trusting, [IS_TRUSTED]: { trusted: true }, [GET_MODE]: () => ({ mode: state.mode }), [CLEAR_MODE]: () => ((state.mode = 'manual'), { success: true }), ...replies });
+  child.state = state;
+  /** Every request after the handshake but those about the sandbox, so with the look at the mode. */
+  child.all = () => child.requests.map((m) => m.method).filter((m) => !['connect', SETTINGS, GET_STATE].includes(m));
+  return child;
+}
+const CLEARED = (named) => `In the terminal, this session runs with ${named} permissions. Here, the permission button decides what Copilot asks you. The terminal keeps its setting.`;
+const MAYBE_ITS_OWN = 'In the terminal, this session may run with permissions of its own. Here, the permission button decides what Copilot asks you. The terminal keeps its setting.';
+const NOT_SWITCHED = /^Copilot CLI didn't switch this session to the permission button's setting, so your message wasn't sent\./;
+
+for (const [mode, named] of [['allow-all', 'Allow All'], ['assisted', 'Assisted'], ['something-new', 'its own']]) {
+  test(`a session in ${mode} is set to ask before its folder's trust and the message, checked at each message, and the tab says so once`, async () => {
+    const child = inMode(mode);
+    const { chat, calls } = makeChat(child);
+    chat.send('one');
+    await settle();
+    assert.deepEqual(child.all(), ['session.resume', GET_MODE, CLEAR_MODE, GET_MODE, IS_TRUSTED, UPDATE, 'session.send']);
+    assert.deepEqual(child.requests.find((m) => m.method === CLEAR_MODE).params, { sessionId: 'sess-1' });
+    assert.deepEqual([notices(chat), calls.unsent], [[CLEARED(named)], []]);
+    await endTurn(child);
+    chat.send('two');
+    await settle();
+    assert.deepEqual(child.all().slice(7), [GET_MODE, 'session.send']);
+    await endTurn(child);
+    // Back in that mode by whatever way: cleared again, with no second note.
+    child.state.mode = mode;
+    chat.send('three');
+    await settle();
+    assert.deepEqual(child.all().slice(9), [GET_MODE, CLEAR_MODE, GET_MODE, 'session.send']);
+    assert.deepEqual(notices(chat), []);
+  });
+}
+
+test('a session whose mode is not known until it is cleared: the message goes, and the tab says once that the terminal may have its own', async () => {
+  const noAnswer = Object.assign(new Error('boom'), { code: -32603 });
+  for (const first of ['hang', noAnswer, null]) {
+    const child = inMode('allow-all');
+    const plain = child.replies[GET_MODE];
+    child.replies[GET_MODE] = () => ((child.replies[GET_MODE] = plain), first);
+    const { chat, calls, fire } = makeChat(child);
+    chat.send('one');
+    await settle();
+    if (first === 'hang') {
+      assert.deepEqual([child.all(), notices(chat)], [['session.resume', GET_MODE], []]);
+      fire(MODE_WAIT_MS);
+      await settle();
+    }
+    assert.deepEqual(child.all(), ['session.resume', GET_MODE, CLEAR_MODE, GET_MODE, IS_TRUSTED, UPDATE, 'session.send']);
+    assert.deepEqual([notices(chat), calls.unsent], [[MAYBE_ITS_OWN], []]);
+    await endTurn(child);
+    // Named by now, but the tab has said it.
+    child.state.mode = 'allow-all';
+    chat.send('two');
+    await settle();
+    assert.deepEqual(child.all().slice(7), [GET_MODE, CLEAR_MODE, GET_MODE, 'session.send']);
+    assert.deepEqual(notices(chat), []);
+  }
+});
+
+test('a session in manual, resumed or new, is only looked at', async () => {
+  for (const sessionId of ['sess-1', undefined]) {
+    const child = inMode('manual');
+    const { chat } = makeChat(child, { sessionId });
+    chat.send('one');
+    await settle();
+    assert.deepEqual(child.all(), [sessionId ? 'session.resume' : 'session.create', GET_MODE, IS_TRUSTED, UPDATE, 'session.send']);
+    assert.deepEqual(notices(chat), []);
+  }
+});
+
+for (const [what, replies] of [
+  ['a clear that changes nothing', { [CLEAR_MODE]: { success: true } }],
+  ['a clear that fails', { [CLEAR_MODE]: new Error('boom') }],
+  ['a clear it does not have', { [CLEAR_MODE]: Object.assign(new Error('Unhandled method'), { code: -32601 }) }],
+  ['a clear with no answer', { [CLEAR_MODE]: 'hang' }],
+  ['a mode it cannot be asked for', { [GET_MODE]: Object.assign(new Error('Unhandled method'), { code: -32601 }) }],
+  ['an empty answer about the mode', { [GET_MODE]: null }],
+  ['a mode in another form', { [GET_MODE]: { mode: { kind: 'manual' } } }],
+  ['no answer about the mode', { [GET_MODE]: 'hang' }],
+]) {
+  test(`${what}: the message goes back unsent, nothing of the folder is loaded, and the next one tries again`, async () => {
+    const child = inMode('allow-all', replies);
+    const { chat, calls, fire } = makeChat(child);
+    for (const text of ['one', 'two']) {
+      chat.send(text);
+      await settle();
+      for (let i = 0; i < 3; i++) {
+        fire(MODE_WAIT_MS);
+        await settle();
+      }
+      assert.ok(!child.all().some((m) => ['session.send', IS_TRUSTED, UPDATE].includes(m)), child.all().join(' '));
+      assert.equal(calls.unsent.at(-1), text);
+      assert.equal(notices(chat).length, 1);
+      assert.match(notices(chat)[0], NOT_SWITCHED);
+      assert.ok(!chat.status.busy && chat.active && child.killed === 0);
+    }
+    assert.equal(calls.unsent.length, 2);
+    // Once it works, the message goes.
+    Object.assign(child.replies, { [GET_MODE]: { mode: 'manual' } });
+    chat.send('three');
+    await settle();
+    assert.equal(child.all().at(-1), 'session.send');
+    assert.deepEqual(notices(chat), []);
+  });
+}
+
+test('messages waiting behind one that is not sent go back with it', async () => {
+  const child = inMode('allow-all', { [CLEAR_MODE]: 'hang' });
+  const { chat, calls, fire } = makeChat(child);
+  chat.send('one');
+  await settle();
+  chat.send('two');
+  fire(MODE_WAIT_MS);
+  await settle();
+  assert.deepEqual([calls.unsent, chat.status.busy], [['one', 'two'], false]);
+  assert.ok(!child.all().includes('session.send'));
+});
+
+test('Stop while the mode is looked up or cleared gives the message back with no error; the next message starts over', async () => {
+  for (const [method, nth] of [[GET_MODE, 1], [CLEAR_MODE, 1], [GET_MODE, 2]]) {
+    let answer;
+    let seen = 0;
+    const child = inMode('allow-all');
+    const plain = child.replies[method];
+    child.replies[method] = (p, c, id) => {
+      if (++seen !== nth) {
+        return plain(p);
+      }
+      answer = () => c.stdout.emit('data', Buffer.from(frame({ jsonrpc: '2.0', id, result: plain(p) })));
+      return 'hang';
+    };
+    const { chat, calls, fire } = makeChat(child);
+    chat.send('stopped');
+    await settle();
+    assert.equal(child.all().at(-1), method);
+    const asked = child.all().length;
+    chat.interrupt();
+    answer();
+    await settle();
+    fire(ABORT_WAIT_MS);
+    await settle();
+    const at = `${method} ${nth}`;
+    assert.deepEqual([child.all().length, child.killed], [asked, 0], at);
+    assert.deepEqual([calls.unsent, notices(chat), chat.status.busy], [['stopped'], [], false], at);
+    chat.send('again');
+    await settle();
+    assert.deepEqual([child.state.mode, child.all().at(-1), child.all().filter((m) => m === IS_TRUSTED).length], ['manual', 'session.send', 1], at);
+  }
+});
+
+test('a runtime that exits or never answers during the check sends nothing; the one started next is checked too', async () => {
+  for (const how of ['exits', 'is killed after Stop']) {
+    const procs = [];
+    const { chat, calls, fire } = makeChat(() => (procs.push(inMode('allow-all', procs.length ? {} : { [CLEAR_MODE]: 'hang' })), procs.at(-1)));
+    chat.send('one');
+    await settle();
+    if (how === 'exits') {
+      procs[0].emit('exit', 1, null);
+    } else {
+      chat.interrupt();
+      await settle();
+      fire(ABORT_WAIT_MS);
+    }
+    await settle();
+    assert.deepEqual([calls.unsent, notices(chat).filter((n) => NOT_SWITCHED.test(n))], [['one'], []], how);
+    assert.ok(!procs[0].all().includes('session.send'), how);
+    chat.send('one');
+    await settle();
+    assert.deepEqual(procs[1].all(), ['session.resume', GET_MODE, CLEAR_MODE, GET_MODE, IS_TRUSTED, UPDATE, 'session.send'], how);
+  }
+});
+
+test('a request that comes once the turn is being stopped is rejected in every mode', async () => {
+  for (const mode of ['ask', 'read', 'edits', 'all']) {
+    const child = inMode('manual');
+    const { chat } = makeChat(child, { mode });
+    chat.send('one');
+    await settle();
+    child.event({ type: 'user.message', id: 'rec-u', data: { content: 'one' } });
+    chat.interrupt();
+    for (const [id, ask] of [['r', { kind: 'read', path: 'a.txt' }], ['w', { kind: 'write', fileName: 'a.txt' }], ['s', { kind: 'shell', possiblePaths: [] }]]) {
+      child.event({ type: 'permission.requested', id: `ev-${id}`, data: { requestId: id, permissionRequest: ask } });
+    }
+    await settle();
+    const answers = child.requests.filter((m) => m.method === 'session.permissions.handlePendingPermissionRequest').map((m) => m.params.result);
+    assert.deepEqual(answers, Array(3).fill({ kind: 'reject' }), mode);
+  }
+});
+
 // ---------- the question about a folder that is not trusted (SA-691) ----------
 
 const FOLDER = path.resolve('/w/proj');
@@ -1253,14 +1460,14 @@ test('COPILOT_ALLOW_ALL trusts the folder with no question at exactly "true", an
   }
 });
 
-test("a session opens with the user's own skill settings, read before it; without them it opens all the same", async (t) => {
+test("a session opens with the user's own skill settings, read before it", async (t) => {
   // Real folders: where an added one is, is read from the disk.
   const base = fs.mkdtempSync(path.join(os.tmpdir(), 'sa-copilot-added-'));
   t.after(() => fs.rmSync(base, { recursive: true, force: true }));
   const [added, folder] = [path.join(base, 'skills'), path.join(base, 'proj')];
   for (const dir of [added, folder]) fs.mkdirSync(dir);
   const settings = { skillDirectories: { value: [added, 'in-the-repo'] }, disabledSkills: { value: ['off'] }, ignoredSkillsLocations: { value: null } };
-  const child = fakeRuntime({ ...trusting, [IS_TRUSTED]: { trusted: true }, [SETTINGS]: { settings } });
+  const child = fakeRuntime({ ...trusting, [IS_TRUSTED]: { trusted: true }, [SETTINGS]: settingsOf({ enabled: false }, settings) });
   const told = [];
   const { chat } = makeChat(child, { launch: () => ({ exe: 'copilot', cwd: folder }), onFolderTrust: (...args) => told.push(args) });
   chat.send('one');
@@ -1271,14 +1478,6 @@ test("a session opens with the user's own skill settings, read before it; withou
   // The one in the session's folder comes with trust.
   assert.deepEqual(child.requests.find((m) => m.method === UPDATE).params.skills, { directories: [path.join(HOME, 'skills'), added, path.join(folder, 'in-the-repo')], disabledSkills: ['off'] });
   assert.deepEqual(told, [[folder, true, [path.join(HOME, 'skills'), added]]], 'told which skill folders need no trust');
-  const silent = fakeRuntime({ ...trusting, [SETTINGS]: 'hang' });
-  const s = makeChat(silent);
-  s.chat.send('one');
-  await settle(16);
-  s.fire(TRUST_WAIT_MS);
-  await settle(16);
-  assert.deepEqual(optionsOf(silent.requests.find((m) => m.method === 'session.resume').params), OPENING);
-  assert.equal(silent.methods().at(-1), 'session.send');
 });
 
 test('closing the runtime ends its stdin after runtime.shutdown; one that still does not exit is killed', async () => {
@@ -1685,4 +1884,490 @@ test('a chat that falls back to a process per message goes from Ask me to Read o
   assert.equal(notes(), 2, 'picking it says why it did not take, once');
   chat.setMode('edits');
   assert.equal(chat.mode, 'edits');
+});
+
+test("the runtime's messages and stderr are whole when a character was cut between chunks (SA-750)", async () => {
+  const child = fakeRuntime({ ...ready, 'session.resume': {}, 'session.send': {} });
+  const { chat, calls } = makeChat(child);
+  chat.send('one');
+  await settle();
+  child.event({ type: 'user.message', id: 'rec-u', data: { content: 'one' } });
+  const said = { jsonrpc: '2.0', method: 'session.event', params: { sessionId: 'sess-1', event: { type: 'assistant.message_delta', id: 'd', data: { messageId: 'm', deltaContent: 'Un café 🎨' } } } };
+  emitCut(child.stdout, frame(said), '🎨');
+  assert.equal(chat.live.pieces.find((p) => p.kind === 'text').text, 'Un café 🎨');
+  emitCut(child.stderr, 'fatal: it broke\n日本 is gone\n', '日');
+  child.emit('exit', 1, null);
+  await settle();
+  assert.match(chat.live.pieces.find((p) => p.kind === 'notice').text, /exited with code 1\. fatal: it broke 日本 is gone$/);
+  assert.ok(!calls.log.join('').includes('\uFFFD'), calls.log.join('\n'));
+});
+
+// ---------- the sandbox (docs/dev/copilot-chat.md, "The sandbox") ----------
+
+const SANDBOX_ON = "Copilot CLI's sandbox is on here, as in your Copilot CLI settings. Commands run inside it.";
+const SANDBOX_OFF = "Copilot CLI's sandbox is off now, as in your Copilot CLI settings. Commands run without it from this message on.";
+const BY_POLICY = "Your organization has turned on Copilot CLI's sandbox. Commands run inside it.";
+const NOT_APPLIED = "Copilot CLI didn't apply your sandbox setting to this session, so your message wasn't sent. End the chat and send it again.";
+const NOT_KNOWN = "Copilot CLI didn't say whether its sandbox is on, so your message wasn't sent. Send it again. If this keeps happening, update Copilot CLI.";
+const STAYS = (what) => `Copilot CLI's sandbox ${what} in your Copilot CLI settings. Commands in this chat can change that file, so the sandbox stays as it was here until you end the chat and start it again.`;
+const passed = (value, sandboxSource = 'user_enabled') => ({ sandbox: { ...SANDBOX_DEFAULTS, ...value }, sandboxSource });
+
+/**
+ * A runtime that keeps its session in the sandbox it was given, for a user whose settings have `user.value` under
+ * `sandbox`. The folder is trusted. `all()` has every request after the handshake.
+ */
+function sandboxed(user, replies = {}) {
+  let held;
+  const take = (reply) => (p) => ((held = p.permissions?.sandbox ?? (reply ? undefined : held)), reply ? { sessionId: p.sessionId } : { success: true });
+  const child = fakeRuntime({
+    ...trusting,
+    [IS_TRUSTED]: { trusted: true },
+    [SETTINGS]: () => settingsOf(user.value),
+    'session.create': take(true),
+    'session.resume': take(true),
+    [UPDATE]: take(false),
+    [GET_STATE]: () => ({ config: held ?? { enabled: false } }),
+    [HOST]: { supported: true, capabilities: [] },
+    ...replies,
+  });
+  child.all = () => child.requests.map((m) => m.method).filter((m) => m !== 'connect');
+  child.params = (method) => child.requests.filter((m) => m.method === method).map((m) => m.params);
+  return child;
+}
+
+/** A folder for the chat, with the user's Copilot CLI folder beside it, or in it. */
+function places(t, inside = false) {
+  const base = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'sa-copilot-sandboxed-')));
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  const cwd = path.join(base, 'proj');
+  const home = path.join(inside ? cwd : base, 'copilot');
+  fs.mkdirSync(cwd);
+  fs.mkdirSync(home);
+  fs.writeFileSync(path.join(home, 'settings.json'), '{}');
+  return { home, extra: { launch: () => ({ exe: 'copilot', cwd }), env: { COPILOT_HOME: home } } };
+}
+
+/** Sends `text` and waits until it has gone out or come back. Files are read on the way, so a few ticks are not enough. */
+async function sent({ chat, calls }, child, text) {
+  const count = () => child.all().filter((m) => m === 'session.send').length + calls.unsent.length;
+  const before = count();
+  chat.send(text);
+  for (const start = Date.now(); count() === before && Date.now() - start < 10_000; ) await settle(2);
+  assert.equal(count(), before + 1, `"${text}" neither went out nor came back: ${child.all().join(' ')}`);
+  await settle();
+}
+
+for (const how of ['session.resume', 'session.create']) {
+  const sessionId = how === 'session.resume' ? 'sess-1' : undefined;
+
+  test(`${how}: with the sandbox off nothing is passed, before a message or later`, async () => {
+    const child = sandboxed({ value: { enabled: false } });
+    const { chat } = makeChat(child, { sessionId });
+    chat.send('one');
+    await settle();
+    assert.deepEqual(child.all(), [SETTINGS, how, GET_MODE, GET_STATE, IS_TRUSTED, UPDATE, 'session.send']);
+    assert.deepEqual(child.params(how)[0].permissions, { request: true });
+    const id = child.params(how)[0].sessionId;
+    assert.deepEqual(child.params(UPDATE), [{ sessionId: id, ...TRUSTED }]);
+    await endTurn(child, id);
+    chat.send('two');
+    await settle();
+    assert.deepEqual(child.all().slice(7), [GET_MODE, SETTINGS, GET_STATE, 'session.send']);
+    assert.deepEqual(notices(chat), []);
+  });
+
+  test(`${how}: the user's sandbox is passed whole and confirmed before the folder's trust, and the tab says so once`, async () => {
+    const value = { enabled: true, userPolicy: { filesystem: { deniedPaths: ['/w/proj/secret'] } } };
+    const child = sandboxed({ value });
+    const { chat } = makeChat(child, { sessionId });
+    chat.send('one');
+    await settle();
+    assert.deepEqual(child.all(), [SETTINGS, how, GET_MODE, GET_STATE, HOST, IS_TRUSTED, UPDATE, 'session.send']);
+    assert.deepEqual(child.params(how)[0].permissions, { request: true, ...passed({ enabled: true, userPolicy: { ...SANDBOX_DEFAULTS.userPolicy, ...value.userPolicy } }) });
+    assert.deepEqual(notices(chat), [SANDBOX_ON]);
+    const id = child.params(how)[0].sessionId;
+    assert.deepEqual(child.params(UPDATE), [{ sessionId: id, ...TRUSTED }], "the folder's options leave it alone");
+    await endTurn(child, id);
+    chat.send('two');
+    await settle();
+    assert.deepEqual(child.all().slice(8), [GET_MODE, SETTINGS, GET_STATE, 'session.send']);
+    assert.deepEqual(notices(chat), []);
+  });
+}
+
+test('the sandbox turned on, its rules changed and turned off while a tab is open: each from the next message', async (t) => {
+  const user = { value: { enabled: false } };
+  const child = sandboxed(user);
+  const made = makeChat(child, places(t).extra);
+  await sent(made, child, 'one');
+  await endTurn(child);
+  const updates = () => child.params(UPDATE).slice(1);
+  const next = async (value, said) => {
+    user.value = value;
+    const from = child.all().length;
+    await sent(made, child, 'next');
+    const host = said.includes(SANDBOX_ON) ? [HOST] : [];
+    assert.deepEqual(child.all().slice(from), [GET_MODE, SETTINGS, UPDATE, GET_STATE, ...host, 'session.send']);
+    assert.deepEqual(notices(made.chat), said);
+    await endTurn(child);
+  };
+  await next({ enabled: true }, [SANDBOX_ON]);
+  await next({ enabled: true, allowBypass: false }, []);
+  await next({ enabled: false }, [SANDBOX_OFF]);
+  await next({ enabled: true }, [SANDBOX_ON]);
+  assert.deepEqual(updates(), [passed({ enabled: true }), passed({ enabled: true, allowBypass: false }), passed({}, 'user_disabled'), passed({ enabled: true })].map((permissions) => ({ sessionId: 'sess-1', permissions })));
+});
+
+test('where a command can change the settings, the sandbox stays as it was for as long as the chat lasts, also in a new process', async (t) => {
+  const user = { value: { enabled: false } };
+  const procs = [];
+  const { extra } = places(t, true);
+  const made = makeChat(() => (procs.push(sandboxed(user)), procs.at(-1)), extra);
+  const say = async (said) => {
+    if (!made.chat.active) {
+      made.chat.send('again');
+      for (const start = Date.now(); !procs.at(-1).all().includes('session.send') && Date.now() - start < 10_000; ) await settle(2);
+      await settle();
+    } else {
+      await sent(made, procs.at(-1), 'next');
+    }
+    assert.deepEqual(notices(made.chat), said);
+    await endTurn(procs.at(-1));
+  };
+  await say([]);
+  // On counts at once here too.
+  user.value = { enabled: true };
+  await say([SANDBOX_ON]);
+  assert.equal(procs[0].params(UPDATE).length, 2);
+  user.value = { enabled: false };
+  await say([STAYS('was turned off')]);
+  await say([]);
+  user.value = { enabled: true, userPolicy: { filesystem: { readwritePaths: ['/'] } } };
+  await say([STAYS('has other rules now')]);
+  assert.equal(procs[0].params(UPDATE).length, 2, 'nothing was passed on');
+  user.value = { enabled: false };
+  procs[0].emit('exit', 1, null);
+  await settle();
+  await say([STAYS('was turned off')]);
+  assert.equal(procs.length, 2);
+  assert.deepEqual(procs[1].params('session.resume')[0].permissions, { request: true, ...passed({ enabled: true }) });
+  // The chat started again follows the settings.
+  const child = sandboxed(user);
+  const again = makeChat(child, extra);
+  await sent(again, child, 'one');
+  assert.deepEqual([child.params('session.resume')[0].permissions, notices(again.chat)], [{ request: true }, []]);
+});
+
+test('a session opened again after the runtime exited gets the sandbox again', async () => {
+  const procs = [];
+  const { chat } = makeChat(() => (procs.push(sandboxed({ value: { enabled: true } })), procs.at(-1)));
+  chat.send('one');
+  await settle();
+  await endTurn(procs[0]);
+  procs[0].emit('exit', 1, null);
+  await settle();
+  chat.send('two');
+  await settle();
+  assert.deepEqual(procs.map((p) => p.params('session.resume')[0].permissions), Array(2).fill({ request: true, ...passed({ enabled: true }) }));
+  assert.equal(procs[1].all().at(-1), 'session.send');
+});
+
+for (const [what, reply] of [
+  ['no answer', 'hang'],
+  ['an error', new Error('boom')],
+  ['no settings', {}],
+  ['no sandbox among them', { settings: {} }],
+  ['one of another shape', settingsOf({ enabled: 'yes' })],
+]) {
+  test(`the sandbox setting not known (${what}): no session is opened and the message comes back; the next one tries again`, async () => {
+    for (const sessionId of ['sess-1', undefined]) {
+      const child = sandboxed({ value: { enabled: true } }, { [SETTINGS]: reply });
+      const { chat, calls, fire } = makeChat(child, { sessionId });
+      chat.send('one');
+      await settle();
+      fire(SANDBOX_WAIT_MS);
+      await settle();
+      assert.deepEqual(child.all(), [SETTINGS]);
+      assert.deepEqual([calls.unsent, notices(chat), chat.status.busy], [['one'], [NOT_KNOWN], false]);
+      child.replies[SETTINGS] = settingsOf({ enabled: true });
+      chat.send('two');
+      await settle();
+      assert.equal(child.all().at(-1), 'session.send');
+      assert.deepEqual(notices(chat), [SANDBOX_ON]);
+      // In an open session it holds the message back as well.
+      await endTurn(child, sessionId ?? child.params('session.create')[0].sessionId);
+      child.replies[SETTINGS] = reply;
+      const from = child.all().length;
+      chat.send('three');
+      await settle();
+      fire(SANDBOX_WAIT_MS);
+      await settle();
+      assert.deepEqual(child.all().slice(from), [GET_MODE, SETTINGS]);
+      assert.deepEqual([calls.unsent, notices(chat)], [['one', 'three'], [NOT_KNOWN]]);
+    }
+  });
+}
+
+test('a settings file that turns the sandbox on but that Copilot CLI can not read: the message comes back, and the tab names the file', async (t) => {
+  const { home, extra } = places(t);
+  const file = path.join(home, 'settings.json');
+  fs.writeFileSync(file, '{"sandbox":{"enabled":"true"}}');
+  const child = sandboxed({}, { [SETTINGS]: { settings: { sandbox: { value: SANDBOX_DEFAULTS, default: SANDBOX_DEFAULTS, isDefault: true } } } });
+  const made = makeChat(child, extra);
+  await sent(made, child, 'one');
+  assert.deepEqual(child.all(), [SETTINGS]);
+  assert.deepEqual(notices(made.chat), [`Copilot CLI can't read its settings in ${file}, which name the sandbox, so your message wasn't sent. Correct the file, then send it again.`]);
+  fs.writeFileSync(file, '{}');
+  await sent(made, child, 'two');
+  assert.deepEqual([made.calls.unsent, child.all().at(-1), notices(made.chat)], [['one'], 'session.send', []]);
+});
+
+const NO_METHOD = Object.assign(new Error('Unhandled method'), { code: -32601 });
+for (const [what, reply] of [
+  ['says it is off', { config: { enabled: false } }],
+  ['says so in another form', { config: { enabled: 'true' } }],
+  ['says nothing', null],
+  ['does not have the call', NO_METHOD],
+  ['does not answer', 'hang'],
+]) {
+  test(`the sandbox should be on and the runtime ${what}: nothing is sent or loaded, and the next message passes it on again`, async () => {
+    const child = sandboxed({ value: { enabled: true } }, { [GET_STATE]: reply });
+    const { chat, calls, fire } = makeChat(child);
+    for (const text of ['one', 'two']) {
+      chat.send(text);
+      await settle();
+      fire(SANDBOX_WAIT_MS);
+      await settle();
+      assert.deepEqual([calls.unsent.at(-1), notices(chat), chat.status.busy], [text, [NOT_APPLIED], false]);
+    }
+    assert.deepEqual(child.all(), [SETTINGS, 'session.resume', GET_MODE, GET_STATE, GET_MODE, SETTINGS, UPDATE, GET_STATE]);
+    assert.deepEqual(child.params(UPDATE), [{ sessionId: 'sess-1', permissions: passed({ enabled: true }) }]);
+    child.replies[GET_STATE] = { config: { enabled: true } };
+    chat.send('three');
+    await settle();
+    assert.deepEqual(child.all().slice(8), [GET_MODE, SETTINGS, UPDATE, GET_STATE, HOST, IS_TRUSTED, UPDATE, 'session.send']);
+  });
+}
+
+for (const reply of [new Error('boom'), { success: false }, null, 'hang']) {
+  for (const [from, to] of [[false, true], [true, false]]) {
+    test(`a change of the sandbox to ${to ? 'on' : 'off'} that is not confirmed (${reply instanceof Error ? 'an error' : JSON.stringify(reply)}) sends nothing, and is passed on again`, async (t) => {
+      const user = { value: { enabled: from } };
+      const child = sandboxed(user);
+      const made = makeChat(child, places(t).extra);
+      await sent(made, child, 'one');
+      await endTurn(child);
+      const works = child.replies[UPDATE];
+      child.replies[UPDATE] = reply;
+      user.value = { enabled: to };
+      const until = child.params(UPDATE).length;
+      made.chat.send('two');
+      for (const start = Date.now(); child.params(UPDATE).length === until && Date.now() - start < 10_000; ) await settle(2);
+      await settle();
+      made.fire(SANDBOX_WAIT_MS);
+      await settle();
+      assert.equal(child.all().at(-1), UPDATE);
+      assert.deepEqual([made.calls.unsent, notices(made.chat)], [['two'], [NOT_APPLIED]]);
+      child.replies[UPDATE] = works;
+      await sent(made, child, 'three');
+      assert.deepEqual(child.params(UPDATE).at(-1).permissions, passed({ enabled: to }, to ? 'user_enabled' : 'user_disabled'));
+      assert.deepEqual([child.all().at(-1), notices(made.chat)], ['session.send', [to ? SANDBOX_ON : SANDBOX_OFF]]);
+    });
+  }
+}
+
+test("a sandbox the user's organization turned on: the tab says whose it is, once, and the runtime is told nothing", async () => {
+  const child = sandboxed({ value: { enabled: false } }, { [GET_STATE]: { config: { enabled: true } } });
+  const { chat, fire } = makeChat(child);
+  chat.send('one');
+  await settle();
+  assert.deepEqual([child.params('session.resume')[0].permissions, notices(chat)], [{ request: true }, [BY_POLICY]]);
+  await endTurn(child);
+  // No answer later on is not one that says it is off.
+  child.replies[GET_STATE] = 'hang';
+  chat.send('two');
+  await settle();
+  fire(SANDBOX_WAIT_MS);
+  await settle();
+  assert.deepEqual([child.all().at(-1), notices(chat), child.params(UPDATE).length], ['session.send', [], 1]);
+});
+
+test("the sandbox off and a runtime that can't be asked about it: the message goes", async () => {
+  const child = sandboxed({ value: { enabled: false } }, { [GET_STATE]: NO_METHOD });
+  const { chat, calls } = makeChat(child);
+  chat.send('one');
+  await settle();
+  assert.deepEqual([child.all().at(-1), calls.unsent, notices(chat)], ['session.send', [], []]);
+});
+
+test("a computer that can't run the sandbox: it stays on, and the tab says why commands fail; not known, it says only that it is on", async () => {
+  for (const [host, said] of [
+    [{ supported: false, reason: 'No backend here.', capabilities: [] }, "Copilot CLI's sandbox is on here, as in your Copilot CLI settings, but this computer can't run it, so commands fail: No backend here. To run them without it, type /sandbox disable in Copilot CLI in a terminal."],
+    [NO_METHOD, SANDBOX_ON],
+    [{}, SANDBOX_ON],
+  ]) {
+    const child = sandboxed({ value: { enabled: true } }, { [HOST]: host });
+    const { chat } = makeChat(child);
+    chat.send('one');
+    await settle();
+    assert.deepEqual([notices(chat), child.all().at(-1)], [[said], 'session.send']);
+  }
+});
+
+test('Stop during each request about the sandbox gives the message back with no error, and asks nothing more', async (t) => {
+  for (const method of [SETTINGS, UPDATE, GET_STATE, HOST]) {
+    const user = { value: { enabled: false } };
+    const child = sandboxed(user);
+    const made = makeChat(child, places(t).extra);
+    await sent(made, child, 'one');
+    await endTurn(child);
+    user.value = { enabled: true };
+    const plain = child.replies[method];
+    const result = (p) => (typeof plain === 'function' ? plain(p) : plain);
+    let answer;
+    child.replies[method] = (p, c, id) => {
+      answer = () => c.stdout.emit('data', Buffer.from(frame({ jsonrpc: '2.0', id, result: result(p) })));
+      return 'hang';
+    };
+    made.chat.send('stopped');
+    for (const start = Date.now(); !answer && Date.now() - start < 10_000; ) await settle(2);
+    const asked = child.all().length;
+    made.chat.interrupt();
+    answer();
+    for (const start = Date.now(); !made.calls.unsent.length && Date.now() - start < 10_000; ) await settle(2);
+    assert.deepEqual([child.all().slice(asked), made.calls.unsent, notices(made.chat), child.killed], [[], ['stopped'], [], 0], method);
+    child.replies[method] = plain;
+    await sent(made, child, 'again');
+    assert.deepEqual([child.all().at(-1), notices(made.chat)], ['session.send', [SANDBOX_ON]], method);
+  }
+});
+
+// The session stays open when its first message doesn't get as far as the sandbox.
+for (const [how, method] of [
+  ['stopped while the session opens (the settings)', SETTINGS],
+  ['stopped while the session opens (session.resume)', 'session.resume'],
+  ['stopped during the mode check', GET_MODE],
+  ['refused by the mode check', undefined],
+]) {
+  for (const to of [true, false]) {
+    test(`a first message ${how}, then the sandbox turned ${to ? 'on' : 'off'}: the next message reads the setting again`, async (t) => {
+      const user = { value: { enabled: !to } };
+      const child = sandboxed(user);
+      const made = makeChat(child, places(t).extra);
+      const replaced = method ?? GET_MODE;
+      const plain = child.replies[replaced];
+      let answer;
+      child.replies[replaced] = method
+        ? (p, c, id) => {
+            const result = typeof plain === 'function' ? plain(p) : plain;
+            answer = () => c.stdout.emit('data', Buffer.from(frame({ jsonrpc: '2.0', id, result })));
+            return 'hang';
+          }
+        : { mode: 'allow-all' };
+      made.chat.send('one');
+      if (method) {
+        for (const start = Date.now(); !answer && Date.now() - start < 10_000; ) await settle(2);
+        made.chat.interrupt();
+        answer();
+      }
+      for (const start = Date.now(); !made.calls.unsent.length && Date.now() - start < 10_000; ) await settle(2);
+      assert.deepEqual([made.calls.unsent, child.killed, notices(made.chat).length], [['one'], 0, method ? 0 : 1]);
+      child.replies[replaced] = plain;
+      user.value = { enabled: to };
+      const from = child.all().length;
+      await sent(made, child, 'two');
+      assert.deepEqual(child.all().slice(from), [GET_MODE, SETTINGS, UPDATE, GET_STATE, ...(to ? [HOST] : []), IS_TRUSTED, UPDATE, 'session.send']);
+      assert.deepEqual(child.params(UPDATE)[0].permissions, passed({ enabled: to }, to ? 'user_enabled' : 'user_disabled'));
+      assert.deepEqual([child.params('session.resume').length, notices(made.chat)], [1, to ? [SANDBOX_ON] : []]);
+    });
+  }
+}
+
+/** Requests to leave the sandbox, each one that a mode or "Allow for this session" would approve without the flag. */
+const LEAVING = Object.entries({
+  'a read in the folder': { kind: 'read', path: 'secret/a.txt' },
+  'a write in the folder': file('c-write', 'secret/a.txt'),
+  'a command': echo('c-shell'),
+  'an MCP tool': { kind: 'mcp', serverName: 's', toolName: 't' },
+  'a custom tool': { kind: 'custom-tool', toolName: 't' },
+  memory: { kind: 'memory' },
+}).flatMap(([what, ask]) => [
+  [what, { ...ask, requestSandboxBypass: true }],
+  [`${what}, permissive`, { ...ask, requestSandboxBypass: true, requestSandboxPermissive: true }],
+  [`${what}, by the permissive flag alone`, { ...ask, requestSandboxPermissive: true }],
+]);
+
+for (const mode of ['read', 'edits', 'all']) {
+  test(`${mode}: every request to leave the sandbox is declined`, () => {
+    for (const [what, ask] of LEAVING) {
+      assert.deepEqual(permissionAnswer(mode, ask, inFolder), { kind: 'user-not-available' }, what);
+    }
+  });
+}
+
+test('Ask me: every request to leave the sandbox gets a card, which offers no Allow for this session', async () => {
+  const { chat, child } = await asking();
+  LEAVING.forEach(([, ask], i) => child.event(request(`r${i}`, ask)));
+  await settle();
+  assert.deepEqual([answersOf(child), cards(chat).length], [[], LEAVING.length]);
+  assert.ok(cards(chat).every((c) => c.copilot.session === undefined));
+  assert.ok(chat.answer('r0', true));
+  assert.deepEqual(answersOf(child), [['r0', { kind: 'approve-once', approvedInteractively: true }]]);
+});
+
+test('Allow for this session, given before, does not cover a request to leave the sandbox', async () => {
+  const { chat, child } = await asking();
+  for (const [id, ask] of [['w', file('c1')], ['s', echo('c2', 'node')], ['m', { kind: 'mcp', serverName: 's', toolName: 't' }]]) {
+    child.event(request(id, ask));
+    await settle();
+    assert.ok(chat.answer(id, true, 'session'), id);
+    child.event(request(`${id}-again`, ask));
+    await settle();
+    assert.deepEqual(waiting(chat), [], `${id}: covered`);
+    child.event(request(`${id}-leaves`, { ...ask, requestSandboxBypass: true }));
+    await settle();
+    assert.deepEqual(waiting(chat), [`${id}-leaves`]);
+    chat.answer(`${id}-leaves`, false);
+  }
+});
+
+test('a mode picked while a request to leave the sandbox waits declines it, and the card says so', async () => {
+  for (const mode of ['read', 'edits', 'all']) {
+    const { chat, child } = await asking();
+    child.event(request('w', { ...file('cw'), requestSandboxBypass: true }));
+    child.event(request('s', { ...echo('cs'), requestSandboxPermissive: true }));
+    await settle();
+    chat.setMode(mode);
+    await settle();
+    assert.deepEqual(answersOf(child), [['w', { kind: 'user-not-available' }], ['s', { kind: 'user-not-available' }]], mode);
+    assert.deepEqual(cards(chat).map((c) => [c.state, c.copilot.byMode]), Array(2).fill(['denied', mode]));
+  }
+});
+
+test('a request to leave the sandbox that a mode declined has a note of its own, also when the command ends as one that ran', async () => {
+  const { chat, child } = await asking({ mode: 'all' });
+  const LEFT = (tools, they = 'it') => `Declined ${tools}: ${they} asked to run outside the sandbox. "Ask me" shows you such requests, from the next tool call.`;
+  const start = (toolCallId, toolName) => child.event({ type: 'tool.execution_start', id: `st-${toolCallId}`, data: { toolCallId, toolName, arguments: {} } });
+  const end = (toolCallId, rest) => child.event({ type: 'tool.execution_complete', id: `en-${toolCallId}`, data: { toolCallId, ...rest } });
+  start('cs', 'powershell');
+  child.event(request('s', { ...echo('cs'), requestSandboxBypass: true }));
+  await settle();
+  assert.deepEqual(notices(chat), [LEFT('powershell')], 'before the call ends');
+  end('cs', { success: true, result: { content: 'Access is denied.' } });
+  start('cw', 'create');
+  child.event(request('w', { ...file('cw'), requestSandboxBypass: true }));
+  end('cw', { success: false, error: { code: 'denied', message: 'no' } });
+  await settle();
+  assert.deepEqual(notices(chat), [LEFT('powershell and create', 'they')], 'no note that another mode would let it run');
+  // Another declined call has the usual note, beside it.
+  start('cu', 'web_fetch');
+  child.event(request('u', { kind: 'url', toolCallId: 'cu', url: 'https://example.com' }));
+  end('cu', { success: false, error: { code: 'denied', message: 'no' } });
+  // A subagent's call has no row here.
+  child.event(request('sub', { ...echo('elsewhere'), requestSandboxBypass: true }, { agentId: 'a1' }));
+  await settle();
+  const said = notices(chat);
+  assert.equal(said.length, 2);
+  assert.equal(said[0], LEFT('powershell, create and shell', 'they'));
+  assert.match(said[1], /^Declined web_fetch: Allow all tools keeps to the session's folder/);
 });

@@ -1,5 +1,5 @@
 import { randomBytes, randomUUID } from 'crypto';
-import { appendFileSync, existsSync, lstatSync, readFileSync, realpathSync, statSync } from 'fs';
+import { appendFileSync, existsSync, lstatSync, statSync } from 'fs';
 import * as fs from 'fs/promises';
 import * as os from 'os';
 import * as path from 'path';
@@ -28,18 +28,19 @@ import {
   unsafeShellPath,
 } from './copilotChat';
 import { chatReplyingRenameMessage, chatStepBeforeRename, copilotSessionDir, CopilotSessionOpenError, renameCopilotSession } from './copilotRename';
+import { readCopilotTodos } from './copilotTodos';
 import { formatRelative, isInside } from './format';
 import { buildHandoff, collectHandoffFacts, collectTranscriptFacts } from './handoff';
 import { copiedFolder, launchFolder, unsafeInCopiedFolder } from './launchFolder';
 import { liveLabel, LiveSessions, liveWarning, readRunningTasks, registryDirFor, tasksOf } from './liveSessions';
 import { GroupBy, projectName, projectPath, SessionModel, workspaceFolderPaths } from './model';
 import { NewChatModeItem, newChatModeItems, settingValueFor } from './newChatMode';
-import { runGit } from './programs';
+import { runGit, thisComputer } from './programs';
 import { isEmptyQuery, parseQuery, VaultRoleOf } from './query';
 import { askFrom, ITEM_PICKER_CONTEXT, menuWebview, MenuView, RowPickers, SESSION_PICKER_CONTEXT, showFrom } from './rowPickers';
 import { SessionInfo, SessionSource } from './sessionParser';
 import { defaultCopilotDir, defaultProjectsDir, defaultVsCodeUserDirs, SessionStore, SourceRoots, sortTime, writeCustomTitle } from './sessionStore';
-import { canRename, canResumeIn, continueFolderWarning, CONTINUE_TARGETS, ContinueTarget, isClaude, oneClickContinueTarget, sessionKey, SOURCE_IDS, SOURCES, sourceOf, toSources } from './sources';
+import { canRename, canResumeIn, continueFolderWarning, CONTINUE_TARGETS, ContinueTarget, folderOpenHere, isClaude, oneClickContinueTarget, sessionKey, SOURCE_IDS, SOURCES, sourceOf, toSources, vscodeChatHandoff } from './sources';
 import { parseTranscriptFor } from './transcripts';
 import { OverviewPanel } from './overviewPanel';
 import { SESSION_VAULT_ITEM_COMMAND, SidebarView } from './sidebarView';
@@ -63,7 +64,7 @@ import { WorkerStarter } from './vaultWorkerStart';
 import { WorkerRepoSettings } from './workerRepoSettings';
 import { discardUnusedWorktree } from './workerWorktrees';
 import { readIfThere, repoTrusted } from './workerSettings';
-import { gh, recordedWorktrees, registerWorkerWorktrees } from './workerWorktreesWiring';
+import { gh, recordedWorktrees, registerWorkerWorktrees, workerGit } from './workerWorktreesWiring';
 import { OPEN_VAULT_ITEM_COMMAND, VAULT_ROW_MENU } from './vaultRowMenu';
 import { ADD_AGENTS_COMMAND, AgentAdder } from './vaultAgentsCommand';
 import { CREATE_VAULT_COMMAND, VaultCreator } from './vaultCreateCommand';
@@ -77,18 +78,18 @@ import {
   claudeShell,
   ClaudeStart,
   claudeStartRefusal,
-  CommandEnv,
+  copilotCommand,
+  copilotShell,
   pathRefusal,
   scriptMessageNeedsFile,
   scriptSafeName,
-  terminalCommandParts,
   typedThroughOtherScript,
   unsafeInScript,
 } from './terminalCommand';
-import { TerminalEnvSettings } from './terminalEnv';
+import { setsVariable, TerminalEnvSettings } from './terminalEnv';
 import { keptWarmStatus, keptWarmSummary } from './keepWarmView';
 import { ComposerTarget, logChat, registerEditContentProvider, registerGitContentProvider, timeOfDay, TranscriptPanels } from './transcriptPanel';
-import { requireOnOwnRepo } from './vaultGitEnv';
+import { requireOnOwnRepo, terminalGitEnv } from './vaultGitEnv';
 import { AgentVaultHost, BUNDLED_HOST_PATH, BUNDLED_RULES_PATH, VaultModules } from './vaultHost';
 import { personalVaultConfirmed, VaultConfigFile, VaultInjection } from './vaultInjection';
 import {
@@ -117,9 +118,9 @@ const LIVE_POLL_MS = 10_000;
 const LOG_RELOAD_DELAY_MS = 1500;
 /**
  * The longest a changed log waits for that quiet. One timer serves every session, so without a limit a single busy one
- * would keep all the others from being brought up to date. A pass checks every log and parses the changed ones again:
- * about 30 ms with 273 sessions and nothing changed, and 445 ms once to parse those that had. At most one every 5 s keeps
- * even that under a tenth of the time.
+ * would keep all the others from being brought up to date. A pass checks every log and parses the changed ones again, a
+ * session's main log and its subagents' each by itself (subagentLogs.ts). A main log takes up to about 0.8 s, so at most
+ * one pass every 5 s.
  */
 const LOG_RELOAD_MAX_WAIT_MS = 5000;
 /** Where the plan usage limits a chat last read are kept (globalState), so every window and the next start show them. */
@@ -317,15 +318,6 @@ function chatSessionUri(id: string): vscode.Uri {
   return vscode.Uri.from({ scheme: 'vscode-chat-session', authority: 'local', path: `/${encoded}` });
 }
 
-/** What a command setting is looked up against: this machine's platform, PATH and files. */
-function commandEnv(): CommandEnv {
-  return {
-    platform: process.platform,
-    pathEnv: process.env.PATH ?? process.env.Path ?? '',
-    isFile: (p) => !!statSync(p, { throwIfNoEntry: false })?.isFile(),
-  };
-}
-
 /**
  * The folder for a Claude Code terminal whose session's folder is gone, when finding `claude` depends on it (SA-532):
  * the first workspace folder, else the home folder. The `terminal.integrated.cwd` setting is not read, since VS Code
@@ -343,41 +335,20 @@ function terminalEnvSettings(): TerminalEnvSettings {
   return { env: get('env'), defaultProfile: get('defaultProfile'), profiles: get('profiles') };
 }
 
+/** What a command setting is looked up against, for a terminal in `cwd`. */
 function claudeCommandEnv(cwd: string | undefined): ClaudeCommandEnv {
-  const orUndefined = (read: () => string) => {
-    try {
-      return read();
-    } catch {
-      return undefined;
-    }
-  };
   return {
-    ...commandEnv(),
-    // A Windows app alias (in Microsoft\WindowsApps) cannot be read, only started: VS Code counts EACCES as found too.
-    isFile: (p) => {
-      try {
-        return !!statSync(p, { throwIfNoEntry: false })?.isFile();
-      } catch (err) {
-        return (err as NodeJS.ErrnoException).code === 'EACCES';
-      }
-    },
+    ...thisComputer(),
     cwd,
     chooseCwd: defaultTerminalFolder,
-    pathExt: process.env.PATHEXT,
-    readText: (p) => orUndefined(() => readFileSync(p, 'utf8')),
-    realPath: (p) => orUndefined(() => realpathSync.native(p)),
     env: process.env,
     folders: (vscode.workspace.workspaceFolders ?? []).map((f) => ({ name: f.name, path: f.uri.scheme === 'file' ? f.uri.fsPath : undefined })),
   };
 }
 
-/**
- * The copilotCommand setting as executable + leading arguments: a value that is an existing path is kept whole; on Windows a
- * bare name is found on the PATH, an npm `.cmd` shim included (terminalCommandParts), since that is how npm installs
- * Copilot CLI there.
- */
-function copilotCommandParts(): string[] {
-  return terminalCommandParts(config().get<string>('copilotCommand', 'copilot'), 'copilot', commandEnv(), true);
+/** How the copilotCommand setting starts Copilot CLI as the process of a terminal in `cwd`. */
+function copilotForTerminal(cwd: string | undefined): ClaudeCommand {
+  return copilotCommand(config().get<string>('copilotCommand', 'copilot'), { ...claudeCommandEnv(cwd), otherPath: setsVariable('PATH', terminalEnvSettings()) });
 }
 
 /**
@@ -511,19 +482,10 @@ export function activate(context: vscode.ExtensionContext): void {
   // set), once its sessions are drawn; the rows, the transcripts and the item panels read the links from here.
   const vaultLinks = new SessionVaultLinks({
     host: agentVaultHost,
+    sessions: () => model.allSessions,
     folder: () => vscode.workspace.getConfiguration(CONFIG).get<string>(VAULT_FOLDER_SETTING, '') ?? '',
   });
   context.subscriptions.push({ dispose: () => vaultLinks.dispose() });
-  /** git for the workers' worktrees, with no shell. `timeout` 0 is none, for a removal. */
-  const workerGit = (args: string[], cwd: string, timeout = 30_000): Promise<string> =>
-    new Promise((resolve, reject) =>
-      runGit(args, { cwd, timeout, windowsHide: true, maxBuffer: 64 * 1024 * 1024 }, (err, stdout, stderr) =>
-        // git missing or not runnable (ENOENT, EACCES) is told apart from git refusing the folder (SA-438).
-        err
-          ? reject(Object.assign(new Error(String(stderr || err.message).trim()), typeof err.code === 'string' ? { notRun: true, code: err.code } : {}))
-          : resolve(stdout),
-      ),
-    );
   /** Whether something is at `p`; true also when that can't be told. */
   const isThere = (p: string): boolean => {
     try {
@@ -810,6 +772,7 @@ export function activate(context: vscode.ExtensionContext): void {
     editor: vaultEditor,
     pickers: vaultItemPickers,
     memento: context.globalState,
+    unsentDir: context.globalStorageUri && path.join(context.globalStorageUri.fsPath, 'vault-unsent-text'),
     log: logChat,
     revealInOS,
     // Its Sessions section (SA-437): from the sessions already loaded, with no scan of its own.
@@ -833,6 +796,7 @@ export function activate(context: vscode.ExtensionContext): void {
     },
   });
   context.subscriptions.push(
+    vaultItems,
     vscode.window.registerWebviewViewProvider(VaultView.viewId, vaultView),
     vscode.commands.registerCommand(OPEN_VAULT_TAB_COMMAND, () => vaultTab.open()),
     vscode.commands.registerCommand(CREATE_VAULT_COMMAND, () => vaultCreator.run()),
@@ -1248,8 +1212,8 @@ export function activate(context: vscode.ExtensionContext): void {
   /**
    * `--additional-mcp-config @<file>` for a Copilot CLI terminal started as its own process (SA-431), recorded under
    * `sessionId`, with the terminal's variables for it (copilotTerminalEnv); no arguments while the server is off. Copilot
-   * CLI is often an npm .cmd shim that cmd.exe runs, so the path is checked as for a typed line (vaultShellFile); the
-   * terminal quotes an argument with a space itself.
+   * CLI may be a script that cmd.exe runs, and VS Code fills in variables, so the path is checked as for a typed line
+   * (vaultShellFile); the terminal quotes an argument with a space itself.
    */
   const vaultCopilotTerminal = async (sessionId: string, other: boolean): Promise<{ args: string[]; options?: Pick<vscode.TerminalOptions, 'env'> }> => {
     const file = await vaultShellFile(typedPath(other));
@@ -1493,7 +1457,13 @@ export function activate(context: vscode.ExtensionContext): void {
           command,
           { cwd: opts.cwd, name: opts.name, message: opts.prompt },
           (l) => claudeNewSessionArgs({ agent: opts.agent }, l.name, l.message, l.lead, l.sessionId),
-          (shell) => vscode.window.createTerminal({ ...claudeTerminalOptions(`Claude Code · ${opts.name.slice(0, 40)}`, opts.cwd), ...shell }),
+          // The worker's own git works on its folder's repository too, as workerGit does.
+          (shell) =>
+            vscode.window.createTerminal({
+              ...claudeTerminalOptions(`Claude Code · ${opts.name.slice(0, 40)}`, opts.cwd),
+              ...shell,
+              env: { ...terminalGitEnv(process.env), ...shell.env },
+            }),
         );
       } catch (err) {
         // createTerminal's, say: claudeTerminal tells of claudeShell's itself. Told here, so the worktree goes as for any
@@ -1763,9 +1733,10 @@ export function activate(context: vscode.ExtensionContext): void {
     if (command) {
       terminal = await claudeTerminal(command, { cwd, resumes: session.id }, (l) => claudeResumeArgs(session.id, overrides, undefined, l.lead), open);
     } else {
-      const [shellPath, ...shellArgs] = copilotCommandParts();
+      const copilot = copilotForTerminal(cwd);
       const lead = await vaultCopilotTerminal(session.id, other);
-      terminal = open({ shellPath, shellArgs: [...shellArgs, ...lead.args, ...copilotTerminalArgs(session.id, overrides.model)], ...lead.options });
+      const shell = copilotShell(copilot, [...lead.args, ...copilotTerminalArgs(session.id, overrides.model)]);
+      terminal = open({ ...shell, ...(shell.env || lead.options?.env ? { env: { ...shell.env, ...lead.options?.env } } : {}) });
     }
     if (terminal === 'taken') {
       return continueInTerminal(session, overrides, transcript, answered);
@@ -1787,9 +1758,11 @@ export function activate(context: vscode.ExtensionContext): void {
   /**
    * Sends what was typed in a transcript's message box: as the next prompt of this same session where its tool can
    * take one, otherwise as the request at the end of a handoff to a new session in `target`. The CLIs send it at once,
-   * as does VS Code Chat and a new Chat here tab; the Claude Code chat can only place it in its input box. `pickModel`
+   * as does a new Chat here tab, and VS Code Chat when the session's folder is open in this window (continueInChat); the
+   * Claude Code chat can only place it in its input box. `pickModel`
    * asks for a model, an effort and an agent first (CLIs only; no agent when resuming in Claude Code). Resolves to true once it
-   * has gone, so the transcript can close.
+   * has gone, so the transcript can close; to false when it was refused, or left unsent in VS Code Chat, so the
+   * transcript stays open with the text in its box.
    */
   const sendMessage = async (
     session: SessionInfo,
@@ -1893,7 +1866,7 @@ export function activate(context: vscode.ExtensionContext): void {
       vscode.window.showErrorMessage(`Could not read session log: ${(err as Error).message}`);
       return false;
     }
-    const facts = isClaude(session) ? collectHandoffFacts(log) : collectTranscriptFacts(parseTranscriptFor(session, log), cwd || undefined);
+    const facts = isClaude(session) ? collectHandoffFacts(log) : collectTranscriptFacts(parseTranscriptFor(session, log), cwd || undefined, sourceOf(session) === 'copilot-cli' ? readCopilotTodos(session.filePath) : undefined);
     // A handoff saved to a scratchpad may since have been cleaned up.
     facts.handoffNotes = facts.handoffNotes?.filter((n) => /^https?:/.test(n) || statSync(n, { throwIfNoEntry: false })?.isFile());
     // The Claude Code chat, and Chat here, are the same assistant as its CLI, so they get the same handoff.
@@ -2076,18 +2049,25 @@ export function activate(context: vscode.ExtensionContext): void {
 
   /**
    * A new VS Code chat in agent mode with the handoff in its input box, for you to review, pick a model and send; or,
-   * with `send` (the handoff ends with a request from the message box), sent straight away.
+   * with `send` (the handoff ends with a request from the message box), sent straight away. Every way into VS Code Chat
+   * ends here, so this is where a request for a folder that isn't open in this window stays unsent (vscodeChatHandoff).
+   * Resolves to false then, and when VS Code's chat commands fail: what was typed stays in the transcript, since VS Code
+   * before 1.151 can empty the chat's box again while it loads an earlier chat.
    */
   const continueInChat = async (session: SessionInfo, handoff: string, send = false): Promise<boolean> => {
-    await vscode.commands.executeCommand('workbench.action.chat.newChat');
-    await vscode.commands.executeCommand('workbench.action.chat.open', { mode: 'agent', query: handoff, isPartialQuery: !send });
     const cwd = projectPath(session);
-    if (cwd && !workspaceFolderPaths().some((f) => isInside(cwd, f))) {
-      vscode.window.showInformationMessage(
-        `The handoff is in a new chat. That chat works in this window's folder, not in ${cwd}, where the session ran.`,
-      );
+    const plan = vscodeChatHandoff(cwd, !!cwd && existsSync(cwd), workspaceFolderPaths(), send);
+    try {
+      await vscode.commands.executeCommand('workbench.action.chat.newChat');
+      await vscode.commands.executeCommand('workbench.action.chat.open', { mode: 'agent', query: handoff, isPartialQuery: !plan.send });
+    } catch (err) {
+      vscode.window.showErrorMessage(`Could not open a VS Code chat: ${(err as Error).message}`);
+      return false;
     }
-    return true;
+    if (plan.notice) {
+      vscode.window.showInformationMessage(plan.notice);
+    }
+    return plan.send || !send;
   };
 
   /**
@@ -2102,7 +2082,7 @@ export function activate(context: vscode.ExtensionContext): void {
       return false;
     }
     const cwd = projectPath(session);
-    if (cwd && !workspaceFolderPaths().some((f) => isInside(cwd, f))) {
+    if (!folderOpenHere(cwd, workspaceFolderPaths())) {
       vscode.window.showInformationMessage(
         `The handoff is in a new Claude Code chat. That chat works in this window's folder, not in ${cwd}, where the session ran.`,
       );
@@ -2425,6 +2405,8 @@ export function activate(context: vscode.ExtensionContext): void {
         return !!choice && continueInNewSession(s, choice.overrides, choice.target, undefined, false, view);
       })(arg),
     ),
+    // The card's right-click, and the row in a transcript's ⌄.
+    vscode.commands.registerCommand('claudeSessions.forkSession', withClaudeSession('Fork Session', (s) => transcripts.openFork(s))),
     vscode.commands.registerCommand('claudeSessions.newClaudeSession', () => newClaudeSession()),
     vscode.commands.registerCommand('claudeSessions.newChatSession', () => newChatSession()),
     vscode.commands.registerCommand('claudeSessions.newCopilotChatSession', () => newCopilotChatSession()),
@@ -2536,7 +2518,7 @@ async function pickContinuation(
   keepWarm = false,
   copy = false,
   view?: MenuView,
-): Promise<{ target: ContinueTarget; overrides: Overrides } | 'keepWarm' | SessionCopyCommand | undefined> {
+): Promise<{ target: ContinueTarget; overrides: Overrides } | 'keepWarm' | 'forkSession' | SessionCopyCommand | undefined> {
   const title = 'Continue in New Session';
   const own = sourceOf(session);
   const claudeChat = !!vscode.extensions.getExtension(CLAUDE_CODE_EXTENSION);
@@ -2579,14 +2561,23 @@ async function pickContinuation(
   };
   // From the transcript's ⌄ only: the copy and reveal entries, set apart from the tools by a line.
   const copyPicks = copy ? sessionCopyPicks(session) : [];
+  // From there too: a copy of this session, which goes on beside it (SA-737).
+  const forkPick: ValuePick<ContinueTarget> = {
+    label: '$(repo-forked) Fork Session',
+    detail: 'In a new Chat here tab. This session does not change.',
+  };
   const picks: ValuePick<ContinueTarget>[] = [
     ...tools,
+    ...(copy && isClaude(session) ? [{ label: '', kind: vscode.QuickPickItemKind.Separator }, forkPick] : []),
     ...(copyPicks.length ? [{ label: '', kind: vscode.QuickPickItemKind.Separator }, ...copyPicks.map((p) => ({ ...p, value: undefined, copy: p.value }))] : []),
     ...(keepWarm ? [keepWarmPick] : []),
   ];
   const tool = await showFrom(view, () => vscode.window.showQuickPick(picks, { title: `${title}: tool`, placeHolder: 'Where the new session runs' }));
   if (tool === keepWarmPick) {
     return 'keepWarm';
+  }
+  if (tool === forkPick) {
+    return 'forkSession';
   }
   const copied = (tool as { copy?: SessionCopyCommand } | undefined)?.copy;
   if (copied) {

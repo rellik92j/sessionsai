@@ -6,6 +6,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+require('./helpers/gitAnswers');
 const { AgentVaultHost, BUNDLED_HOST_PATH, BUNDLED_RULES_PATH, syncedRootsFromEnv } = require('../out/vaultHost');
 
 const { freshStatuses } = require('../out/workerWorktrees');
@@ -14,6 +15,7 @@ const EXT = path.join(__dirname, '..');
 const HOST = path.join(EXT, BUNDLED_HOST_PATH);
 const RULES = path.join(EXT, BUNDLED_RULES_PATH);
 const { VaultService } = require(HOST);
+const { BriefVaultService } = require('./helpers/briefVault');
 
 const temps = [];
 test.after(() => {
@@ -34,7 +36,7 @@ const tempDir = () => {
  */
 async function makeVault({ protocol = true } = {}) {
   const root = tempDir();
-  const svc = new VaultService({ log: () => undefined });
+  const svc = new BriefVaultService({ log: () => undefined });
   try {
     await svc.init(root);
     await svc.createProject({ key: 'SA', name: 'Synthetic' });
@@ -256,7 +258,7 @@ test('a comment is stored signed with the author given, never "me" (SA-454, TV-7
   assert.deepEqual(item.comments.map((c) => [c.author, c.body]), [['user', 'A synthetic review\n\n- one point']]);
   await s.host.addComment('SA-2', 'A second synthetic note', 'e2e-reviewer');
   // Read back from disk by a service of its own, as an agent would see it.
-  const other = new VaultService({ log: () => undefined });
+  const other = new BriefVaultService({ log: () => undefined });
   try {
     await other.open(root);
     const onDisk = other.read((v) => v.getItem('SA-2'));
@@ -299,7 +301,7 @@ test('an edit from outside reaches onChanged while a view holds the vault', asyn
   s.host.onChanged((snap) => seen.push(snap));
 
   // Another writer: an agent's MCP server, say.
-  const other = new VaultService({ log: () => undefined });
+  const other = new BriefVaultService({ log: () => undefined });
   await other.open(root);
   await other.stopWatching();
   await other.updateItem('SA-2', { summary: 'Renamed elsewhere' });
@@ -322,7 +324,7 @@ test('the branch index is built when the vault opens, again on a change from out
   assert.equal(first.items.get('SA-4').summary, 'Open work');
   assert.ok(fired >= 1);
 
-  const other = new VaultService({ log: () => undefined });
+  const other = new BriefVaultService({ log: () => undefined });
   await other.open(root);
   await other.stopWatching();
   await other.addLink('SA-4', { type: 'url', target: 'https://github.com/o/r/tree/open-work-branch', label: 'branch' });
@@ -336,7 +338,7 @@ test('the branch index is built when the vault opens, again on a change from out
 
 test('the projects come with their names and which are archived, follow a change from outside, and go with the vault (SA-519)', async () => {
   const root = await makeVault();
-  const other = new VaultService({ log: () => undefined });
+  const other = new BriefVaultService({ log: () => undefined });
   await other.open(root);
   await other.stopWatching();
   await other.createProject({ key: 'ARC', name: 'Old work' });
@@ -365,7 +367,7 @@ test('fresh() re-reads the item from disk, so an edit checks against what anothe
   s.host.acquire();
   await s.host.whenSettled();
   // Another writer with no watcher in between, so only the re-read can see it.
-  const other = new VaultService({ log: () => undefined });
+  const other = new BriefVaultService({ log: () => undefined });
   await other.open(root);
   await other.stopWatching();
   await other.updateItem('SA-2', { description: 'Written elsewhere' });
@@ -390,7 +392,7 @@ test('fresh() fails for an item it could not read, and never takes it for a dele
   const items = path.join(root, 'items');
 
   // The folder can't be listed: core keeps what it had, which another writer has changed meanwhile.
-  const other = new VaultService({ log: () => undefined });
+  const other = new BriefVaultService({ log: () => undefined });
   await other.open(root);
   await other.updateItem('SA-2', { priority: 'high' });
   await other.close();

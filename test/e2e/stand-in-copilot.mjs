@@ -35,7 +35,10 @@
 //                  with both whole texts as Copilot CLI sends them; the file changes when it is approved; then the
 //                  slow reply
 //   "run a command"  --headless only (SA-390): asks to run COMMAND (nothing is run); then the slow reply
+//   "leave the sandbox"  --headless only (SA-743): asks to run COMMAND detached (nothing is run), which with the session's
+//                  sandbox on is a request to leave it; then the slow reply
 //   anything else  a slow reply: REPLY_LINES lines, one every LINE_MS
+//   "quick reply" as well makes the slow reply of any script send a line every QUICK_LINE_MS (SA-799)
 //
 // A permission request the --headless runtime sends is noted as `permission-asked`, and its answer on the `tool` note.
 // A `reject` with feedback is told as the user's and the turn goes on; one without ends the turn, as Copilot CLI
@@ -51,6 +54,9 @@ import { randomUUID } from 'node:crypto';
 
 const REPLY_LINES = 12;
 const LINE_MS = 450;
+const QUICK_LINE_MS = 25;
+/** The time between the lines of the reply to `text`. */
+const linePace = (text) => (/\bquick reply\b/i.test(text) ? QUICK_LINE_MS : LINE_MS);
 const HOLD_MS = 30_000;
 /** With "until released", the Chat here runtime's reply holds after this many lines until the scenario releases it. */
 const HELD_LINES = 2;
@@ -274,7 +280,7 @@ function emit(type, data, { ephemeral = false } = {}) {
   return id;
 }
 
-async function slowReply(turnId, interactionId, originatingMessageId) {
+async function slowReply(turnId, interactionId, originatingMessageId, pace) {
   const messageId = randomUUID();
   emit('assistant.message_start', { messageId, phase: 'final_answer' }, { ephemeral: true });
   const lines = Array.from({ length: REPLY_LINES }, (_, i) => (i === REPLY_LINES - 1 ? `Line ${i + 1} of the stand-in reply. Done.` : `Line ${i + 1} of the stand-in reply.`));
@@ -283,7 +289,7 @@ async function slowReply(turnId, interactionId, originatingMessageId) {
     const chunk = (text ? '\n\n' : '') + line;
     text += chunk;
     emit('assistant.message_delta', { messageId, deltaContent: chunk }, { ephemeral: true });
-    await sleep(LINE_MS);
+    await sleep(pace);
   }
   emit('assistant.message', { messageId, originatingMessageId, model: MODEL, providerId: 'copilot', content: text, toolRequests: [], interactionId, turnId, phase: 'final_answer' });
 }
@@ -419,7 +425,7 @@ process.stdin.on('end', async () => {
   if (/\btodos\b/i.test(input)) {
     await todosScript(emit, path.dirname(logFile), interactionId, sessionId);
   }
-  await slowReply('0', interactionId, messageId);
+  await slowReply('0', interactionId, messageId, linePace(input));
   emit('assistant.turn_end', { turnId: '0' });
   emit('assistant.idle', {}, { ephemeral: true });
   process.stdout.write(JSON.stringify({ type: 'result', timestamp: new Date().toISOString(), sessionId, exitCode: 0, usage: { premiumRequests: 1 } }) + '\n');
@@ -430,22 +436,85 @@ process.stdin.on('end', async () => {
 });
 
 /**
+ * A session's permission mode, as 1.0.123 keeps it (docs/dev/copilot-chat.md, "The session's permission mode"): a resume
+ * brings back the log's last one, and `clearResumeEscalation` puts the open session in `manual`, noted as
+ * `permission-mode-cleared`, with no record in the log. While COPILOT_HOME/e2e-mode-stays.txt exists it doesn't have
+ * that call.
+ */
+function permissionMode(home) {
+  let mode = 'manual';
+  return {
+    asks: () => mode !== 'allow-all',
+    opened(log) {
+      const last = log.split('\n').findLast((l) => l.includes('"type":"session.permissions_changed"'));
+      const logged = last && JSON.parse(last).data.allowAllPermissionMode;
+      mode = { on: 'allow-all', auto: 'assisted' }[logged] ?? 'manual';
+    },
+    /** The result of a request about the mode, undefined for any other. */
+    answer(method) {
+      if (method === 'session.permissions.getMode') return { mode };
+      if (method !== 'session.permissions.clearResumeEscalation' || existsSync(path.join(home, 'e2e-mode-stays.txt'))) return undefined;
+      note('permission-mode-cleared', { from: mode });
+      mode = 'manual';
+      return { success: true };
+    },
+  };
+}
+
+/**
+ * A session's sandbox, as 1.0.123 has it (docs/dev/copilot-chat.md, "The sandbox"): `user.settings.get` gives what
+ * COPILOT_HOME/settings.json says of it, read again each time, and the session has the one its client passes, which is not
+ * in its log. While COPILOT_HOME/e2e-sandbox-stays-off.txt exists it is told, and stays off.
+ */
+function sessionSandbox(home) {
+  let config = { enabled: false };
+  const passed = (p) => existsSync(path.join(home, 'e2e-sandbox-stays-off.txt')) ? undefined : p.permissions?.sandbox;
+  return {
+    on: () => config.enabled,
+    opened(p) {
+      config = passed(p) ?? { enabled: false };
+    },
+    updated(p) {
+      config = passed(p) ?? config;
+    },
+    /** The result of a request about the sandbox or the settings, undefined for any other. */
+    answer(method) {
+      if (method === 'session.sandbox.getState') return { config, configSource: config.enabled ? 'user_enabled' : 'never_configured' };
+      if (method === 'sandbox.getHostSupport') return { supported: true, capabilities: [] };
+      if (method !== 'user.settings.get') return undefined;
+      const defaults = { enabled: false, addCurrentWorkingDirectory: true, allowBypass: true, auth: { git: true, gh: true }, userPolicy: { network: { allowOutbound: true, allowLocalNetwork: true } } };
+      let value;
+      try {
+        value = JSON.parse(readFileSync(path.join(home, 'settings.json'), 'utf8')).sandbox;
+      } catch {
+        // No file, or a broken one: the defaults, with no word about it.
+      }
+      // So it is for a value of the wrong type.
+      const set = !!value && ['boolean', 'undefined'].includes(typeof value.enabled);
+      return { settings: { sandbox: { value: set ? value : defaults, default: defaults, isDefault: !set } } };
+    },
+  };
+}
+
+/**
  * The long-lived mode (SA-395): `copilot --headless --no-auto-update --stdio`, Copilot CLI's SDK runtime, as Chat here
  * drives it. JSON-RPC with Content-Length framing on stdin and stdout. It answers `connect` with protocol version 4, or
  * the number in COPILOT_HOME/e2e-runtime-protocol.txt (a scenario writes it to make the chat fall back to a process per
  * message); `session.resume`, `session.create`, `session.model.switchTo`, `session.send`, `session.abort`,
- * `session.detach`, `runtime.shutdown`, the chat's permission answers, `session.options.update`, `user.settings.get` (no
- * settings), and the folder's trust: `isTrusted` says yes unless COPILOT_HOME/e2e-folder-untrusted.txt exists,
+ * `session.detach`, `runtime.shutdown`, the chat's permission answers, `session.options.update`, `user.settings.get` (only
+ * the sandbox), and the folder's trust: `isTrusted` says yes unless COPILOT_HOME/e2e-folder-untrusted.txt exists,
  * `addSessionTrusted` trusts it for this process, and `addTrusted` for good, in COPILOT_HOME/e2e-trusted-folders.txt.
+ * It also answers for the session's permission mode (permissionMode), and asks about no tool call in `allow-all`, and for
+ * its sandbox (sessionSandbox).
  * A session has the skills its options give it, as 1.0.123's has: every one with `enableConfigDiscovery`, else the built-in
  * ones and, with `skills.directories`, the user's own, as `custom`. Records go out as `session.event`
  * notifications and to the session's events.jsonl, as in prompt mode, with the same scripts ("hold", "edit") and
- * the ones that ask ("change notes", "run a command").
+ * the ones that ask ("change notes", "run a command", "leave the sandbox").
  *
  * Notes: `runtime-start` (once per process), then per message `start` with `runtime: true` and `args` written as the
  * per-message flags the turn's requests amount to (`--resume=<id>` when the turn resumed the session, `--model=` and
  * `--reasoning-effort=` when it set them), so the scenarios read both modes alike, and `model`, the model the turn runs
- * on, and `options`, the options below the session has by then; `skill` for each skill the message names (`loaded`: whether
+ * on, `options`, the options below the session has by then, and `sandbox`, whether it is in the sandbox; `skill` for each skill the message names (`loaded`: whether
  * the session has it), `folder-trusted` (`how`, `path`) for the two calls above; `turn-start`, `tool` (allowed: the
  * chat's answer to the write's permission request), `turn-end` for a turn that ran to its end, `aborted` for one
  * session.abort ended, `model-refused`, and `exit` when the runtime is shut down. A killed runtime notes nothing more.
@@ -476,6 +545,8 @@ async function runtimeMain() {
   let sessionTrusted = false;
   const trustedList = path.join(home, 'e2e-trusted-folders.txt');
   const listed = () => (existsSync(trustedList) ? readFileSync(trustedList, 'utf8').split('\n') : []);
+  const permissions = permissionMode(home);
+  const sandbox = sessionSandbox(home);
   let aborted = false;
   let turn = null;
   const answers = new Map();
@@ -544,7 +615,7 @@ async function runtimeMain() {
     const toolCallId = `custom_call_${randomUUID().slice(0, 8)}`;
     event('assistant.message', { messageId: randomUUID(), model: MODEL, content: '', toolRequests: [{ toolCallId, name, arguments: args, type: typeof args === 'string' ? 'custom' : 'function' }], interactionId, turnId: '0' });
     event('tool.execution_start', { toolCallId, toolName: name, arguments: args, turnId: '0' });
-    const answer = await ask(kind, { toolCallId, ...request });
+    const answer = permissions.asks() ? await ask(kind, { toolCallId, ...request }) : { kind: 'approve-once' };
     const allowed = answer.kind === 'approve-once';
     const complete = (rest) => event('tool.execution_complete', { toolCallId, ...rest });
     if (allowed) {
@@ -595,7 +666,7 @@ async function runtimeMain() {
   async function runTurn(prompt) {
     const model = current?.model ?? modelOfLog();
     const flags = [...pending.filter((a) => a.startsWith('--resume=')), '--output-format', 'json', '--stream', 'on', ...pending.filter((a) => !a.startsWith('--resume='))];
-    note('start', { args: flags, runtime: true, model, options, session: sid, ...mcpNote, ...(pending.newSession ? { newSession: true } : {}) });
+    note('start', { args: flags, runtime: true, model, options, sandbox: sandbox.on(), session: sid, ...mcpNote, ...(pending.newSession ? { newSession: true } : {}) });
     pending = [];
     if (!mcpStarted) {
       mcpStarted = true;
@@ -672,6 +743,14 @@ async function runtimeMain() {
         return;
       }
     }
+    if (/\bleave the sandbox\b/i.test(prompt)) {
+      // As 1.0.123 asks for a detached command: with the sandbox on it can only run outside it.
+      const leaves = sandbox.on() ? { requestSandboxBypass: true, requestSandboxBypassReason: 'Detached commands cannot run inside the sandbox.' } : {};
+      const request = { fullCommandText: COMMAND, intention: 'Print a line', commands: [{ identifier: 'echo', readOnly: true }], possiblePaths: [], possibleUrls: [], hasWriteFileRedirection: false, canOfferSessionApproval: true, ...leaves };
+      if (!(await askedCall(interactionId, 'powershell', { command: COMMAND, description: 'Print a line', mode: 'async', detach: true }, 'shell', request, () => 'started'))) {
+        return;
+      }
+    }
     if (/\btodos\b/i.test(prompt)) {
       await todosScript(event, path.dirname(file), interactionId, sid);
     }
@@ -686,7 +765,7 @@ async function runtimeMain() {
       const chunk = (text ? '\n\n' : '') + (i === REPLY_LINES - 1 ? `Line ${i + 1} of the stand-in reply. Done.` : `Line ${i + 1} of the stand-in reply.`);
       text += chunk;
       event('assistant.message_delta', { messageId: replyId, deltaContent: chunk }, { ephemeral: true });
-      await pause(LINE_MS);
+      await pause(linePace(prompt));
       if (i === HELD_LINES - 1 && /\buntil released\b/i.test(prompt)) {
         await holdUntilReleased();
       }
@@ -712,6 +791,8 @@ async function runtimeMain() {
         sid = p.sessionId;
         file = path.join(home, 'session-state', sid, 'events.jsonl');
         const before = modelOfLog();
+        permissions.opened(readFileSync(file, 'utf8'));
+        sandbox.opened(p);
         current = { model: before };
         options = {};
         setOptions(p);
@@ -728,6 +809,7 @@ async function runtimeMain() {
         current = { model: p.model || DEFAULT_MODEL };
         pending = [...(p.model ? [`--model=${p.model}`] : []), ...(p.inference?.reasoningEffort ? [`--reasoning-effort=${p.inference.reasoningEffort}`] : [])];
         pending.newSession = true;
+        sandbox.opened(p);
         options = {};
         setOptions(p);
         holdSession();
@@ -774,10 +856,9 @@ async function runtimeMain() {
         appendFileSync(trustedList, `${p.path}\n`);
         note('folder-trusted', { how: 'remember', path: p.path, session: sid });
         return reply({ success: true });
-      case 'user.settings.get':
-        return reply({ settings: {} });
       case 'session.options.update':
         setOptions(p);
+        sandbox.updated(p);
         return reply({ success: true });
       case 'session.detach':
         if (file) {
@@ -790,8 +871,10 @@ async function runtimeMain() {
         note('exit', { session: sid });
         setTimeout(() => process.exit(0), 50);
         return undefined;
-      default:
-        return fail(`Unhandled method ${msg.method}`, -32601);
+      default: {
+        const answer = permissions.answer(msg.method) ?? sandbox.answer(msg.method);
+        return answer ? reply(answer) : fail(`Unhandled method ${msg.method}`, -32601);
+      }
     }
   }
 

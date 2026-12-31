@@ -552,6 +552,21 @@ Watch the cost fields:
 
 So read `is_error`, not `subtype`. Stderr carries human-readable diagnostics and should be logged, not parsed.
 
+**An error `result` before any `init` is a refused start, not a turn's (SA-809).** The chat puts the message and those
+queued behind it back in the box, with the reason, and lets the process go (`startRefused` in `src/claudeChat.ts`). For a
+chat that is not a fork's it asks for more than `is_error` and no `init`: `num_turns` must be 0, no line of the message's
+turn may have come, `terminal_reason` must not start with `aborted`, and an `origin`, if there is one, must be `human`. What is known about each cause:
+
+| Cause | What comes | The chat |
+|---|---|---|
+| The session's log is gone | An error `result` with `num_turns: 0`, no `init` (measured, the table above) | Gives it back |
+| An unknown model | An API error (measured, the table above). A failed API request comes after `init` (measured in a fork, [claude-fork.md](claude-fork.md) section 2) | The turn's own error |
+| An unknown flag | A line on stderr and exit code 1, no `result` (measured for `--include-hook-events`) | Handled at the exit |
+| Not signed in, a usage limit, a UserPromptSubmit hook that blocks the prompt | **Not measured** before an `init`. The hook runs before `init` | By the rule above: without an `init` and with `num_turns: 0` it would come back, else it is the turn's own |
+
+Read in the 2.1.357 executable's texts, not run: a `startup_failure_reason` always means a refused start, but a resume that
+says "Failed to resume session" has none. So the chat doesn't go by that field.
+
 An interrupted turn's `result` also carries `terminal_reason: "aborted_streaming"` and an `errors` entry that is a
 diagnostic (`"[ede_diagnostic] result_type=user …"`), not a message for the user (seen while building SA-25). The chat
 treats a turn it asked to interrupt, or one whose `terminal_reason` starts with `aborted`, as stopped rather than
@@ -574,7 +589,7 @@ current parser reads the resulting file without errors and shows the turns, so S
 watching the same file it already reads.
 
 `--fork-session` exists for the opposite case (a new id and file). With `--resume-session-at` it forks at an earlier
-message; see [`rewind-and-checkpoints.md`](rewind-and-checkpoints.md) section 3.
+message; see [`claude-fork.md`](claude-fork.md).
 
 ### The notices a resume writes (SA-306)
 
@@ -992,6 +1007,16 @@ flags plus `--no-session-persistence`, throwaway folder deleted afterwards): thr
 (`"const a = 11;  \n"`) and kept a line that already ended with spaces in the file. All three files were written with
 every trailing space, and `toolUseResult.newString` had them too. So that trimming does not touch `updatedInput`.
 
+**The text sent back has to be the text that came (SA-750).** Tested on 2026-12-30 against `2.1.357` and a made-up API
+on this computer, with Writes of Japanese text, accents and emoji. Claude Code's stdout arrived in chunks of at most
+65,536 bytes, cut where they fell: in 6 to 21 places inside a character for a Write of 100 KB or more. The chat turned
+each chunk into text by itself then, so Allow sent `updatedInput` back with replacement characters, and Claude Code
+wrote them: none in a 40 KB file, 0 and 3 in two of 100 KB, 7 and 8 in two of 300 KB. Nothing repaired them, and Claude
+was told that the user had modified the content. With one decoder for each stream the files were exactly what was asked
+for. So everything that reads a child's stdout or stderr goes through `onText` (`src/childOutput.ts`), and
+`test/childOutput.test.js` refuses any other way. The one exception is the Copilot runtime's stdout, whose messages are
+counted in bytes.
+
 **What the chat does with this (SA-123):** an Edit, MultiEdit or Write card has **View diff**, a read-only diff of the
 file against it with the change, and **Edit, then allow**, the same diff with the right side editable (a copy in the
 extension's storage folder). **Allow with my edits** then allows the call with that text as `updatedInput`: `content`
@@ -1407,12 +1432,22 @@ check by itself that fails puts no reason on the line either. A click (`src/usag
 
    ```
    claude -p --input-format stream-json --output-format stream-json --verbose
-          --setting-sources project --no-session-persistence --strict-mcp-config
+          --no-session-persistence --strict-mcp-config --setting-sources user --settings <USAGE_CHECK_SETTINGS>
    ```
 
    - No `--resume` opens no session, and `--no-session-persistence` writes none.
-   - `--setting-sources project` leaves out the user's settings and their hooks. The check's empty folder is no
-     project, so it has no project settings either, and no session's own folder is involved.
+   - `--setting-sources user` reads the user's settings, as a chat does (SA-775). An `apiKeyHelper` there, or an `env`
+     block with a key or a cloud provider, decides the login. The check used `project` before, which reported "no key in
+     use" for such a login and turned the API spend line a chat had found back into Plan usage. An `apiKeyHelper` runs on
+     each check. The check's empty folder is no project, so it has no project settings, and no session's own folder is
+     involved.
+   - `--settings` turns the user's hooks off for this process only, and sets `awsAuthRefresh`, `awsCredentialExport`,
+     `gcpAuthRefresh`, `otelHeadersHelper`, `customHeadersHelper` and `proxyAuthHelper` to `""`, which counts as not set.
+     Tried with `2.1.357` and a settings file whose commands each write a marker file: without those, `initialize` alone
+     started `awsAuthRefresh`, `awsCredentialExport` (Bedrock), `gcpAuthRefresh` (Vertex) and `otelHeadersHelper`
+     (telemetry on); with them none ran, and the provider was still named. The last two ran in neither case. A sign-in
+     command may open a browser, and a check starts by itself. Managed settings win over `--settings`, so one set
+     there still runs.
    - `--strict-mcp-config` with no `--mcp-config` starts no MCP server.
    - The login is still the user's, so the figures are the account's. `--bare` is not used: it skips keychain reads,
      which a subscription login needs.
@@ -1425,6 +1460,17 @@ check by itself that fails puts no reason on the line either. A click (`src/usag
    A reply with plan figures settles it at once. One without waits for the `initialize` reply too, up to 2 s
    (`USAGE_CHECK_ACCOUNT_WAIT_MS`), since only the account tells an API key from a subscription's setup-token (next
    section). Then it closes stdin, and the process exits with code 0. One still running 3 s later is killed.
+   Claude Code does not wait for an `apiKeyHelper` to exit, and leaves it running. So when one may still be running
+   (`keyHelperPending`) stdin stays open for up to 5 s more (`USAGE_CHECK_HELPER_MS`), so that a helper that saves a
+   renewed token is not cut off; the usage line already has its answer. Every 0.5 s `initialize` is sent again: its
+   `account` names the helper as `apiKeySource` once the helper has exited, also when it failed (tried with `2.1.357`
+   and helpers that take 1 and 2 s), and then stdin is closed as above. A setup-token is named with or without a helper,
+   so for a token from the environment `get_settings` is asked too, and with no `apiKeyHelper` in its `effective`
+   settings stdin is closed at once. A helper still running after the 5 s, or when the window closes, is killed with
+   Claude Code. Every kill of a check takes everything it started (`spawnUsageCheck`: `taskkill /T` on Windows, the
+   process group elsewhere), and stderr after it is not logged, since Claude Code calls the killed helper failed. A
+   folder that cannot be removed yet is tried again 2 s later and at each check, which also removes empty ones over 10
+   minutes old.
 4. Stores and broadcasts the figures as a chat's are (step 3 above). On failure the old figures stay, and the line
    shows the reason for 15 s, on one line and cut to 120 characters (the output channel has the whole of it):
    - the CLI was not found or would not start;
@@ -1432,12 +1478,14 @@ check by itself that fails puts no reason on the line either. A click (`src/usag
    - no plan figures, from a login that is neither billed through the API nor by usage (next section): a
      subscription whose token has no profile scope, such as a setup-token, says "This login has no plan usage limits
      to show." A login billed through the API or by usage is an answer, not a failure;
-   - an exit before the answer, with the last stderr line;
+   - an exit before the answer, with the last stderr line. Claude Code puts a failing helper's own stderr after
+     `apiKeyHelper failed: exited N:`, so from such a line on only "apiKeyHelper failed" is kept, here and in the output
+     channel;
    - no answer within 20 s, after which the process is killed.
 
 While a check runs, every Claude Code tab's button reads "Checking…" and is disabled, and a click that still gets
 through starts nothing. Closing the window kills a check's process that is still there, whether it has answered or
-not: the checker keeps hold of each process until its exit arrives, so one in the 3 s after its answer is killed too.
+not: the checker keeps hold of each process until its exit arrives, so one that has answered but not exited yet is killed too.
 
 ### Per-model weekly limits (SA-162)
 
@@ -1523,7 +1571,9 @@ for a claude.ai subscriber.
 |---|---|
 | API key (`ANTHROPIC_API_KEY`) | `{"tokenSource":"none","apiKeySource":"ANTHROPIC_API_KEY","apiProvider":"firstParty"}` (`tokenSource` is `claude.ai` when a claude.ai login is also stored, but the key is what is used) |
 | Console login (`/login`, a key Claude Code made and stores) | `{"email":…,"organization":…,"tokenSource":"none","apiKeySource":"/login managed key","apiProvider":"firstParty"}` (from the code) |
-| A key from `apiKeyHelper` | `{"tokenSource":"none","apiKeySource":"apiKeyHelper","apiProvider":"firstParty"}` (from the code) |
+| A key from `apiKeyHelper`, once it has returned | `{"tokenSource":"apiKeyHelper","apiKeySource":"apiKeyHelper","apiProvider":"firstParty"}` (`2.1.357`, a made-up key, `initialize` sent 3 s after the start) |
+| The same, before it has returned | `{"tokenSource":"apiKeyHelper","apiProvider":"firstParty"}` (`2.1.357`). `initialize` does not wait for the helper, so when it is sent at the start even an `echo` is mostly this. The same beside a stored claude.ai login |
+| No login at all | `{"tokenSource":"none","apiProvider":"firstParty"}` (`2.1.357`) |
 | Bedrock, Vertex, Foundry | `{"apiProvider":"bedrock"}` (`vertex`, `foundry`, …; from the code and the schema's enum) |
 | Subscription with a setup-token (`CLAUDE_CODE_OAUTH_TOKEN`) | `{"tokenSource":"CLAUDE_CODE_OAUTH_TOKEN","apiProvider":"firstParty"}` |
 | Pro or Max (claude.ai login) | `{"email":…,"organization":…,"subscriptionType":"Claude Pro","apiProvider":"firstParty"}` |
@@ -1566,7 +1616,8 @@ process's `account`, or its `init`'s `apiKeySource` when `initialize` gave none)
 3. A plan named, `rate_limits_available` not false, `rate_limits` an object, and no windows: `usage`. Not for `pro`
    or `max`, which always have windows. Claude Code's figure is read from `spend`, or else `extra_usage`, only while
    one is on or `spend_limit_reached` is set (`spendFromUsageReply`).
-4. No plan named, `rate_limits_available: false`, and an API key in use (`apiKeySource` set and not `none`): `api`,
+4. No plan named, `rate_limits_available: false`, and an API key in use (`apiKeySource` set and not `none`, or `tokenSource`
+   `apiKeyHelper`): `api`,
    named after the source: API key, Console login, API key from apiKeyHelper.
 5. Anything else, a setup-token subscription among them, decides nothing: the line is the plan line as before
    (with no figures, the compact "Plan usage · Check now" row), and Check now says "This login has no plan usage
@@ -1579,11 +1630,17 @@ process's `account`, or its `init`'s `apiKeySource` when `initialize` gave none)
    `rate_limit_event` turn a stored `api` into `plan` (an API key gets no events), but leave `usage` to `get_usage`.
    Neither `api` nor `usage` is a failure: Check now shows no reason for them. A reply that decides nothing,
    with `rate_limits_available: false`, from an `account` that plainly has no API key in use (`apiProvider`
-   `firstParty`, no `apiKeySource` or `none`: a setup-token subscription) records `plan` with no kind
+   `firstParty`, no key as in 4 above: a setup-token subscription) records `plan` with no kind
    (`noApiKeyInUse`), from Check now, a check by itself or a chat's `get_usage` alike, over a stored `api` or `usage`
    or nothing stored; a stored `plan` is kept. Without that, an API key used before on this computer would keep the
    spend line after a switch to a setup-token, whose check never succeeds, and so would a spend limit set in the
-   setting (item 4). A later `api` or `usage` result replaces it as any other does.
+   setting (item 4). A later `api` or `usage` result replaces it as any other does. One exception (SA-775): an `api`
+   that only a chat has found is stored with `fromChat`, and a check that finds no login at all leaves it, since the key
+   may be set in a project's own settings, which a check does not read (`learnedBilling`, `noKeyOverrides`). A check that
+   finds the same API login clears the mark. A check that finds another login, such as a setup-token, counts
+   (`otherLoginInUse`), and so does a chat that finds no key. A check that finds plan figures still
+   makes it a plan. So with a subscription or a setup-token, and a key only in a project's settings, the line can go back
+   and forth.
 2. While the billing is `api` or `usage`, the Plan usage line becomes a spend line: "API spend" or "Usage spend",
    then the kind detected ("API key", "Console login", "Claude Enterprise, billed by usage"), with a tooltip saying
    why there are no plan windows.
@@ -1708,7 +1765,8 @@ MST". 5:00 PM MST on Dec 31 is **00:00 UTC on Jan 1**.
    only that, and no window it knows, gives figures with no windows, which add nothing to the line. `mergeLimits` keeps
    the newest that is still to come, and `normalizeLimits` reads it back from globalState.
 3. The Extra usage row resets at `monthReset(read time, overageResetsAt)`, and so does Claude Code's own figure on the
-   Usage spend line, with its read time taken as now.
+   Usage spend line. Once that has passed, the figure is last month's, and both read "reset" until the next check
+   (SA-775).
 4. The local sum always runs from 00:00 UTC on the 1st to the next one, whatever was reported. Its sum has to be split
    at the same moment. A local day cannot be split there: in UTC-7 the boundary falls at 5 PM. So `UsageCollector`
    also sums each request's cost by its UTC month (`usage.monthly`, `utcMonthKey`), and `monthSpend` reads that. The

@@ -2,6 +2,7 @@
 // (~/.copilot/session-state/<id>/events.jsonl, with workspace.yaml beside it).
 // No VS Code imports here so it can be unit-tested with plain Node.
 
+import * as path from 'path';
 import {
   LoggedImage,
   SessionInfo,
@@ -11,7 +12,6 @@ import {
   base64ImageUri,
   base64Size,
   imagesLabel,
-  joinSearchText,
   marksImages,
   numberedRecords,
   oneLine,
@@ -22,13 +22,16 @@ import {
   truncate,
 } from './sessionParser';
 import {
+  FileCalls,
   PR_URL,
   copilotCallSucceeded,
   fileAccess,
+  fileKey,
   filePathOf,
   isCommitCommand,
   isPrCreateCommand,
   isShellTool,
+  longCommand,
   patchFiles,
   skillCallLoaded,
 } from './tools';
@@ -241,6 +244,12 @@ function resultText(result: unknown): string {
   return '';
 }
 
+/** The first pull request address in a `gh pr create` call's own output, or undefined when it has none. */
+function createdPrUrl(result: any): string | undefined {
+  const outputs = typeof result === 'string' ? [result] : [result?.content, result?.detailedContent];
+  return outputs.map((o) => (typeof o === 'string' ? o.match(PR_URL)?.[0] : undefined)).find(Boolean);
+}
+
 function parseArgs(args: unknown): unknown {
   if (typeof args === 'string') {
     try {
@@ -252,8 +261,57 @@ function parseArgs(args: unknown): unknown {
   return args ?? {};
 }
 
-function toolUse(id: unknown, name: unknown, args: unknown): ToolUsePart {
+/** `file` in the session's folder `cwd`, by the rules of the system the log was written on, not of this one. */
+function inFolder(file: string, cwd: string | undefined): string {
+  const absolute = path.win32.isAbsolute(file) || path.posix.isAbsolute(file);
+  return absolute || !cwd ? file : (/^[A-Za-z]:|\\/.test(cwd) ? path.win32 : path.posix).join(cwd, file);
+}
+
+/**
+ * The files a patch changed: those it names, and those its result's `fileEdits: [{ path, kind }]` lists. A patch names
+ * them from the session's folder and `fileEdits` in full, so one that both have is taken from `fileEdits` (found by the
+ * end of its path when the log doesn't say the folder). Both are used, since some successful patches have no
+ * `fileEdits`, and which of a move's two files it lists is unverified.
+ */
+function withFileEdits(named: readonly string[], fileEdits: unknown, cwd: string | undefined): string[] {
+  const edited: string[] = (Array.isArray(fileEdits) ? fileEdits : []).map((e) => (typeof e?.path === 'string' ? e.path.trim() : '')).filter(Boolean);
+  const files = new Map<string, string>();
+  for (const file of named) {
+    const full = inFolder(file, cwd);
+    const end = `/${fileKey(file).replace(/^\.\//, '')}`;
+    const same =
+      edited.find((e) => fileKey(e) === fileKey(full)) ??
+      (cwd ? undefined : edited.filter((e) => fileKey(e).endsWith(end)).sort((a, b) => a.length - b.length)[0]);
+    files.set(fileKey(same ?? full), same ?? full);
+  }
+  for (const file of edited) {
+    if (!files.has(fileKey(file))) {
+      files.set(fileKey(file), file);
+    }
+  }
+  return [...files.values()];
+}
+
+/**
+ * The MCP server and tool a call's record names apart from the joined tool name: `mcpServerName` and `mcpToolName`, on
+ * the message's tool request and on `tool.execution_start` (1.0.123). Undefined for any other tool, and for an MCP call
+ * logged without a server's name (older Copilot CLI): the joined name does not say where the server's ends.
+ */
+function mcpOf(call: any): ToolUsePart['mcp'] {
+  const { mcpServerName: server, mcpToolName: tool } = call ?? {};
+  if (typeof server !== 'string' || !server.trim()) {
+    return undefined;
+  }
+  return { server, ...(typeof tool === 'string' && tool.trim() ? { tool } : {}) };
+}
+
+/** `call` is the record the call was read from, for the MCP server it names. */
+function toolUse(id: unknown, name: unknown, args: unknown, cwd: string | undefined, call: unknown): ToolUsePart {
+  const mcp = mcpOf(call);
   const input = parseArgs(args) as any;
+  const access = fileAccess(String(name ?? ''), input);
+  // A custom tool such as `apply_patch` takes the patch itself as a string argument.
+  const patched = access && access !== 'read' && !filePathOf(input) && typeof input?.arguments === 'string' ? patchFiles(input.arguments) : [];
   return {
     kind: 'tool_use',
     id: typeof id === 'string' ? id : undefined,
@@ -261,6 +319,9 @@ function toolUse(id: unknown, name: unknown, args: unknown): ToolUsePart {
     hint: toolHint(input),
     input: truncate(JSON.stringify(input, null, 2)),
     args: shortArgs(input),
+    ...(mcp ? { mcp } : {}),
+    ...(patched.length ? { files: withFileEdits(patched, undefined, cwd) } : {}),
+    ...longCommand(String(name ?? ''), input),
     diff:
       typeof input?.old_str === 'string' && typeof input?.new_str === 'string'
         ? { before: truncate(input.old_str), after: truncate(input.new_str) }
@@ -416,7 +477,7 @@ export function parseCopilotSession(text: string, filePath: string, id: string, 
   const ws = workspaceYaml ? readYamlScalars(workspaceYaml) : {};
   const searchParts: string[] = [];
   // The facts the `file:`, `skill:` and `has:` search filters read, by the Claude Code parser's rules.
-  const changedFiles = new Set<string>();
+  const edits = new FileCalls();
   // Every skill name in first-seen order: record names as `copilotSkillName` gives them, tool-call names as called.
   const skills = new Set<string>();
   // Names from `skill.invoked` records, and every spelling of a recorded plugin skill (lowercased) to drop a tool
@@ -451,14 +512,9 @@ export function parseCopilotSession(text: string, filePath: string, id: string, 
     const access = fileAccess(toolName, input);
     if (access && access !== 'read') {
       const file = filePathOf(input);
-      if (file) {
-        changedFiles.add(file);
-      }
       // A custom tool such as `apply_patch` takes the patch itself as a string argument.
       const patch = typeof rawArgs === 'string' ? rawArgs : typeof input.arguments === 'string' ? input.arguments : undefined;
-      if (patch) {
-        patchFiles(patch).forEach((f) => changedFiles.add(f));
-      }
+      edits.call(id, [...(file ? [file] : []), ...(patch ? patchFiles(patch) : [])]);
     }
     // The `skill` tool: counted once its call succeeds, for CLIs that write no `skill.invoked` record. Only the
     // `skill` argument names the skill, as in the details panel: no real log has a call that gives it as `name`.
@@ -669,13 +725,11 @@ export function parseCopilotSession(text: string, filePath: string, id: string, 
         noteToolCall(d.toolCallId, d.toolName, d.arguments, d, t, r.agentId);
         break;
       case 'tool.execution_complete': {
-        for (const edit of Array.isArray(d.fileEdits) ? d.fileEdits : []) {
-          if (edit && typeof edit.path === 'string' && edit.path.trim()) {
-            changedFiles.add(edit.path.trim());
-          }
-        }
         const id = typeof d.toolCallId === 'string' ? d.toolCallId : undefined;
         const ok = copilotCallSucceeded(d);
+        edits.result(id, !ok);
+        // Only what was really changed, so it counts for a failed call too.
+        edits.call(undefined, withFileEdits([], d.fileEdits, undefined));
         vaultCalls.settle(id, ok);
         if (id && commitCalls.delete(id) && ok) {
           commitCount++;
@@ -689,10 +743,7 @@ export function parseCopilotSession(text: string, filePath: string, id: string, 
           }
         }
         if (id && prCalls.delete(id) && ok) {
-          // The first pull request address in that call's own output; none sets nothing.
-          const r = d.result && typeof d.result === 'object' ? d.result : {};
-          const outputs = typeof d.result === 'string' ? [d.result] : [r.content, r.detailedContent];
-          const url = outputs.map((o) => (typeof o === 'string' ? o.match(PR_URL)?.[0] : undefined)).find(Boolean);
+          const url = createdPrUrl(d.result);
           const m = url && /^https:\/\/github\.com\/([^\s/]+\/[^\s/]+)\/pull\/(\d+)$/.exec(url);
           if (m) {
             info.prUrl = url;
@@ -731,7 +782,7 @@ export function parseCopilotSession(text: string, filePath: string, id: string, 
     info.autoOnlyState = { explicitRefused, autoWorked };
   }
 
-  info.changedFiles = [...changedFiles];
+  info.changedFiles = [...new Set(edits.files())];
   // A tool call's name for a recorded plugin skill is that same use. A name a record gave (a project skill `doctor`
   // beside a plugin's `p:doctor`) stays its own skill. The filter is session-wide, not per use: the records carry no
   // toolCallId to pair them with a call. So a non-plugin skill seen only as a tool call, with no record, is dropped
@@ -747,6 +798,7 @@ export function parseCopilotSession(text: string, filePath: string, id: string, 
   const summary = usage.summary();
   if (summary) {
     info.usage = summary;
+    info.requestCosts = usage.requestCosts();
   }
 
   if (typeof ws.cwd === 'string') {
@@ -755,7 +807,7 @@ export function parseCopilotSession(text: string, filePath: string, id: string, 
   if (ws.branch) {
     info.gitBranch = ws.branch;
   }
-  info.searchText = joinSearchText(searchParts);
+  info.searchText = searchParts.join('\n');
   if (firstPeer) {
     info.firstPeerMessage = { from: (firstPeer.sender && runNames.get(firstPeer.sender)) || AGENT_MESSAGE_FROM, text: firstPeer.text };
   }
@@ -790,6 +842,11 @@ export interface CopilotTranscriptOptions {
   agentId?: string;
   /** Filled with each subagent run's progress, by agent id, from the same pass over the log. */
   progress?: Map<string, SubagentProgress>;
+  /**
+   * Filled with the address of each pull request opened with `gh pr create`, by the rule of the session's `prUrl`: in
+   * the main agent's view by any agent, in a run's own view by that run.
+   */
+  pullRequests?: Set<string>;
 }
 
 /**
@@ -928,6 +985,8 @@ export function parseCopilotTranscript(text: string, options: CopilotTranscriptO
   const agentMessages: { part: TranscriptPart & { kind: 'text' }; sender: string | undefined }[] = [];
   // The latest prompt, while nothing has answered it yet: a skill the user invokes is loaded before the model runs.
   let openPrompt: TranscriptEntry | undefined;
+  // The session's folder, which a patch names its files from. A resume can move it.
+  let cwd: string | undefined;
   // A user-invoked skill logged before its prompt, kept for the next one.
   let pendingSkill: { name: string; spellings: string[] } | undefined;
   // Every name a `skill` call may give for a prompt's typed skill, lowercased (copilotSkillSpellings).
@@ -1148,6 +1207,31 @@ export function parseCopilotTranscript(text: string, options: CopilotTranscriptO
     }
   };
 
+  // `gh pr create` calls with no result yet, a subagent's too (options.pullRequests).
+  const prCalls = new Set<string>();
+  const notePrCall = (id: unknown, name: unknown, args: unknown) => {
+    if (typeof id === 'string' && typeof name === 'string' && isShellTool(name)) {
+      const command = (parseArgs(args) as Record<string, unknown> | undefined)?.command;
+      if (typeof command === 'string' && isPrCreateCommand(command)) {
+        prCalls.add(id);
+      }
+    }
+  };
+  const notePullRequest = (type: string, d: any) => {
+    if (type === 'assistant.message') {
+      for (const req of Array.isArray(d.toolRequests) ? d.toolRequests : []) {
+        notePrCall(req?.toolCallId, req?.name, req?.arguments);
+      }
+    } else if (type === 'tool.execution_start') {
+      notePrCall(d.toolCallId, d.toolName, d.arguments);
+    } else if (type === 'tool.execution_complete' && prCalls.delete(d.toolCallId) && copilotCallSucceeded(d)) {
+      const url = createdPrUrl(d.result);
+      if (url) {
+        options.pullRequests?.add(url);
+      }
+    }
+  };
+
   for (const { record: r, line, start: lineStart, end: lineEnd } of numberedRecords(text)) {
     if (!r || typeof r !== 'object' || typeof r.type !== 'string') {
       continue;
@@ -1185,10 +1269,17 @@ export function parseCopilotTranscript(text: string, options: CopilotTranscriptO
       }
       continue;
     }
+    if (options.pullRequests && (!view || agentId === view)) {
+      notePullRequest(r.type, d);
+    }
     if (agentId !== view) {
       continue;
     }
     switch (r.type) {
+      case 'session.start':
+      case 'session.resume':
+        cwd = str(d.context?.cwd) ?? cwd;
+        break;
       case 'session.binary_asset': {
         // The bytes of an image attachment (SA-341): only where they are is kept, and read when shown.
         const mime = typeof d.mimeType === 'string' ? d.mimeType.trim().toLowerCase() : '';
@@ -1254,7 +1345,7 @@ export function parseCopilotTranscript(text: string, options: CopilotTranscriptO
           if (!req || typeof req !== 'object') {
             continue;
           }
-          const part = toolUse(req.toolCallId, req.name, req.arguments);
+          const part = toolUse(req.toolCallId, req.name, req.arguments, cwd, req);
           if (part.id) {
             toolUses.set(part.id, part);
           }
@@ -1267,10 +1358,16 @@ export function parseCopilotTranscript(text: string, options: CopilotTranscriptO
       }
       case 'tool.execution_start': {
         // Usually announced already by the assistant message's toolRequests.
-        if (typeof d.toolCallId === 'string' && toolUses.has(d.toolCallId)) {
+        const known = typeof d.toolCallId === 'string' ? toolUses.get(d.toolCallId) : undefined;
+        if (known) {
+          // The request may not have named the MCP server; Copilot CLI documents the names for this record only.
+          const mcp = known.mcp ?? mcpOf(d);
+          if (mcp) {
+            known.mcp = mcp;
+          }
           break;
         }
-        const part = toolUse(d.toolCallId, d.toolName, d.arguments);
+        const part = toolUse(d.toolCallId, d.toolName, d.arguments, cwd, d);
         if (part.id) {
           toolUses.set(part.id, part);
         }
@@ -1284,13 +1381,23 @@ export function parseCopilotTranscript(text: string, options: CopilotTranscriptO
         const errText = typeof d.error === 'string' ? d.error : typeof d.error?.message === 'string' ? d.error.message : '';
         // A call the user denied on a Chat here card (SA-390), or in Copilot CLI's own prompt, never ran.
         const denial = isError ? copilotDenial(d.error?.code, errText) : undefined;
+        // A call that failed partway lists what it had changed by then.
+        const changed = isError ? withFileEdits([], d.fileEdits, cwd) : [];
         const result = {
           text: truncate(resultText(d.result) || errText),
           isError,
+          ...(changed.length ? { changed } : {}),
           ...(denial ? { declined: true as const, declinedBy: 'user' as const, ...denial } : {}),
         };
         if (call) {
           call.result = result;
+          // Only where the arguments name no file: an `edit` or `create` lists again the one it was given.
+          if (!isError && Array.isArray(d.fileEdits) && !filePathOf(call.args)) {
+            const files = withFileEdits(call.files ?? [], d.fileEdits, cwd);
+            if (files.length) {
+              call.files = files;
+            }
+          }
           if (skillCallLoaded(call)) {
             skillCalls.push(call);
           }

@@ -509,7 +509,8 @@
         const picked = chat && modePick ? chat.modes.find((m) => m.id === modePick.value) : null;
         const approval = (picked && picked.note) || 'tools that need approval ask you here first.';
         const tool = (chat && chat.tool) || 'Claude Code';
-        const what = chat && chat.draft ? `Your first message starts a new ${tool} session in this folder, and you chat with it in this tab.` : 'Chats with this session in this tab.';
+        const first = chat && chat.draft && (chat.draft === 'fork' ? 'the fork' : `a new ${tool} session in this folder`);
+        const what = first ? `Your first message starts ${first}, and you chat with it in this tab.` : 'Chats with this session in this tab.';
         status.innerHTML = `<i class="codicon codicon-${t.icon}"></i><span>${esc(`${what} ${tool} runs in the background; ${approval}`)}</span>${why ? `<span class="why">${esc(why)}</span>` : ''}`;
         renderChat();
         return;
@@ -521,7 +522,9 @@
       } else if (t.id === 'chat-here') {
         text = 'Starts a new Claude Code session in a tab of its own here, with a handoff of this one, and sends your message.';
       } else {
-        text = `Starts a new session in ${t.label} with a handoff of this one, then sends your message.`;
+        // The extension leaves it unsent for a folder this window doesn't have open: a VS Code chat works in the window's.
+        const unless = t.id === 'vscode-chat' ? ", unless the session's folder isn't open in this window" : '';
+        text = `Starts a new session in ${t.label} with a handoff of this one, then sends your message${unless}.`;
       }
       const why = mode() === 'handoff' && !chosenMode ? (t.same ? reason() : cfg.targets[0].id === t.id ? `${t.label} can't take a message into an existing chat.` : '') : '';
       status.innerHTML = `<i class="codicon codicon-${t.icon}"></i><span>${esc(text)}</span>${why ? `<span class="why">${esc(why)}</span>` : ''}`;
@@ -3720,7 +3723,8 @@
    * coloured as the windows are; "API spend · API key · This month $12.50 on this computer · Set a monthly limit"
    * without one. A plan seat billed by
    * usage reads "Usage spend", and Claude Code's own figure, when it reports one, says "per Claude Code" instead. The
-   * top bar shows "mo 25%", or "mo $12.50" with no limit.
+   * top bar shows "mo 25%", or "mo $12.50" with no limit. Claude Code's figure from a month that is over reads "reset"
+   * until the next check, as a window's does after its reset (SA-775).
    */
   function renderSpend(strip) {
     limitsBox.hidden = false;
@@ -3744,7 +3748,17 @@
     let stripText;
     let stripLevel = '';
     let stripTitle;
-    if (limit) {
+    if (fromClaude && typeof spend.resetsAt === 'number' && spend.resetsAt <= Date.now()) {
+      const tip = `This month: started again at 0 on ${monthResetWhen(spend.resetsAt)}. The figure read before that no longer holds.`;
+      row = `<span class="limit reset" data-window="month" title="${escText(tip)}">
+        <span class="limit-label">This month</span>
+        <span class="meter"><span data-fill="0"></span></span>
+        <span class="limit-pct">reset</span>
+      </span>`;
+      stripText = 'mo reset';
+      stripLevel = 'reset';
+      stripTitle = `${title} this month: reset`;
+    } else if (limit) {
       const pct = typeof spend.pct === 'number' && spend.pct >= 0 ? spend.pct : (amount / limit) * 100;
       const shown = Math.round(pct);
       const level = limitLevel(pct);
@@ -4020,13 +4034,11 @@
     // Malformed attribute; open without highlights.
   }
 
-  /** Wraps every occurrence of the search words in message text (not tool calls or thinking) in <mark class="hit">. */
-  function markHits(words) {
+  /** Wraps every occurrence of the search words in `root`'s message text (not tool calls or thinking) in <mark class="hit">. */
+  function markHits(words, root) {
     // Spaces in a phrase match any whitespace. A phrase split by formatting (e.g. "dark **mode**") isn't marked.
     const pattern = (w) => w.split(' ').map((p) => p.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('\\s+');
     const re = new RegExp(words.map(pattern).join('|'), 'gi');
-    const root = document.querySelector('.conversation');
-    if (!root) return [];
     const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
       acceptNode: (n) =>
         n.parentElement.closest('.md') && !n.parentElement.closest('details.tool, details.thinking, .code-head')
@@ -4035,7 +4047,6 @@
     });
     const nodes = [];
     while (walker.nextNode()) nodes.push(walker.currentNode);
-    const marks = [];
     for (const node of nodes) {
       const text = node.nodeValue;
       re.lastIndex = 0;
@@ -4050,16 +4061,19 @@
         mark.className = 'hit';
         mark.textContent = m[0];
         frag.append(mark);
-        marks.push(mark);
         last = m.index + m[0].length;
       }
       frag.append(text.slice(last));
       node.replaceWith(frag);
     }
-    return marks;
   }
 
-  const hits = highlight.length ? markHits(highlight) : [];
+  const hitsIn = (root) => Array.from(root.querySelectorAll('mark.hit'));
+
+  const searched = document.querySelector('.conversation');
+  if (searched && highlight.length) markHits(highlight, searched);
+  /** Every match marked, in the order they stand in the conversation. */
+  let hits = searched ? hitsIn(searched) : [];
   let current = -1;
 
   /** Floating bar with the match count and previous/next/close buttons. */
@@ -4099,7 +4113,41 @@
       d.dataset.touched = '';
     }
     reveal(mark, 'center');
-    findBar.querySelector('.find-count').textContent = `${current + 1} of ${hits.length}`;
+    countHits();
+  }
+
+  function countHits() {
+    const count = findBar.querySelector('.find-count');
+    const text = `${current + 1} of ${hits.length}`;
+    if (count.textContent !== text) count.textContent = text;
+  }
+
+  /**
+   * Counts the matches again after an update drew blocks with their own marks (patchBlocks). The current match stays
+   * where it is. If its message was redrawn, it is the match in the same place there: `at` is its block's index and its
+   * place among the block's matches, from before the update.
+   */
+  function recountHits(conv, at) {
+    const mark = hits[current];
+    hits = hitsIn(conv);
+    if (!hits.length) return clearHits();
+    if (!mark.isConnected) {
+      const inBlock = hits.filter((m) => blockOf(m) === at.block);
+      const next = inBlock[Math.min(at.place, inBlock.length - 1)] ?? hits.find((m) => blockOf(m) > at.block) ?? hits[hits.length - 1];
+      next.classList.add('current');
+      current = hits.indexOf(next);
+    } else {
+      current = hits.indexOf(mark);
+    }
+    countHits();
+  }
+
+  const blockOf = (mark) => Number(mark.closest('.block').dataset.block);
+
+  /** The current match's block and its place among that block's matches, for recountHits. */
+  function currentHitAt() {
+    const mark = hits[current];
+    return { block: blockOf(mark), place: hitsIn(mark.closest('.block')).indexOf(mark) };
   }
 
   function clearHits() {
@@ -4604,12 +4652,14 @@
   function patchBlocks(patch, fromLive = []) {
     const conv = document.querySelector('.conversation');
     if (!conv) return 0;
+    const hitAt = findBar && currentHitAt();
     let added = 0;
     for (const { index, html } of patch.blocks) {
       const block = document.createElement('div');
       block.className = 'block';
       block.dataset.block = String(index);
       block.innerHTML = html;
+      if (findBar) markHits(highlight, block);
       const old = conv.querySelector(`:scope > .block[data-block="${index}"]`);
       if (old) {
         keepTouched(old, block);
@@ -4629,16 +4679,7 @@
     });
     if (conv.querySelector(':scope > .block > *')) conv.querySelector(':scope > .empty')?.remove();
 
-    // Matches in a redrawn message are gone with it; the find bar counts what is left.
-    if (hits.length) {
-      const kept = hits.filter((m) => m.isConnected);
-      if (kept.length !== hits.length) {
-        hits.splice(0, hits.length, ...kept);
-        current = Math.min(current, hits.length - 1);
-        if (!hits.length) clearHits();
-        else findBar.querySelector('.find-count').textContent = `${current + 1} of ${hits.length}`;
-      }
-    }
+    if (findBar) recountHits(conv, hitAt);
 
     // The entrance animation is for messages that arrived since the page was drawn; remember how many there are now.
     saved.seen = { key: document.body.dataset.session, count: conv.querySelectorAll('.msg').length };

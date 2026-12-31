@@ -3,6 +3,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const { rebuildChatSession, parseChatSession, parseChatTranscript } = require('../out/vscodeChatParser');
+const { evaluate, parseQuery, snippet } = require('../out/query');
 
 const fixtures = path.join(__dirname, 'fixtures', 'vscode-chat');
 const LOG_ID = 'b1c2d3e4-1111-2222-3333-444455556666';
@@ -61,6 +62,17 @@ test('session metadata from a patch log', () => {
   assert.equal(s.usage, undefined);
   assert.match(s.searchText, /exports \*\*login\*\*/);
   assert.doesNotMatch(s.searchText, /Considering|Overwritten/);
+});
+
+test('search covers all of a long chat, past 200,000 characters (SA-717)', () => {
+  const long = 'filler words '.repeat(20_000);
+  const s = parseChatSession(jsonl({ kind: 0, v: { requests: [{ message: { text: long }, response: [{ value: 'a zebrafish at the end' }] }] } }), 'f', 'x');
+  assert.ok(s.searchText.indexOf('zebrafish') > 200_000);
+  const found = (q) => evaluate(parseQuery(q), [s.searchText]);
+  assert.ok(found('zebrafish'));
+  assert.ok(!found('-zebrafish'), 'a - term sees the word too');
+  assert.ok(found('-notthere'));
+  assert.match(snippet(s.searchText, parseQuery('zebrafish')), /a zebrafish at the end/);
 });
 
 test('legacy session: first prompt as title, canceled request', () => {

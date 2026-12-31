@@ -10,6 +10,7 @@ const childProcess = require('child_process');
 const {
   stopStandInsAndRemove,
   waitFor,
+  stateSinceSent,
   deactivateBundle,
   writeSession,
   activateWithSidebar,
@@ -401,7 +402,7 @@ async function ordinaryPairs(source, when, wanted) {
           if (when === 'reply') gates.reply.shut();
           await panel.onMessage({ command: 'chatSend', text: 'An earlier message' });
           await waitFor(() => chats.at(-1)?.wrote.includes('An earlier message'), `${pair}: the earlier message to be sent`);
-          await waitFor(() => (when === 'reply' ? gates.reply.held === 1 : posts.findLast((m) => m.type === 'chatState')?.busy === false), `${pair}: the chat to be ready`);
+          await waitFor(() => (when === 'reply' ? gates.reply.held === 1 : stateSinceSent(posts)?.busy === false), `${pair}: the chat to be ready`);
           if (when !== 'reply') gates.exit.shut();
         } else {
           gates.list.shut();

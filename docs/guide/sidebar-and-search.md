@@ -13,6 +13,7 @@ Each session gets a card with:
 - the git branch;
 - the agent it ran as, for a session started with `claude --agent` (also shown in its transcript and on the Overview);
 - how many prompts it has (hover to see how many messages came from other Claude sessions);
+- where it came from, for [a fork](#forked-sessions) of another session;
 - badges for subagents and pull requests (click the pull request badge to open it);
 - what it cost, plus a couple of [usage badges](usage-and-cost.md#usage-on-the-sidebar-cards) when they're worth knowing about.
 
@@ -20,13 +21,27 @@ A pulsing green dot marks sessions that were active in the last few minutes.
 
 A Claude Code session that is open in another Claude Code process right now, such as a terminal, gets a **Live in a terminal · idle** or **· working** tag. The wording follows where it runs. Its transcript then shows [a notice above the message box](transcripts.md#sessions-that-are-still-running) with what is still running in it.
 
+### Forked sessions
+
+A fork is a copy of a session that carries on by itself, made with [**Fork Session**](chat-here.md#fork-a-session) or `claude --fork-session`. It starts with everything said in the original up to then, so the two can look like the same session twice. A Claude Code session that was forked has a **Forked from *title*** label on its card and in its transcript's header, naming the session it came from. A long title is cut short; hover to read all of it. Click the label to open the original's transcript.
+
+- **Forked, original gone** means the session is a fork, but the original's log was deleted or isn't in the sessions folder, so there is nothing to open.
+- A fork of a fork names the fork it was made from, not the first session.
+- A session you start with `/clear` in a fork is new and empty, so it isn't called a fork.
+- The original's [Session details](transcripts.md#session-details) lists its forks.
+- The fork's transcript shows the [subagents](transcripts.md#subagents) the original ran before it, and **Open run** opens them, as long as the original is there. Claude Code keeps their logs with the original only.
+- An [agent vault](agent-vault.md) item the original worked on isn't shown as the fork's, unless the fork works on it too or runs on the item's branch. If the original is gone, SessionsAI can't tell whose work it was, so the fork shows it.
+- The label comes from what Claude Code wrote in the fork's log. Older versions of Claude Code (2.1.296, for example) didn't record it, so their forks have no label.
+
+What a fork's cost includes, and how the Overview counts it, is under [the Overview](usage-and-cost.md#the-overview).
+
 ### Agent-team sessions
 
 Sessions from an agent team often all carry the agent's name (several called "Project Lead", say). When a session's name is its agent's name and it has received a message from another Claude session, its title adds what it was about, as **Project Lead — *topic***. The topic is Claude Code's own title for the session, or else its first prompt, or else the first message it received. A session with no prompt or title of its own, only a message from another session, is titled with the sender's name and that message.
 
 ## Grouping and filters
 
-- **Projects** groups sessions by folder, and each project gets its own colored avatar. **Recent** groups them by date (Today, Yesterday, Previous 7 Days, and so on). Click a group's header to collapse it.
+- **Projects** groups sessions by folder, and each project gets its own colored avatar. **Recent** groups them by date (Today, Yesterday, Previous 7 Days, and so on). Click a group's header to collapse it. A search opens every group; one you collapse during it stays collapsed until the search ends, and then your groups are as they were.
 - **Workspace** shows only the sessions started in the folders you have open in this window.
 - **Source chips** under the search box filter by tool (Claude Code, Copilot CLI, VS Code Chat). See [Copilot CLI and VS Code Chat](copilot-and-vscode-chat.md#source-chips).
 
@@ -55,6 +70,7 @@ Right-click a card for everything:
 | **Resume Session** | Resume it in a terminal. See [Continuing sessions](continuing-sessions.md#resume). |
 | **Continue in New Session** | Start a fresh session with a handoff of where this one stopped. |
 | **Continue in New Session with Tool or Model…** | The same, in a tool, model, effort or agent you pick. |
+| **Fork Session** | Claude Code sessions: a copy of the session to carry on in, in a new tab. See [Fork a session](chat-here.md#fork-a-session). |
 | **Open in Claude Code Chat** | Claude Code sessions, when the Claude Code extension is installed. |
 | **Open Transcript** | Read it in the shared preview tab. |
 | **Open Transcript in New Tab** | Read it in a tab of its own. |
@@ -81,7 +97,9 @@ VS Code Chat sessions can't be renamed here.
 
 ## Search
 
-Press `/` to search. The search covers the card details and the full conversation: your prompts, Claude's replies, messages from other Claude sessions, and the paths of files Claude's tools read or edited, but not tool output. When a session matches inside its conversation, its card shows the matching passage.
+Press `/` to search. The search covers the card details and the full conversation: your prompts, Claude's replies, messages from other Claude sessions, and the paths of files Claude's tools read or edited, but not tool output. Its subagents' replies and the paths of the files they changed are searched too. When a session matches inside its conversation, its card shows the matching passage.
+
+Press Enter in the search box to open the first result. Results in groups you collapsed during the search come last. If the results aren't in yet, it opens as soon as they are, unless you type more, press Escape or go somewhere else first.
 
 Opening a transcript from a search highlights your search words and starts at the first match. See [Transcripts](transcripts.md#search-in-a-transcript).
 
@@ -93,11 +111,13 @@ Click the **?** in the search box for a list of the filters below. Click one to 
 | `"race condition"` | the exact phrase |
 | `-flaky` or `-"some phrase"` | sessions that *don't* contain it |
 | `redis OR postgres` | sessions containing either word |
-| `source:copilot` or `-source:chat` | sessions from one tool, or all but one (`claude`, `copilot`, `chat`) |
+| `source:copilot` or `-source:chat` | sessions from one tool, or all but one (`claude`, `copilot`, `chat`), among the sources the list shows |
 | `file:auth.ts` | Claude Code and Copilot CLI sessions that changed a file whose path contains `auth.ts` (`file:src/auth` works too) |
 | `skill:ship` | Claude Code and Copilot CLI sessions that used a skill whose name contains `ship`, whether Claude loaded it or, in Claude Code, you typed it as `/ship-change` (Claude Code's own bundled skills, such as `/simplify`, count only when Claude loads them). A skill that failed to load, or was refused, doesn't count |
 | `has:commits`, `has:pr`, `has:edits` | Claude Code and Copilot CLI sessions that made a commit, opened a pull request or changed files; `-has:…` for the opposite |
 | `vault:SA-12` | sessions connected to that [agent vault](agent-vault.md#sessions-and-items) item: the ones that worked on it, and the ones that only touched it, marked **touched**; `-vault:SA-12` for the rest. Needs an agent vault folder set |
+
+`file:`, `has:commits` and `has:edits` count what a session's subagents changed and committed too. An edit you denied, or one that failed, doesn't count.
 
 VS Code chats never match `file:`, `skill:` or `has:`, and always match their `-` forms.
 
@@ -106,6 +126,8 @@ A Copilot CLI plugin's skill is named the way you type it, `<plugin>:<skill>`, s
 ### Find the sessions that worked on a file
 
 Right-click a file in the Explorer, or right-click its editor tab, and choose **Search Sessions for This File**. The sidebar opens with the file name in the search box. **SessionsAI: Search Sessions for This File** in the Command Palette searches for the file in the active editor.
+
+Sessions whose subagents changed the file are found as well. So are those where it was changed in a git worktree, even one deleted since: the search goes by the file's name.
 
 ### From the Command Palette
 

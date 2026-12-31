@@ -3,10 +3,11 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { EventEmitter } = require('events');
+const { emitCut, halves } = require('./helpers/splitOutput');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { UsageChecker, USAGE_CHECK_ARGS, USAGE_AUTO_CHECK_MS, autoCheckDue, shortReason } = require('../out/usageCheck');
+const { UsageChecker, spawnUsageCheck, USAGE_CHECK_ARGS, USAGE_CHECK_DIR_OLD_MS, USAGE_AUTO_CHECK_MS, autoCheckDue, shortReason } = require('../out/usageCheck');
 
 /** Every check folder these tests make goes under this one, removed at the end. */
 const ROOT = fs.mkdtempSync(path.join(os.tmpdir(), 'usage-check-test-'));
@@ -62,13 +63,13 @@ function fakeSpawner({ exitOnEnd = true } = {}) {
     /** The get_usage request id the check wrote. */
     child.requestId = () => idOf('get_usage');
     /** Answers the check's `initialize` with one of the login fixture's replies (SA-160). */
-    child.account = (name) => child.say({ ...BILLING[`initialize-${name}`], response: { ...BILLING[`initialize-${name}`].response, request_id: idOf('initialize') } });
+    child.account = (name, id = idOf('initialize')) => child.say({ ...BILLING[`initialize-${name}`], response: { ...BILLING[`initialize-${name}`].response, request_id: id } });
+    /** The requests written after the first two, as [subtype, id]. */
+    child.later = () => child.written.slice(2).map((l) => JSON.parse(l)).map((m) => [m.request.subtype, m.request_id]);
     /** Writes lines to stdout, split across chunks the way a pipe may. */
     child.say = (...lines) => {
       const text = lines.map((e) => (typeof e === 'string' ? e : JSON.stringify(e))).join('\n') + '\n';
-      const mid = Math.floor(text.length / 2);
-      child.stdout.emit('data', Buffer.from(text.slice(0, mid)));
-      child.stdout.emit('data', Buffer.from(text.slice(mid)));
+      halves(text).forEach((chunk) => child.stdout.emit('data', chunk));
     };
     /** A fixture reply, answering the check's own request. */
     child.answer = (reply) => child.say({ ...reply, response: { ...reply.response, request_id: child.requestId() } });
@@ -101,7 +102,13 @@ test('a check starts claude with no session in a new folder of its own, asks get
   assert.deepEqual(args, [...USAGE_CHECK_ARGS]);
   assert.ok(!args.some((a) => a.startsWith('--resume')), 'no session is resumed');
   for (const flag of ['--no-session-persistence', '--strict-mcp-config']) assert.ok(args.includes(flag), flag);
-  assert.equal(args[args.indexOf('--setting-sources') + 1], 'project');
+  // The user's own settings, as a chat reads them, for a key or a provider set there (SA-775); no hook of theirs runs.
+  assert.equal(args[args.indexOf('--setting-sources') + 1], 'user');
+  // Nor does a command that signs in to a cloud provider or supplies its credentials or headers: empty is not set.
+  const settings = JSON.parse(args[args.indexOf('--settings') + 1]);
+  assert.equal(settings.disableAllHooks, true);
+  for (const key of ['awsAuthRefresh', 'awsCredentialExport', 'gcpAuthRefresh', 'otelHeadersHelper', 'customHeadersHelper', 'proxyAuthHelper']) assert.equal(settings[key], '', key);
+  assert.ok(!('apiKeyHelper' in settings), 'the key helper decides the login');
   // `initialize` first, for the account (SA-160), then get_usage, both at once.
   assert.equal(JSON.parse(child.written[0]).request.subtype, 'initialize');
   assert.deepEqual(JSON.parse(child.written[1]), { type: 'control_request', request_id: child.requestId(), request: { subtype: 'get_usage', skip_behaviors: true } });
@@ -216,6 +223,12 @@ test('a setup-token subscription, which gets the same get_usage reply as an API 
   spawns[0].child.account('setup-token');
   spawns[0].child.answer(NO_LIMITS);
   // Marked as a login with no API key in use, so a billing learned earlier as API goes back to unknown.
+  assert.deepEqual(await done, { ok: false, error: 'This login has no plan usage limits to show.', noApiKey: true, otherLogin: true });
+  // No login at all is not another login: the key may be in a project's settings (SA-775).
+  const none = makeChecker();
+  done = none.checker.check();
+  none.spawns[0].child.account('no-login');
+  none.spawns[0].child.answer(NO_LIMITS);
   assert.deepEqual(await done, { ok: false, error: 'This login has no plan usage limits to show.', noApiKey: true });
   // An older CLI that never answers initialize, or refuses it: the same, once the short wait is over, but unmarked:
   // nothing says no key is in use.
@@ -227,6 +240,175 @@ test('a setup-token subscription, which gets the same get_usage reply as an API 
   spawns[2].child.say({ type: 'control_response', response: { subtype: 'error', request_id: initId, error: 'Unsupported request: initialize' } });
   spawns[2].child.answer(NO_LIMITS);
   assert.deepEqual(await done, { ok: false, error: 'This login has no plan usage limits to show.' });
+  // The first one still waits to hear whether a key helper is set.
+  checker.dispose();
+});
+
+/** Waits until `f` returns something truthy, and returns it. */
+async function until(f) {
+  for (let i = 0; i < 500; i++) {
+    const v = f();
+    if (v) return v;
+    await new Promise((r) => setTimeout(r, 5));
+  }
+  assert.fail(`never: ${f}`);
+}
+
+/** A check answered as `login`, by a process that stays until it is killed or its stdin is closed. */
+async function answered(login, overrides) {
+  const c = makeChecker({ helperMs: 60_000, helperAskMs: 5, exitMs: 60_000, ...overrides });
+  const done = c.checker.check();
+  const { child, cwd } = c.spawns[0];
+  child.account(login);
+  child.answer(NO_LIMITS);
+  return { ...c, child, cwd, result: await done };
+}
+
+const HELPER_BILLING = { ok: true, billing: { billing: 'api', kind: 'API key from apiKeyHelper' } };
+
+test('a key helper still running at the answer is given time to finish, and the answer does not wait for it (SA-843)', async () => {
+  const { checker, child, cwd, logs, result } = await answered('key-helper-pending');
+  assert.deepEqual(result, HELPER_BILLING);
+  assert.equal(checker.busy, false);
+  // Claude Code is asked again until it names the helper's key, one question at a time.
+  const [subtype, id] = await until(() => child.later()[0]);
+  assert.equal(subtype, 'initialize');
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(child.later().length, 1);
+  child.account('key-helper-pending', id);
+  await until(() => child.later().length === 2);
+  assert.deepEqual([child.ended, child.killed], [false, false], 'still running');
+  child.account('key-helper', child.later()[1][1]);
+  assert.deepEqual([child.ended, child.killed], [true, false], 'left to exit by itself');
+  await until(() => !fs.existsSync(cwd));
+  assert.equal(child.later().length, 2);
+  assert.ok(!/apiKeyHelper (failed|was)/.test(logs.join('\n')), logs.join('\n'));
+});
+
+test('a key helper that does not finish is ended with the check, and is not said to have failed (SA-843)', async () => {
+  const { child, cwd, logs, result } = await answered('key-helper-pending', { helperMs: 40 });
+  assert.deepEqual(result, HELPER_BILLING);
+  await until(() => child.killed);
+  assert.equal(child.ended, false, 'never left to exit by itself, which would leave the helper');
+  // What Claude Code writes when its helper is killed.
+  child.stderr.emit('data', 'apiKeyHelper failed: exited 1\n');
+  await until(() => !fs.existsSync(cwd));
+  assert.ok(logs.some((l) => /apiKeyHelper was still running/.test(l)), logs.join('\n'));
+  assert.ok(!logs.some((l) => /stderr/.test(l)), logs.join('\n'));
+});
+
+test('closing the window while a key helper is waited for ends every check still there, and their folders go (SA-843)', async () => {
+  const { checker, spawns, child, cwd } = await answered('key-helper-pending');
+  const second = checker.check();
+  spawns[1].child.account('key-helper-pending');
+  spawns[1].child.answer(NO_LIMITS);
+  await second;
+  assert.deepEqual([child.killed, spawns[1].child.killed], [false, false], 'a new check does not end the helper of the last one');
+  checker.dispose();
+  assert.deepEqual([child.killed, spawns[1].child.killed], [true, true]);
+  await until(() => !fs.existsSync(cwd) && !fs.existsSync(spawns[1].cwd));
+});
+
+test('a setup-token login is not killed when no key helper is set; with one, the helper gets its time (SA-843)', async () => {
+  const settings = (child, response) => {
+    const [subtype, id] = child.later()[0];
+    assert.equal(subtype, 'get_settings');
+    child.say({ type: 'control_response', response: { request_id: id, ...response } });
+  };
+  // No helper set, and a CLI that refuses the question.
+  for (const response of [{ subtype: 'success', response: { effective: {} } }, { subtype: 'error', error: 'Unsupported request: get_settings' }]) {
+    const { child, cwd } = await answered('setup-token');
+    settings(child, response);
+    assert.deepEqual([child.ended, child.killed], [true, false]);
+    await until(() => !fs.existsSync(cwd));
+  }
+  const { child, cwd, logs } = await answered('setup-token');
+  settings(child, { subtype: 'success', response: { effective: { apiKeyHelper: 'made-up-command', env: { X: 'made-up-secret' } } } });
+  assert.deepEqual([child.ended, child.killed], [false, false]);
+  const [, id] = await until(() => child.later()[1]);
+  child.account('key-helper', id);
+  assert.deepEqual([child.ended, child.killed], [true, false]);
+  await until(() => !fs.existsSync(cwd));
+  assert.ok(!/made-up/.test(logs.join('\n')), 'the settings are not logged');
+});
+
+test("the check's process is killed with what it started (SA-775)", async (t) => {
+  // Starts a process of its own that never ends, says its pid, and stays. On Windows, Node ends its children with itself
+  // unless they are detached, which Claude Code does not: detached there, a plain kill leaves it. Elsewhere detached
+  // would take it out of the process group that the check ends.
+  const script =
+    "const c = require('child_process').spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore', windowsHide: true, detached: process.platform === 'win32' }); console.log(String(c.pid)); setInterval(() => {}, 1000);";
+  const proc = spawnUsageCheck(process.execPath, ['-e', script], ROOT);
+  const exited = new Promise((r) => proc.on('exit', r));
+  const pid = Number(await new Promise((r) => proc.stdout.on('data', (d) => r(String(d)))));
+  const alive = () => {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  t.after(() => alive() && process.kill(pid));
+  assert.ok(alive());
+  proc.kill();
+  await exited;
+  for (let i = 0; alive() && i < 100; i++) await new Promise((r) => setTimeout(r, 50));
+  assert.equal(alive(), false);
+});
+
+test("a failing helper's own words are kept out of the log and the reason (SA-775)", async () => {
+  const { checker, spawns, logs } = makeChecker();
+  const done = checker.check();
+  const { child } = spawns[0];
+  child.stderr.emit('data', 'Warning: something else\napiKeyHel');
+  child.stderr.emit('data', 'per failed: exited 3: made-up-secret one\nmade-up-secret two\n');
+  child.stderr.emit('data', 'made-up-secret three');
+  child.emit('exit', 1, null);
+  assert.deepEqual(await done, { ok: false, error: 'Claude Code exited with code 1 before it answered: apiKeyHelper failed' });
+  assert.deepEqual(logs.filter((l) => /stderr/.test(l)), ['Usage check stderr: Warning: something else', 'Usage check stderr: apiKeyHelper failed']);
+  assert.ok(!/made-up-secret/.test(logs.join('\n')));
+  await tick();
+});
+
+test("a check's folder that could not be removed goes later, or at the next check; so does an old one of another window (SA-775)", async (t) => {
+  const real = fs.rmSync;
+  let busy = true;
+  t.after(() => {
+    fs.rmSync = real;
+  });
+  fs.rmSync = (dir, opts) => {
+    if (busy && path.dirname(String(dir)) === ROOT) throw new Error('EBUSY: made up');
+    return real(dir, opts);
+  };
+  const run = async (c, n) => {
+    const done = c.checker.check();
+    c.spawns[n].child.answer(REPLY);
+    await done;
+    await tick();
+    return c.spawns[n].cwd;
+  };
+  // Tried again by itself a little later.
+  let c = makeChecker({ dirRetryMs: 20 });
+  let cwd = await run(c, 0);
+  assert.ok(fs.existsSync(cwd));
+  busy = false;
+  for (let i = 0; fs.existsSync(cwd) && i < 100; i++) await new Promise((r) => setTimeout(r, 20));
+  assert.equal(fs.existsSync(cwd), false);
+  // At the next check. An old empty folder goes then too; a new one may be another window's running check, and one with
+  // anything in it is not touched.
+  busy = true;
+  c = makeChecker({ dirRetryMs: 60_000 });
+  cwd = await run(c, 0);
+  busy = false;
+  const [old, young, full] = ['old', 'young', 'full'].map((n) => path.join(ROOT, `sessionsai-usage-${n}`));
+  for (const dir of [old, young, full]) fs.mkdirSync(dir);
+  fs.writeFileSync(path.join(full, 'x'), '');
+  const then = new Date(Date.now() - USAGE_CHECK_DIR_OLD_MS - 60_000);
+  for (const dir of [old, full]) fs.utimesSync(dir, then, then);
+  await run(c, 1);
+  assert.deepEqual([cwd, old, young, full].map((dir) => fs.existsSync(dir)), [false, false, true, true]);
+  for (const dir of [young, full]) real(dir, { recursive: true });
 });
 
 test("a seat billed by usage is an answer, with Claude Code's spend figure (SA-160)", async () => {
@@ -370,4 +552,18 @@ test('the check by itself is due once the figures are older than the threshold, 
   assert.equal(autoCheckDue(now, undefined, undefined), false);
   // A shorter threshold is honoured.
   assert.equal(autoCheckDue(T + 2 * MIN, T, undefined, MIN), true);
+});
+
+test('a refusal and an error are whole when a character was cut between chunks (SA-750)', async () => {
+  let c = makeChecker();
+  let done = c.checker.check();
+  emitCut(c.spawns[0].child.stdout, JSON.stringify({ ...REFUSED, response: { ...REFUSED.response, request_id: c.spawns[0].child.requestId(), error: 'usage indisponible 🎨' } }) + '\n', '🎨');
+  assert.deepEqual(await done, { ok: false, error: 'Claude Code could not report usage: usage indisponible 🎨' });
+
+  c = makeChecker();
+  done = c.checker.check();
+  emitCut(c.spawns[0].child.stderr, 'Error: it broke\n日本 is gone\n', '日');
+  c.spawns[0].child.emit('exit', 1, null);
+  assert.match((await done).error, / before it answered: 日本 is gone$/);
+  assert.ok(!c.logs.join('').includes('\uFFFD'), c.logs.join('\n'));
 });

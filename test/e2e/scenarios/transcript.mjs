@@ -506,6 +506,7 @@ const editorText = (pg) => pg.evaluate(() => [...document.querySelectorAll('.mon
 // ---------- search ----------
 
 const NEEDLE = 'zephyrquartz';
+const MARKED_WORD = 'quillmarten';
 const SEARCH_PROMPT = 'E2E transcript opened from a search';
 
 function searchLog(log) {
@@ -519,11 +520,21 @@ function searchLog(log) {
   log.text(45, 'Glad to help.');
 }
 
+const MARKED_PROMPT = 'E2E transcript growing under a search';
+
+function markedLog(log) {
+  log.user(0, MARKED_PROMPT);
+  log.text(5, `The ${MARKED_WORD} loader runs first.\n\n${filler(40)}`);
+  log.user(20, 'And then?');
+  log.text(25, `Then ${MARKED_WORD} reads its file, and ${MARKED_WORD} closes it.`);
+}
+
 // ---------- special messages ----------
 
 const MID_TURN = 'Also check the docs when you are done.';
 const SPECIAL_PROMPT = 'E2E transcript special messages';
 const RUN_PROMPT = 'E2E transcript subagent run';
+const FORK_RUN_PROMPT = 'E2E transcript run copied into a fork';
 const AGENT = 'a1e2e2e2e2e2e2e2e';
 
 function specialLog(log) {
@@ -550,8 +561,8 @@ function runCall(log, at) {
   });
 }
 
-function runLog(log) {
-  log.user(0, RUN_PROMPT);
+function runLog(log, prompt = RUN_PROMPT) {
+  log.user(0, prompt);
   log.text(5, 'A subagent checks the release first.');
   runCall(log, 10);
   log.text(65, 'The checker is done.');
@@ -596,6 +607,39 @@ function detailsLog(log) {
   log.text(65, `Caching added.\n\n${filler(20)}`);
   log.user(90, 'Third prompt: write it up.');
   log.text(95, `Written up.\n\n${filler(20)}`);
+}
+
+// ---------- what the subagents changed ----------
+
+const BY_SUBAGENTS_PROMPT = 'E2E transcript files changed by subagents';
+const BY_SUBAGENTS_FILES = 400;
+/** In the work folder, where a file of the subagent's worktree went. */
+const MERGED_FILE = 'e2e-merged-file.ts';
+
+function bySubagentsLog(log) {
+  log.user(0, BY_SUBAGENTS_PROMPT);
+  runCall(log, 10);
+  log.text(65, 'The subagent is done.');
+}
+
+/** The log of a subagent that changed hundreds of files in a worktree that is gone, and committed them. */
+function bySubagentsFiles({ id, cwd }) {
+  const worktree = path.join(cwd, '.claude', 'worktrees', 'agent-gone');
+  const names = [MERGED_FILE, ...Array.from({ length: BY_SUBAGENTS_FILES - 1 }, (_, i) => path.join('src', `part${i + 1}.ts`))];
+  const lines = [];
+  const add = (rec) => lines.push(JSON.stringify({ isSidechain: true, agentId: AGENT, sessionId: id, cwd: worktree, uuid: `${AGENT}-${lines.length}`, timestamp: new Date(Date.now() - 29 * 3600 * 1000 + lines.length * 10).toISOString(), ...rec }));
+  const step = (name, input, output) => {
+    const call = `toolu_by_${lines.length}`;
+    add({ type: 'assistant', message: { id: `msg_by_${lines.length}`, type: 'message', role: 'assistant', model: 'claude-sonnet-5-5', content: [{ type: 'tool_use', id: call, name, input }], usage: { input_tokens: 5, output_tokens: 5 } } });
+    add({ type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: call, content: output }] } });
+  };
+  add({ type: 'user', message: { role: 'user', content: 'Change the files.' } });
+  for (const name of names) step('Edit', { file_path: path.join(worktree, name), old_string: 'a', new_string: 'b' }, 'The file has been updated.');
+  step('Bash', { command: 'git commit -am "Change every part"' }, '[worker abc1234] Change every part');
+  return {
+    [`${id}/subagents/agent-${AGENT}.jsonl`]: lines.join('\n') + '\n',
+    [`${id}/subagents/agent-${AGENT}.meta.json`]: JSON.stringify({ agentType: 'release-checker', description: 'Check the release', toolUseId: 'toolu_e2e_1', finished: true }),
+  };
 }
 
 // ---------- the scrollbars beside Session details ----------
@@ -745,6 +789,24 @@ const changesEntries = (page) =>
       };
     }),
   );
+
+// ---------- pull requests ----------
+
+const PRS_PROMPT = 'E2E transcript every pull request';
+
+/** Three pull requests: one the session opened itself, two its subagents did (only a `pr-link` record each), one of them logged twice. */
+function pullRequestsLog(log) {
+  const link = (sec, n) =>
+    log.lines.push(JSON.stringify({ type: 'pr-link', sessionId: log.id, prNumber: n, prUrl: `https://github.com/example/demo/pull/${n}`, prRepository: 'example/demo', timestamp: new Date(log.start + sec * 1000).toISOString() }));
+  log.user(0, PRS_PROMPT);
+  link(3, 21);
+  const run = log.tool(5, 'Bash', { command: 'gh pr create --fill' });
+  log.result(6, run, 'https://github.com/example/demo/pull/22');
+  link(6, 22);
+  link(7, 21);
+  link(8, 23);
+  log.text(10, 'All three are open.');
+}
 
 // ---------- cost ----------
 
@@ -1866,6 +1928,34 @@ export default {
       },
     },
     {
+      // SA-785: a fork has the call of a subagent the original ran, and the run's log stays in the original's folder.
+      name: 'transcript-subagent-run-in-fork',
+      prompt: FORK_RUN_PROMPT,
+      log: (info) => logOf(info, (log) => runLog(log, FORK_RUN_PROMPT)),
+      files: runFiles,
+      async run(ctx) {
+        const original = logPath(ctx.s, ctx.id);
+        const fork = { ...ctx, id: `f0f0f0f0${ctx.id.slice(8)}`, title: 'E2E the fork with a copied run' };
+        const own = [
+          { type: 'derived-from', v: 1, sessionId: fork.id, sessions: [{ type: 'claude_code_session', id: ctx.id, via: 'fork' }] },
+          { type: 'custom-title', sessionId: fork.id, customTitle: fork.title },
+        ];
+        const copied = readFileSync(original, 'utf8').split(ctx.id).join(fork.id);
+        writeFileSync(path.join(path.dirname(original), `${fork.id}.jsonl`), own.map((r) => JSON.stringify(r) + '\n').join('') + copied);
+        await waitFor("the fork's card", async () => (await (await sidebar(fork)).$$(`.card[data-id$=":${fork.id}"]`)).length === 1, 20_000);
+        await openTranscript(fork);
+        assert((await text(fork, '.msg.subagent .subagent-open'))[0] === 'Open run', "the copied run's block has no Open run button in the fork");
+        assert((await text(fork, '.msg.subagent .msg-meta .subagent-model'))[0] === 'Sonnet · high', "the block does not show the run's model and effort");
+        assert((await count(fork, `.subagent-row[data-agent="${AGENT}"]`)) === 1, "the run's row in Session details does not open it");
+        await (await page(fork)).click('.msg.subagent .subagent-open');
+        const run = await frameWith(ctx.page, 'body.subagent-run', 'the subagent run');
+        assert(/Checked every item on the release list/.test(await run.innerText('.conversation')), "the run does not show the subagent's own log");
+        assert((await run.innerText('.chip.parent')).trim() === fork.title, 'the way back does not name the fork');
+        await run.click('.topbar [data-cmd="openParent"]');
+        assert(await (await transcript(fork)).$('#composer'), 'Back to session does not show the fork again');
+      },
+    },
+    {
       name: 'transcript-search-highlights',
       prompt: SEARCH_PROMPT,
       log: (info) => logOf(info, searchLog),
@@ -1929,6 +2019,71 @@ export default {
       },
     },
     {
+      // The session goes on while its transcript is open from a search: the messages drawn then are marked too (SA-758).
+      name: 'transcript-search-marks-while-growing',
+      prompt: MARKED_PROMPT,
+      log: (info) => logOf(info, markedLog),
+      async run(ctx) {
+        try {
+          await (await sidebar(ctx)).fill('#q', MARKED_WORD);
+          await waitFor('the search to narrow the sessions to this one', async () => {
+            const ids = await (await sidebar(ctx)).$$eval('.card', (cs) => cs.map((c) => c.dataset.id));
+            return ids.length === 1 && ids[0].endsWith(`:${ctx.id}`);
+          });
+          await (await sidebar(ctx)).click(`.card[data-id$=":${ctx.id}"]`);
+          await frameWith(ctx.page, `body[data-session*="${ctx.id}"][data-highlight]`, 'the transcript opened from the search');
+          await waitFor('the matches to be marked', async () => (await count(ctx, 'mark.hit')) === 3);
+          const which = async () => (await text(ctx, '.findbar .find-count'))[0];
+          /** The place of the current match among the marks, or -1 with none or several. */
+          const currentAt = async () =>
+            (await page(ctx)).$$eval('mark.hit', (ms) => (ms.filter((m) => m.classList.contains('current')).length === 1 ? ms.findIndex((m) => m.classList.contains('current')) : -1));
+          const press = async (sel) => (await page(ctx)).click(`.findbar [data-find="${sel}"]`);
+          // Onto the last match, in the reply that is about to grow.
+          await press('prev');
+          await waitFor('the last match to be the current one', async () => (await which()) === '3 of 3');
+          await (await page(ctx)).evaluate(() => {
+            window.__e2eKept = true;
+            window.__e2eReply = document.querySelector('mark.hit.current').closest('.block');
+          });
+
+          // More of that reply, which draws its whole message again, and two new messages.
+          const log = logs.get(ctx.id);
+          const from = log.lines.length;
+          log.text(30, `One more note on ${MARKED_WORD}.`);
+          log.user(100, `Does ${MARKED_WORD} retry?`);
+          log.text(105, 'It does, twice.');
+          log.flush(ctx.s, from);
+          await waitFor('the new messages to appear', async () => (await text(ctx, '.conversation')).join(' ').includes('It does, twice.'), 20_000);
+          const frame = await page(ctx);
+          assert(await frame.evaluate(() => window.__e2eKept === true && !window.__e2eReply.isConnected), 'the reply was not drawn again in place');
+          await waitFor('the matches in what was drawn to be marked', async () => (await count(ctx, 'mark.hit')) === 5, 5_000).catch(async (err) => {
+            throw new Error(`${err.message} (${await count(ctx, 'mark.hit')} marked, the bar says ${await which()})`);
+          });
+          const marked = await text(ctx, 'mark.hit');
+          assert(marked.every((m) => m === MARKED_WORD), `every mark is the searched word: ${JSON.stringify(marked)}`);
+          assert((await which()) === '3 of 5', `the bar counts every match, still on the third: ${await which()}`);
+          assert((await currentAt()) === 2, `the match the reader was on is still the current one: ${await currentAt()}`);
+
+          // The new marks can be stepped to, in their order on the page.
+          await press('next');
+          await waitFor('Next to move to the fourth match', async () => (await which()) === '4 of 5');
+          assert((await currentAt()) === 3, 'the fourth mark on the page is the current one');
+          assert(await inView(ctx, 'mark.hit', 3), 'the fourth match is scrolled into view');
+
+          // Cleared, it stays cleared: what is drawn after that has no marks.
+          await press('close');
+          await waitFor('the marks to clear', async () => (await count(ctx, 'mark.hit')) === 0 && (await count(ctx, '.findbar')) === 0);
+          const more = log.lines.length;
+          log.text(110, `That is all about ${MARKED_WORD}.`);
+          log.flush(ctx.s, more);
+          await waitFor('the last text to appear', async () => (await text(ctx, '.conversation')).join(' ').includes('That is all about'), 20_000);
+          assert((await count(ctx, 'mark.hit')) === 0, 'a message drawn after the marks were cleared has marks');
+        } finally {
+          await (await sidebar(ctx)).fill('#q', '').catch(() => undefined);
+        }
+      },
+    },
+    {
       name: 'transcript-details-panel',
       prompt: DETAILS_PROMPT,
       log: (info) => logOf(info, detailsLog),
@@ -1968,6 +2123,65 @@ export default {
         // and before the page kept the click to itself, VS Code's own handling of it scrolled the box by 4 px.
         const boxes = await scrolledWebviews(ctx.page);
         assert(!boxes.length, `the jump left the workbench's box around a webview scrolled: ${JSON.stringify(boxes)}`);
+      },
+    },
+    {
+      // Session details lists what the subagents changed in a closed group of its own (SA-773). Their worktree is gone.
+      name: 'transcript-details-by-subagents',
+      prompt: BY_SUBAGENTS_PROMPT,
+      log: (info) => logOf(info, bySubagentsLog),
+      files: bySubagentsFiles,
+      async run(ctx) {
+        const file = path.join(ctx.s.work, MERGED_FILE);
+        writeFileSync(file, 'export const merged = true;\n');
+        try {
+          await openTranscript(ctx);
+          const openSide = async () => {
+            if (!(await (await page(ctx)).$eval('body', (b) => b.classList.contains('side-open')))) await (await page(ctx)).click('#side-toggle');
+            await waitFor('the details panel to open', async () => (await page(ctx)).isVisible('#side-body'));
+          };
+          await openSide();
+          const group = 'details[data-section="bySubagents"]';
+          assert((await text(ctx, `${group} summary`))[0].replace(/\s+/g, ' ').trim() === `By subagents${BY_SUBAGENTS_FILES + 1}`, `the heading: ${JSON.stringify(await text(ctx, `${group} summary`))}`);
+          assert(!(await (await page(ctx)).$eval(group, (d) => d.open)), 'the group starts closed');
+          assert((await count(ctx, 'details[data-section="changed"], details[data-section="commits"]')) === 0, "the main thread's lists have the subagent's work");
+
+          // Opening it, and then all its rows, each drawn within a second.
+          const took = async (selector) =>
+            (await page(ctx)).evaluate(async (sel) => {
+              const start = performance.now();
+              document.querySelector(sel).click();
+              await new Promise((r) => requestAnimationFrame(() => setTimeout(r)));
+              return performance.now() - start;
+            }, selector);
+          const visible = () => count(ctx, `${group} li:not([hidden])`);
+          const opening = await took(`${group} summary`);
+          assert((await visible()) === 9, `eight files and the commit show first: ${await visible()}`);
+          const all = await took(`${group} [data-more]`);
+          assert((await visible()) === BY_SUBAGENTS_FILES + 1, `every row shows: ${await visible()}`);
+          assert(opening < 1000 && all < 1000, `the group took ${Math.round(opening)} ms to open and ${Math.round(all)} ms for all its rows`);
+
+          // A file that went into the project opens there; one that did not is said to be gone.
+          const row = (name) => `${group} button.side-row:has(.side-main:text-is("${name}"))`;
+          const toast = (words) => ctx.page.locator('.notifications-toasts .notification-toast', { hasText: words });
+          const closeToast = async (words) => {
+            await toast(words).hover();
+            await toast(words).locator('.codicon-notifications-clear').click();
+            await waitFor('the message to close', async () => (await toast(words).count()) === 0, 5_000);
+          };
+          await (await page(ctx)).click(row('part2.ts'));
+          await waitFor('the message that the file is gone', async () => (await toast("no longer exists, nor does it in the subagent's worktree").count()) === 1, 10_000);
+          await closeToast('no longer exists');
+          // So is a commit its repository does not have.
+          await (await page(ctx)).click(`${group} button[data-cmd="showCommit"]`);
+          await waitFor('the message about the commit', async () => (await toast('Could not show commit abc1234').count()) === 1, 10_000);
+          await closeToast('Could not show commit');
+          await (await page(ctx)).click(row(MERGED_FILE));
+          const opened = ctx.page.locator('.tabs-container .tab', { hasText: MERGED_FILE });
+          await waitFor("the project's file to open", async () => (await opened.count()) === 1, 10_000);
+        } finally {
+          rmSync(file, { force: true });
+        }
       },
     },
     {
@@ -2667,6 +2881,19 @@ export default {
         } finally {
           if (wasClosed && !(await closed().catch(() => true))) await group.locator('.group-header').click().catch(() => undefined);
         }
+      },
+    },
+    {
+      // SA-774: every pull request the log records, not only those the main thread's own output shows.
+      name: 'transcript-pull-requests',
+      prompt: PRS_PROMPT,
+      log: (info) => logOf(info, pullRequestsLog),
+      async run(ctx) {
+        await openTranscript(ctx);
+        if (!(await (await page(ctx)).$eval('body', (b) => b.classList.contains('side-open')))) await (await page(ctx)).click('#side-toggle');
+        await waitFor('the details panel to open', async () => (await page(ctx)).isVisible('#side-body'));
+        const rows = await text(ctx, 'details[data-section="prs"] .side-row');
+        assert(JSON.stringify(rows) === JSON.stringify(['example/demo#21', 'example/demo#22', 'example/demo#23']), `the pull requests: ${JSON.stringify(rows)}`);
       },
     },
     {

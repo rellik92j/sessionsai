@@ -3146,6 +3146,153 @@ function descriptionEditorScenarios() {
       },
     },
     {
+      // The tab is hidden, or closed, while a save waits for another program that is writing to the vault, and shown again
+      // before or after that save ended (SA-827): in each of the three text boxes.
+      name: 'vault-item-text-saving-hidden',
+      prompt: 'E2E vault item text saving hidden',
+      async run(ctx) {
+        const { keyboard } = ctx.page;
+        const SUMMARY = 'E2E vault text saving hidden';
+        await withThrowaway(ctx, SUMMARY, { description: 'First line' }, async (first, key) => {
+          let frame = first;
+          const file = path.join(vaultDir(ctx.s), 'items', `${key}.md`);
+          const hide = async () => {
+            await openItemFromPalette(ctx, 'DEMO-1');
+            await itemPanel(ctx, 'DEMO-1');
+          };
+          const show = async () => {
+            await tabs(ctx, key).first().click();
+            frame = await itemPanel(ctx, key);
+          };
+          const closeTab = async () => {
+            const tab = tabs(ctx, key).first();
+            await tab.hover();
+            await tab.locator('.tab-actions .action-label').first().click();
+            await waitFor(`${key}'s tab to close`, async () => (await tabs(ctx, key).count()) === 0, 10_000);
+          };
+          const reopen = async () => {
+            await openItemFromPalette(ctx, key);
+            frame = await itemPanel(ctx, key);
+          };
+          const boxes = [
+            { what: 'the formatted editor', field: 'description', editor: '.desc-editor', box: RICH, open: () => editDescription(ctx, frame, 'formatted'), press: 'Control+Enter', from: 'First line' },
+            { what: 'the Markdown editor', field: 'description', editor: '.desc-editor', box: '.desc-input', open: () => editDescription(ctx, frame, 'markdown'), press: 'Control+Enter' },
+            { what: 'the summary', field: 'summary', editor: '.summary-editor', box: '.summary-input', open: () => frame.click('[data-edit="summary"]'), press: 'Enter', from: SUMMARY },
+          ];
+          let last = '';
+          for (const { what, field, editor, box, open, press, from } of boxes) {
+            last = from ?? last;
+            /** The editor as the page has it: null when it is closed. */
+            const shown = () =>
+              frame.evaluate(
+                ([e, b]) => {
+                  const el = document.querySelector(e);
+                  const input = el?.querySelector(b);
+                  return el && { text: input ? (input.value ?? input.innerText.trim()) : null, busy: el.classList.contains('busy'), note: el.querySelector('.editor-note').textContent.trim(), error: !!el.querySelector('[data-error]'), onDisk: !!document.querySelector('.on-disk') };
+                },
+                [editor, box],
+              );
+            const say = (name, check) =>
+              waitFor(`${what}: ${name}`, async () => check(await shown()), 15_000).catch(async () => {
+                throw new Error(`${what}: ${name}: it is ${JSON.stringify(await shown().catch(() => 'no page'))}`);
+              });
+            const typeAndSave = async (more) => {
+              await panelKeyboardOn(ctx, frame, box, `in ${what}`);
+              await settle(300);
+              await keyboard.press('Control+End');
+              await keyboard.type(more);
+              await keyboard.press(press);
+              last += more;
+              await say('the save to begin', (e) => e?.busy);
+            };
+            const landed = async () => {
+              await waitFor(`the file to have what ${what} sent`, async () => (await onDisk(ctx, key))[field] === last, 15_000);
+              await settle(1000);
+            };
+            /** Saves `more` with the lock held, does `meanwhile`, and lets the save end. */
+            const saveHeld = async (more, meanwhile) => {
+              const letGo = await holdVaultLock(ctx);
+              try {
+                await typeAndSave(more);
+                await meanwhile();
+                assert(!readFileSync(file, 'utf8').includes(last), `${what}: the save did not wait for the lock`);
+              } finally {
+                letGo();
+              }
+            };
+
+            // Saved while hidden: closed on the way back, and not a draft in a new tab either.
+            await open();
+            await saveHeld(' one', hide);
+            await landed();
+            await show();
+            await say('closed after a save that ended while hidden', (e) => e === null);
+            await settle(1000);
+            await closeTab();
+            await reopen();
+            await settle(1000);
+            await say('no draft of the saved text in a new tab', (e) => e === null);
+
+            // Back before the save ends: Save waits for it, and what is typed then stays.
+            await open();
+            await saveHeld(' two', async () => {
+              await hide();
+              await show();
+              await say('still saving when shown again', (e) => e?.busy && e.text === last);
+            });
+            await landed();
+            await say('closed once the save ended', (e) => e === null);
+
+            // More typed before the tab was hidden: open with it, and the next save asks nothing.
+            await open();
+            await saveHeld(' three', async () => {
+              await keyboard.type(', and more');
+              await hide();
+            });
+            await landed();
+            await show();
+            await say('open with what was typed since', (e) => e && !e.busy && e.text === `${last}, and more` && /without what you typed since/.test(e.note) && !e.onDisk);
+            await frame.focus(box);
+            await keyboard.press(press);
+            last += ', and more';
+            await waitFor(`the rest from ${what}, unasked`, async () => (await onDisk(ctx, key))[field] === last, 15_000);
+            await say('closed after the rest was saved', (e) => e === null);
+
+            // The tab closed during the save, and opened again before it ends.
+            await open();
+            await saveHeld(' four', async () => {
+              await closeTab();
+              await reopen();
+              await say('still saving in the new tab', (e) => e?.busy && e.text === last);
+            });
+            await landed();
+            await say('closed in the new tab once the save ended', (e) => e === null);
+
+            // The item's file can't be read once the lock is free, so the vault refuses the save.
+            const good = readFileSync(file, 'utf8');
+            const before = last;
+            await open();
+            const refusals = () => events(ctx.s).filter((e) => e.event === 'vault-edit' && e.key === key && e.op === field).length;
+            const had = refusals();
+            await saveHeld(' five', async () => {
+              await hide();
+              writeFileSync(file, '---\nthis: [is not: valid\n---\n');
+            });
+            try {
+              await waitFor(`the save from ${what} to be refused`, () => refusals() > had, 15_000);
+            } finally {
+              writeFileSync(file, good);
+            }
+            await show();
+            await say('open with the refused text and the reason', (e) => e && !e.busy && e.text === last && e.error);
+            assert(readFileSync(file, 'utf8') === good, `${what}: the refused text is on disk`);
+            await frame.click(`[data-editor="cancel-${field}"]`);
+            last = before;
+          }
+        });
+      },
+    },
+    {
       // Keys still being pressed when Save asks about a newer text answer that it is kept (SA-639). And an editor opened
       // right after a save starts from what was saved.
       name: 'vault-item-description-stray-keys',
@@ -3602,6 +3749,193 @@ function commentScenarios() {
             });
           }),
         );
+      },
+    },
+    {
+      // The tab is hidden while a comment waits on the write lock (SA-787). Shown again before the save ends, the box
+      // still has the comment, locked, and it goes in once. Shown after a save that ended meanwhile, the box is empty;
+      // after one that failed, it has the text, with the reason, and takes typing.
+      name: 'vault-item-comment-saving-hidden',
+      prompt: 'E2E vault item comment saving hidden',
+      async run(ctx) {
+        const { keyboard } = ctx.page;
+        await withThrowaway(ctx, 'E2E vault comment saving hidden', {}, async (first, key) => {
+          let frame = first;
+          // Read as it is: a service that opens the vault could wait for the lock.
+          const file = path.join(vaultDir(ctx.s), 'items', `${key}.md`);
+          const times = (body) => readFileSync(file, 'utf8').split(body).length - 1;
+          const box = () =>
+            frame
+              .$eval('.comment-composer', (el) => ({
+                text: el.querySelector('.comment-input').value,
+                locked: el.querySelector('.comment-input').readOnly,
+                off: el.querySelector('[data-editor="send-comment"]')?.disabled,
+                says: el.querySelector('.hint')?.textContent,
+                error: el.querySelector('[data-error="comment"]')?.textContent.trim() ?? '',
+              }))
+              .catch(() => null);
+          const say = (what, check) =>
+            waitFor(what, async () => check((await box()) ?? {}), 15_000).catch(async () => {
+              throw new Error(`${what}: the box is ${JSON.stringify(await box())}`);
+            });
+          const hide = async () => {
+            await openItemFromPalette(ctx, 'DEMO-1');
+            await itemPanel(ctx, 'DEMO-1');
+          };
+          const show = async () => {
+            await tabs(ctx, key).first().click();
+            frame = await itemPanel(ctx, key);
+          };
+          const sending = (body) => say(`"${body}" to be on its way`, (b) => b.text === body && b.locked && b.off && b.says === 'Adding the comment…');
+          const send = async (body) => {
+            await frame.fill('.comment-input', body);
+            await frame.press('.comment-input', 'Control+Enter');
+            await sending(body);
+          };
+
+          let letGo = await holdVaultLock(ctx);
+          try {
+            await send('Sent, then back early');
+            await hide();
+            await show();
+            await sending('Sent, then back early');
+            await frame.focus('.comment-input');
+            await keyboard.press('Control+Enter');
+            await keyboard.type('More');
+            await settle(300);
+            await sending('Sent, then back early');
+            assert(times('Sent, then back early') === 0, 'the save did not wait for the lock');
+          } finally {
+            letGo();
+          }
+          await say('the box to empty', (b) => b.text === '' && !b.locked);
+          await frame.focus('.comment-input');
+          await keyboard.type('Typed after it');
+          await settle(1000);
+          assert((await box()).text === 'Typed after it', `after the save, the box is ${JSON.stringify(await box())}`);
+          assert(times('Sent, then back early') === 1, `the comment is there ${times('Sent, then back early')} times`);
+
+          letGo = await holdVaultLock(ctx);
+          try {
+            await send('Sent, then back late');
+            await hide();
+          } finally {
+            letGo();
+          }
+          await waitFor('the second comment on disk', () => times('Sent, then back late') === 1, 15_000);
+          await settle(1000);
+          await show();
+          await say('the box to be empty on the way back', (b) => b.text === '' && !b.locked && b.off);
+          await waitFor('the second comment in the panel', async () => (await frame.$$('.comment')).length === 2, 15_000);
+
+          // The item's file can't be read once the lock is free, so the vault refuses the comment.
+          const good = readFileSync(file, 'utf8');
+          letGo = await holdVaultLock(ctx);
+          try {
+            await send('Sent, then refused');
+            await hide();
+            writeFileSync(file, '---\nthis: [is not: valid\n---\n');
+          } finally {
+            letGo();
+          }
+          try {
+            await waitFor('the refusal', async () => (await toastText(ctx)).includes(`Could not add the comment to ${key}`), 15_000).catch(async () => {
+              throw new Error(`the toasts say: ${await toastText(ctx)}`);
+            });
+          } finally {
+            writeFileSync(file, good);
+          }
+          await show();
+          await say('the refused text to be back, with the reason', (b) => b.text === 'Sent, then refused' && !b.locked && !b.off && !!b.error);
+          assert(times('Sent, then refused') === 0, 'the refused comment is on disk');
+        });
+      },
+    },
+    {
+      // What is typed in an item's panel outlives its closed tab and a reloaded window, until it is cleared (SA-794). A
+      // tab closed during a comment's save and opened again has the comment, locked, and it goes in once.
+      name: 'vault-item-unsent-text',
+      prompt: 'E2E vault item unsent text',
+      async run(ctx) {
+        const { keyboard } = ctx.page;
+        await withThrowaway(ctx, 'E2E vault unsent text', { description: 'The first words.' }, async (first, key) => {
+          let frame = first;
+          const file = path.join(vaultDir(ctx.s), 'items', `${key}.md`);
+          const before = readFileSync(file, 'utf8');
+          const reopen = async () => {
+            await openItemFromPalette(ctx, key);
+            frame = await itemPanel(ctx, key);
+          };
+          const closeTab = async () => {
+            const tab = tabs(ctx, key).first();
+            await tab.hover();
+            await tab.locator('.tab-actions .action-label').first().click();
+            await waitFor(`${key}'s tab to close`, async () => (await tabs(ctx, key).count()) === 0, 10_000);
+          };
+          const shown = () =>
+            frame
+              .evaluate(() => ({
+                summary: document.querySelector('.summary-input')?.value ?? null,
+                description: document.querySelector('.desc-rich .ProseMirror')?.textContent ?? null,
+                comment: document.querySelector('.comment-input').value,
+                locked: document.querySelector('.comment-input').readOnly,
+                notes: [...document.querySelectorAll('.summary-editor .note-text, .desc-editor .note-text')].map((n) => n.textContent),
+                says: document.querySelector('.comment-composer .hint')?.textContent,
+              }))
+              .catch(() => null);
+          const say = (what, check) =>
+            waitFor(what, async () => check((await shown()) ?? {}), 15_000).catch(async () => {
+              throw new Error(`${what}: the panel has ${JSON.stringify(await shown())}`);
+            });
+          const all = (d) => d.summary === 'A new summary' && d.description === 'More. The first words.' && d.comment === 'An unsent comment' && !d.locked && d.notes.length === 2;
+
+          await frame.fill('.comment-input', 'An unsent comment');
+          await frame.click('[data-edit="summary"]');
+          await frame.fill('.summary-input', 'A new summary');
+          await editDescription(ctx, frame, 'formatted');
+          await settle(300);
+          await keyboard.press('Control+Home');
+          await keyboard.type('More. ');
+          await closeTab();
+          await reopen();
+          await say('the typed text after closing the tab', all);
+
+          await ctx.page.evaluate(() => (window.__e2eBeforeReload = true));
+          await runCommand(ctx, 'Developer: Reload Window');
+          await waitFor('the window to be reloaded', () => ctx.page.evaluate(() => !window.__e2eBeforeReload && !!document.querySelector('.monaco-workbench')).catch(() => false), 60_000);
+          // The side bar comes back by itself; `sidebar()` would click its icon before it has, and close it.
+          await frameWith(ctx.page, `.card[data-id$=":${ctx.id}"]`, 'the sidebar after the reload', 60_000);
+          await reopen();
+          await say('the typed text after a reload', all);
+          assert(readFileSync(file, 'utf8') === before, 'the unsent text is in the vault');
+
+          await frame.click('[data-editor="cancel-summary"]');
+          await frame.click('[data-editor="cancel-description"]');
+          await frame.fill('.comment-input', '');
+          await closeTab();
+          await reopen();
+          await settle(1000);
+          await say('nothing to come back once it is cleared', (d) => d.summary === null && d.description === null && d.comment === '');
+
+          const letGo = await holdVaultLock(ctx);
+          try {
+            await frame.fill('.comment-input', 'Sent, then closed');
+            await frame.press('.comment-input', 'Control+Enter');
+            await say('the comment to be on its way', (d) => d.locked);
+            await closeTab();
+            await reopen();
+            await say('the comment to be on its way in the new tab', (d) => d.comment === 'Sent, then closed' && d.locked && d.says === 'Adding the comment…');
+            await frame.focus('.comment-input');
+            await keyboard.press('Control+Enter');
+            await settle(300);
+          } finally {
+            letGo();
+          }
+          await say('the box to empty', (d) => d.comment === '' && !d.locked);
+          await waitFor('the comment in the panel', async () => (await frame.$$('.comment')).length === 1, 15_000);
+          await settle(1000);
+          assert(readFileSync(file, 'utf8').split('Sent, then closed').length === 2, 'the comment is not there exactly once');
+        });
       },
     },
     {
@@ -4507,7 +4841,7 @@ async function seedSessionLinks(svc) {
     if (key !== LINKED[k]) throw new Error(`the seed expected ${LINKED[k]}, not ${key}`);
     await svc.addLink(key, { type: 'url', target: `https://github.com/example/e2e/tree/${LINK_BRANCH[k]}`, label: 'branch' });
   }
-  await svc.addComment(LINKED.row, `HANDOFF\nState: synthetic session handoff\nNext step: none\nLinks: ${linkPair('handoff')}`, `core-worker@${LINK_BRANCH.row}`);
+  await svc.addComment(LINKED.row, `HANDOFF\nState: synthetic session handoff\nDone this session:\n- one thing\nNext step: none\nLinks: ${linkPair('handoff')}`, `core-worker@${LINK_BRANCH.row}`);
 }
 
 const iso = (hoursAgo, plusMs = 0) => new Date(Date.now() - hoursAgo * 3600_000 + plusMs).toISOString();
@@ -4748,6 +5082,24 @@ function sessionLinkScenarios() {
           for (const want of [LINKED.row, LINK_SUMMARY.row, 'Latest HANDOFF', `core-worker@${LINK_BRANCH.row}`, 'State: synthetic session handoff']) {
             assert(details.includes(want), `Session details has no "${want}": ${details.slice(0, 300)}`);
           }
+          // The line after the bullets starts where the first line does (SA-686).
+          if (!(await frame.$eval('body', (b) => b.classList.contains('side-open')))) await frame.click('#side-toggle');
+          const lefts = await frame.$eval('.side-handoff-body', (el) =>
+            ['State:', 'one thing', 'Next step:'].map((text) => {
+              const walk = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+              while (walk.nextNode()) {
+                const at = walk.currentNode.data.indexOf(text);
+                if (at < 0) continue;
+                const range = document.createRange();
+                range.setStart(walk.currentNode, at);
+                range.setEnd(walk.currentNode, at + text.length);
+                return Math.round(range.getBoundingClientRect().left);
+              }
+              return null;
+            }),
+          );
+          assert(lefts[0] > 0 && lefts[2] === lefts[0] && lefts[1] > lefts[0] + 5, `the HANDOFF's lines do not start at the left edge: ${JSON.stringify(lefts)}`);
+          await frame.click('#side-close'); // In a narrow tab it lies over the chip.
           await frame.click('.hero .chips .chip.vault');
           await itemPanel(ctx, LINKED.row);
         });

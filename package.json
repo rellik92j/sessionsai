@@ -2,7 +2,7 @@
   "name": "sessionsai",
   "displayName": "SessionsAI — Claude Code, Copilot, & VS Code Chat Manager",
   "description": "Browse, search, read and resume your Claude Code, GitHub Copilot CLI and VS Code Chat sessions from the VS Code sidebar.",
-  "version": "0.6.105",
+  "version": "0.6.106",
   "publisher": "rellik92j",
   "icon": "media/icon.png",
   "license": "MIT",
@@ -99,6 +99,11 @@
       {
         "command": "claudeSessions.continueInNewSessionWithModel",
         "title": "Continue in New Session with Tool or Model…",
+        "category": "SessionsAI"
+      },
+      {
+        "command": "claudeSessions.forkSession",
+        "title": "Fork Session",
         "category": "SessionsAI"
       },
       {
@@ -450,6 +455,10 @@
           "when": "false"
         },
         {
+          "command": "claudeSessions.forkSession",
+          "when": "false"
+        },
+        {
           "command": "claudeSessions.openTranscript",
           "when": "false"
         },
@@ -585,6 +594,11 @@
           "command": "claudeSessions.continueInNewSessionWithModel",
           "when": "webviewId == 'claudeSessions.list' && webviewSection == 'session'",
           "group": "1_main@3"
+        },
+        {
+          "command": "claudeSessions.forkSession",
+          "when": "webviewId == 'claudeSessions.list' && webviewSection == 'session' && sessionSource == 'claude'",
+          "group": "1_main@3.5"
         },
         {
           "command": "claudeSessions.openInClaudeCode",
@@ -1002,6 +1016,7 @@
     "compile": "tsc -p . && tsc -p src/webview",
     "watch": "tsc -watch -p .",
     "test": "npm run compile && npm run bundle && node --require ./test/helpers/fileLimit.cjs --test --test-timeout=180000 test/*.test.js",
+    "test:real-logs": "tsc -p . && node test/realData.test.js --real-logs",
     "coverage": "npm run compile && npm run bundle && mcr -c scripts/coverage.config.js node --require ./test/helpers/fileLimit.cjs --test --test-timeout=180000 test/*.test.js",
     "test:e2e": "npm run bundle && node test/e2e/run.mjs",
     "screenshots": "npm run bundle && node scripts/screenshots.mjs",

@@ -2,7 +2,8 @@ import { randomBytes } from 'crypto';
 import * as vscode from 'vscode';
 import { isInside } from './format';
 import { projectPath, SessionModel, workspaceFolderPaths } from './model';
-import { buildOverview, OVERVIEW_RANGES, OverviewRange, projectKey } from './overview';
+import { buildOverview, OVERVIEW_RANGES, OverviewRange, pickedProjects, projectKey } from './overview';
+import { countedOnce } from './repeatedRequests';
 import { SessionSource, SOURCE_IDS, SOURCES, sourceOf, toSources } from './sources';
 import { hoverDelayAttr } from './tooltips';
 
@@ -65,13 +66,14 @@ export class OverviewPanel {
     const workspaceKeys = [
       ...new Set(sessions.filter((s) => folders.some((f) => isInside(projectPath(s), f))).map(projectKey)),
     ];
-    const known = new Set(sessions.map(projectKey));
+    // Among all sessions: a picked project with none from the sources shown stays picked.
+    const picked = this.scope === 'pick' ? pickedProjects(this.model.allSessions, this.projects) : [];
     let scope = this.scope;
     // With no folder open there is no workspace to show, and a pick whose projects have all gone shows everything.
-    if ((scope === 'workspace' && !folders.length) || (scope === 'pick' && !this.projects.some((k) => known.has(k)))) {
+    if ((scope === 'workspace' && !folders.length) || (scope === 'pick' && !picked.length)) {
       scope = 'all';
     }
-    const filter = scope === 'workspace' ? workspaceKeys : scope === 'pick' ? this.projects : undefined;
+    const filter = scope === 'workspace' ? workspaceKeys : scope === 'pick' ? picked.map((p) => p.key) : undefined;
     const inScope = filter && new Set(filter);
     const counted = inScope ? sessions.filter((s) => inScope.has(projectKey(s))) : sessions;
     this.panel.webview.postMessage({
@@ -81,14 +83,17 @@ export class OverviewPanel {
       hasWorkspace: folders.length > 0,
       workspaceName: vscode.workspace.name,
       workspaceKeys,
-      // A choice of sources only once there is more than one.
+      // The projects picked, also those the sources shown leave nothing of (overview.filter holds only the others).
+      picked,
+      // A choice of sources only once there is more than one, or when the only one left is turned off: without the chips
+      // nothing on the page could turn it on again.
       sources:
-        present.length > 1
+        present.length > 1 || present.some((id) => !this.sources.includes(id))
           ? present.map((id) => ({ id, label: SOURCES[id].short, title: SOURCES[id].label, icon: SOURCES[id].icon, on: this.sources.includes(id) }))
           : [],
       // The sources whose sessions are counted in the projects shown, chips or not, for how the cost is labelled.
       shownSources: present.filter((id) => this.sources.includes(id) && counted.some((s) => sourceOf(s) === id)),
-      overview: buildOverview(sessions, this.range, Date.now(), filter),
+      overview: buildOverview(sessions, this.range, Date.now(), filter, countedOnce(this.model.allSessions)),
     });
   }
 

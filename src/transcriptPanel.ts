@@ -47,6 +47,7 @@ import {
   userSetValue,
 } from './claudeChat';
 import { attentionMessage, chatAttention, ChatSeen } from './chatNotify';
+import { onText } from './childOutput';
 import {
   REWIND_BOTH,
   REWIND_CODE,
@@ -72,6 +73,7 @@ import { EditorTracker } from './editorTracker';
 import {
   COPILOT_EFFORTS,
   COPILOT_EXECUTABLE,
+  type CopilotProgram,
   CopilotChat,
   CopilotLive,
   DEFAULT_COPILOT_MODE,
@@ -84,12 +86,14 @@ import {
 } from './copilotChat';
 import { COPILOT_MODELS_MAX_BYTES, COPILOT_MODELS_TIMEOUT_MS, CopilotModelCatalog, type CopilotModelList } from './copilotModels';
 import { shortModelName } from './modelNames';
-import { killTurnTree, turnSpawnOptions } from './copilotProcess';
+import { killedWithTree, killTurnTree, turnSpawnOptions } from './copilotProcess';
 import { CommandsProber } from './commandProbe';
 import { AppliedDefaults, DefaultsProber, ManagedSettings } from './defaultsProbe';
 import { lastUsedEffort, lastUsedMode, lastUsedModel } from './lastUsed';
 import { e2eEnv, e2eRecord } from './e2eEnv';
 import { listMentionFiles } from './fileMentions';
+import { forkLabel, ForkLinks, forkLinks, forkOrigin, originalsOf } from './forks';
+import { findForkLog, FORK_CLEAR_NOTICE, FORK_REWIND_NOTICE, type ForkDraft, forkExtent, forkName, forkNotice, type ForkSource, forkSource, newFork, originalNow, readForkTail } from './forkStart';
 import { escapeHtml, formatDateTime, formatTokens, formatUsd } from './format';
 import {
   renderRunMessage,
@@ -114,7 +118,7 @@ import {
   stopName,
   stopNotRunningNote,
 } from './runMessage';
-import { collectInsights, editsAsDiff, FileTouch, SessionInsights, Todo, TodoStatus, TodoTracker, todoTracker, USER_MODIFIED_NOTE } from './insights';
+import { collectInsights, Commit, editsAsDiff, FileTouch, historyMark, SessionInsights, SubagentFile, SubagentWork, subagentWork, Todo, TodoStatus, TodoTracker, todoTracker, USER_MODIFIED_NOTE } from './insights';
 import { readCopilotTodos } from './copilotTodos';
 import { cacheExpiry, COORD_MS, DEFAULT_SPEND_CAP_USD, KeepWarm, KeptWarm, MIN_LEFT_MS, lastWarmed, SessionCacheState, sessionCacheState, SharedState } from './keepWarm';
 import {
@@ -146,11 +150,12 @@ import { renderStartHooks } from './loggedHooks';
 import { renderMarkdown, renderVaultMarkdown } from './markdown';
 import { projectName, projectPath, SessionModel } from './model';
 import { PermissionDiffs } from './permissionDiff';
-import { runGit } from './programs';
+import { runGit, thisComputer } from './programs';
+import { NPM_PACKAGES, SCRIPT_ENV, shimProgram } from './terminalCommand';
 import { diffFile } from './proposedEdit';
 import { type MenuView, showFrom } from './rowPickers';
 import { AutoOnlyState, autoOnlyHolds, imagesLabel, LoggedImage, LOGGED_IMAGE_TYPES, parseTranscript, SessionInfo, SubagentRun, TranscriptEntry, TranscriptPart, TurnStats } from './sessionParser';
-import { findSubagentRun, readNestedRuns, readSubagentRuns, runParent } from './sessionStore';
+import { findSubagentRun, readNestedRuns, readShownRuns, runParent } from './sessionStore';
 import { commandsFromInitialize, copilotSlashMenu, fallbackReported, loadReported, ReportedCommands, sameReported, SlashCommand, slashMenu, storedKinds, storedNewest, storeReported, withMcpPrompts } from './slashCommands';
 import { trustQuestion, TrustAnswer, TrustAnswers } from './copilotTrust';
 import { COPILOT_SKILLS_MAX_BYTES, COPILOT_SKILLS_TIMEOUT_MS, CopilotSkillCatalog } from './copilotSkills';
@@ -175,13 +180,13 @@ import {
   sourceOf,
 } from './sources';
 import { UsageSummary } from './usage';
-import { autoCheckDue, shortReason, USAGE_AUTO_LOOK_MS, UsageChecker, UsageCheckResult } from './usageCheck';
+import { autoCheckDue, shortReason, spawnUsageCheck, USAGE_AUTO_LOOK_MS, UsageChecker, UsageCheckResult } from './usageCheck';
 import { usageFresh } from './workerUsageGate';
-import { Billing, BillingInfo, normalizeBilling, sameBilling, StoredBilling } from './loginBilling';
+import { Billing, BillingInfo, learnedBilling, noKeyOverrides, normalizeBilling, sameBilling, StoredBilling } from './loginBilling';
 import { LimitsView, limitsView, mergeLimits, normalizeLimits, UsageLimits } from './usageLimits';
 import { spendLimit, SpendView, spendView } from './apiSpend';
 import { openTextDiff } from './textDiff';
-import { filePathOf } from './tools';
+import { filePathOf, projectFileOf } from './tools';
 import { AGENT_VAULT_SERVER, copilotAgentVaultStatus, copilotMcpConfigArgs, embedVersionLabel, mcpConfigArgs, VaultServerRecord, withEnv } from './vaultServer';
 import type { WorkerRepoSettings, WorkerRepoSettingsHandle } from './workerRepoSettings';
 import { LatestHandoff, SessionChip, VAULT_STATUS_ICONS, vaultStatusWord } from './vaultSessionLinks';
@@ -213,6 +218,8 @@ interface TranscriptTab {
    * the session itself. Its own message box passes a message on to the run through the session's chat (runMessage).
    */
   run?: SubagentRun;
+  /** A run's tab opened from a fork that copied the run: the fork's key, for the way back. The tab's session is the original. */
+  runBack?: string;
   /** A run's tab: reads the run's own log incrementally, to tell whether it has ended (runBlock). */
   runReader?: SubagentProgressReader;
   /** A run's tab: why its message box cannot send, as the page last got it ('' when it can). */
@@ -226,11 +233,13 @@ interface TranscriptTab {
   /** What the page was last drawn from, so a live update can tell whether the log changed and send only what did. */
   shown?: { file: string; sig: string; blocks: string[]; shape: string };
   /**
-   * The agent vault items as last drawn (SA-437): the header's chips without the vault chip, the whole chips, and the
+   * The agent vault items as last drawn (SA-437): the header's chips without the fork and vault chips, the whole chips, and the
    * keys the page's `openVaultItem` indexes name, owned first, then touched.
    */
   vaultDrawn?: { chipsBase: string; chips: string; keys: string[] };
-  /** A redraw of the vault items is waiting in the queue. */
+  /** The fork chip and the list of forks as last drawn (SA-733), so sessions that leave them alone redraw nothing. */
+  forksDrawn?: string;
+  /** A redraw of the vault items and forks is waiting in the queue. */
   vaultQueued?: boolean;
   /** When the page was last set (webview.html), which FOCUS_ON_LOAD_MS counts from. */
   pageSetAt?: number;
@@ -342,6 +351,8 @@ interface TranscriptTab {
    * is sent, as they would in the chat; a new chat takes them over (tabChat).
    */
   keptErrors?: NoticePiece[];
+  /** The reading of the session, or of a fork's original, that the tab's last chat was made from (dropLeftBehind). */
+  chatMadeFrom?: SessionInfo;
   /** Streamed text arrives many times a second; the page is redrawn at most this often. */
   liveTimer?: NodeJS.Timeout;
   /** The background subagents and shells the log has no end for, as last read. */
@@ -357,6 +368,8 @@ interface TranscriptTab {
   subWatcher?: { key: string; disposable: vscode.Disposable };
   /** Reads the subagent logs incrementally, for the rows' counts and current step. */
   progress?: SubagentProgressReader;
+  /** In a fork: the logs of the runs it copied from its originals, by agent id, as last drawn (readShownRuns). */
+  copiedRuns?: Map<string, string>;
   /**
    * A Copilot CLI session's (or run's) subagent runs, by agent id, from the last read of its log (SA-343): their records
    * are in that log, so there are no logs of their own to follow.
@@ -366,6 +379,8 @@ interface TranscriptTab {
   runProgress?: Map<string, LiveTaskProgress>;
   /** The side panel's sections as the page last got them. */
   sideHtml?: string;
+  /** What git last said of the session's quiet commits (resolveQuietCommits). */
+  quietCommits?: QuietCommits;
   /** A subagent rows refresh is waiting in the queue. */
   progressQueued?: boolean;
   /**
@@ -394,9 +409,9 @@ interface TranscriptTab {
    * `agent`, when one was picked, is the Claude Code agent the session starts as (`--agent` on its first process).
    * `oneClick`: opened by the one-click Continue in New Session, so a start error names the setting that sends it back
    * to the session's own tool. `name`: the name the session starts with (`--name` on its first process), Continue in
-   * New Session's "Continued: <title>".
+   * New Session's "Continued: <title>". `fork`: the session is to be a fork (openFork).
    */
-  draft?: { cwd: string; sessionId?: string; agent?: string; oneClick?: boolean; name?: string };
+  draft?: { cwd: string; sessionId?: string; agent?: string; oneClick?: boolean; name?: string; fork?: ForkTab };
   /** The stand-in's key, for the first page drawn after adopt, so the page carries over what was typed in its box. */
   adoptedFrom?: string;
   /**
@@ -407,6 +422,26 @@ interface TranscriptTab {
    */
   workerSettings?: WorkerRepoSettingsHandle;
 }
+
+/** A fork that a tab shows before it has started, and starts with its first message (SA-737, src/forkStart.ts). */
+interface ForkTab {
+  /** The original, as the model last had it. The tab's conversation and its pickers are the original's until the fork starts. */
+  from: SessionInfo;
+  fork: ForkDraft;
+  source: ForkSource;
+  /** What the tab says of the fork, by the original as it was last read. */
+  notice?: string;
+  /** The original is not read again before this, however often it changes: a long log takes half a second to judge. */
+  readAfter?: number;
+  timer?: NodeJS.Timeout;
+}
+
+/** The least time between two reads of an original that a tab follows, and how many times longer than a read took. */
+const FORK_READ_PAUSE_MS = 2000;
+const FORK_READ_PAUSE_TIMES = 10;
+
+/** The session whose log the tab's pickers start from: a fork's original until the fork has started. */
+const pickerSession = (tab: { session: SessionInfo; draft?: TranscriptTab['draft'] }): SessionInfo => tab.draft?.fork?.from ?? tab.session;
 
 /** The most image ids one request from the page may name; the page asks for what has come into view. */
 const MAX_IMAGE_REQUEST = 48;
@@ -716,12 +751,14 @@ function seedModel(tab: TranscriptTab, probed?: Probed): string | undefined {
     const m = tab.session.selectedModel;
     return !tab.draft && !tab.run && isCopilotModel(m) ? m : undefined;
   }
-  if (!isClaude(tab.session) || tab.draft || tab.run) {
+  if (!isClaude(tab.session) || (tab.draft && !tab.draft.fork) || tab.run) {
     return undefined;
   }
   // Until it is known what a chat with no --model starts on, the session's model may well be it: nothing is seeded.
   const fallback = tab.chatDefaults?.model?.value ?? probed?.(undefined)?.model;
-  return fallback ? lastUsedModel(tab.session, fallback) : undefined;
+  // A fork's is the original's by the same rule, so it never starts with a smaller context window than going on in the
+  // original would (docs/dev/claude-fork.md section 10).
+  return fallback ? lastUsedModel(pickerSession(tab), fallback) : undefined;
 }
 
 /** The model a chat the tab starts passes as `--model`: the one picked ('' is Default: none), else the session's last. */
@@ -790,7 +827,7 @@ function shownModel(tab: TranscriptTab, probed?: Probed): string | undefined {
   if (tab.chatModel !== undefined) {
     return tab.chatModel || undefined;
   }
-  return seedModel(tab, probed) ?? (tab.chatDefaults?.model ? undefined : tab.session.model);
+  return seedModel(tab, probed) ?? (tab.chatDefaults?.model ? undefined : pickerSession(tab).model);
 }
 
 /**
@@ -809,13 +846,13 @@ function seedEffort(tab: TranscriptTab, defaults: ReturnType<typeof shownDefault
     // off the tab (dropLeftBehind).
     return tab.chat.chosenEffort;
   }
-  if (tab.draft) {
+  if (tab.draft && !tab.draft.fork) {
     return undefined;
   }
   // Until the level a chat with no --effort runs at is known (null: Claude Code reports none for the model), the
   // session's level may well be it: nothing is seeded.
   const fallback = defaults?.effort?.value ?? defaults?.effortOwn?.level;
-  return fallback !== undefined ? lastUsedEffort(tab.session, fallback, !!defaults?.effortManaged) : undefined;
+  return fallback !== undefined ? lastUsedEffort(pickerSession(tab), fallback, !!defaults?.effortManaged) : undefined;
 }
 
 /** The level a chat the tab starts passes as `--effort`: the one picked ('' is Default: none), else `seed`. */
@@ -829,7 +866,7 @@ const chatEffortFlag = (tab: TranscriptTab, seed: string | undefined): string | 
  */
 const shownEffort = (tab: TranscriptTab, seed?: string): { picked?: string; used?: string } | undefined =>
   isClaude(tab.session)
-    ? { picked: chatEffortFlag(tab, seed), used: tab.session.usage?.effort }
+    ? { picked: chatEffortFlag(tab, seed), used: pickerSession(tab).usage?.effort }
     : isCopilotTab(tab)
       ? { picked: chatEffortFlag(tab, undefined), used: tab.session.usage?.effort }
       : undefined;
@@ -949,7 +986,7 @@ function resetMode(tab: ModeFields, session: SessionInfo): void {
   const start = defaultChatMode(session);
   tab.chatFollows = start === FOLLOW_CLAUDE_CODE;
   tab.chatMode = tab.chatFollows ? settingsShownMode(tab.chatDefaults) : start;
-  if (!isClaude(session) || tab.draft || tab.run) {
+  if (!isClaude(session) || (tab.draft && !tab.draft.fork) || tab.run) {
     return;
   }
   const last = lastUsedMode(session, tab.chatMode);
@@ -961,6 +998,23 @@ function resetMode(tab: ModeFields, session: SessionInfo): void {
     tab.chatBeforePlan = last.beforePlan;
   }
 }
+
+/**
+ * With no mode picked and no chat in the tab, its mode is the one its session last ran in, wherever that was (SA-312).
+ * A subagent run's tab has none, and a Copilot CLI tab keeps its own.
+ */
+function followMode(tab: TranscriptTab): void {
+  if (!tab.chatModePicked && !tab.chat && !tab.ending && !tab.run && isClaude(tab.session)) {
+    resetMode(tab, pickerSession(tab));
+  }
+}
+
+/**
+ * The chat has no process and none of its processes got as far as its `init`, so the session never ran in the chat's mode;
+ * and the mode it last ran in is another than when the chat was made. The log dates no mode, so leftBehind can't tell.
+ */
+const modeMovedOn = (tab: TranscriptTab, chat: ClaudeChat): boolean =>
+  !chat.active && chat.status.modelId === undefined && !!tab.chatMadeFrom && tab.session.permissionMode !== tab.chatMadeFrom.permissionMode;
 
 /**
  * The to-do panel's contents (Chat here): the list the log leaves, carried on through the calls of the running chat
@@ -1231,7 +1285,7 @@ export class TranscriptPanels {
   /** The slash commands a chat in this window last saw Claude Code list, by folder (commandsFolder). */
   private readonly slashCommands = new Map<string, ReportedCommands>();
   /** "Check now" on the Plan usage line: one short CLI process at a time, started by a click or by autoCheckLimits. */
-  private readonly usageChecker = new UsageChecker({ launch: usageCheckLaunch, spawn: spawnChat, log: (line) => logChat(line) });
+  private readonly usageChecker = new UsageChecker({ launch: usageCheckLaunch, spawn: spawnCheck, log: (line) => logChat(line) });
   /** The `/` menu's probe: one short CLI process per folder at a time, asked `initialize` (SA-187, SA-193). */
   private readonly commandsProber = new CommandsProber({ launch: usageCheckLaunch, spawn: spawnChat, log: (line) => logChat(line) });
   /**
@@ -1340,8 +1394,13 @@ export class TranscriptPanels {
         // A new session's tab has no log to follow until the model has the session its chat started.
         if (tab.draft) {
           this.adopt(tab);
+          this.followOriginal(tab);
         } else {
           this.update(tab);
+          // A session was forked from this one, or its original was renamed or deleted: its own log says nothing.
+          if (tab.forksDrawn !== undefined && forksHtml(this.forksFor(tab)) !== tab.forksDrawn) {
+            this.refreshLinks(tab);
+          }
         }
       }
       // A kept-warm session's next real turn says whether it read the context from the cache.
@@ -1356,6 +1415,8 @@ export class TranscriptPanels {
     hooks.live?.onDidChange(() => {
       for (const tab of this.tabs()) {
         this.postLive(tab);
+        // The original went busy or idle, which decides whether its last turn is left out.
+        this.followOriginal(tab);
         if (tab.run) {
           // Its own Stop and its cards': another process that has the session open now, or no longer, decides them.
           this.refreshRunBox(tab);
@@ -1732,14 +1793,15 @@ export class TranscriptPanels {
    * now. Running takes all three: its own log has no end for it, the main log has none either (a foreground call with
    * no result, or a background launch still listed), and a process has the session open, since a run whose process
    * died leaves an unfinished log behind. A run's tab does this for the runs it started itself (SA-295): its own log
-   * stands in for the main one, and the process is the session's.
+   * stands in for the main one, and the process is the session's. A run a fork copied has its log with the original,
+   * and never runs here: if it still does, it is the original's.
    */
   private async subagentProgress(tab: TranscriptTab, insights: SessionInsights): Promise<Map<string, RowProgress> | undefined> {
     const session = tab.session;
     if (sourceOf(session) === 'copilot-cli') {
       return this.copilotSubagentProgress(tab, insights);
     }
-    if (!isClaude(session) || !insights.subagents.some((a) => a.agentId)) {
+    if (!isClaude(session) || tab.draft || !insights.subagents.some((a) => a.agentId)) {
       tab.runProgress = undefined;
       return undefined;
     }
@@ -1761,13 +1823,14 @@ export class TranscriptPanels {
       if (!a.agentId || !/^[\w-]+$/.test(a.agentId) || out.has(a.agentId)) {
         continue;
       }
-      const p = await tab.progress.read(path.join(dir, `agent-${a.agentId}.jsonl`));
+      const copied = tab.copiedRuns?.get(a.agentId);
+      const p = await tab.progress.read(copied ?? path.join(dir, `agent-${a.agentId}.jsonl`));
       if (!p) {
         continue;
       }
       // One that ran in the foreground is a background task once SendMessage resumes it (SA-581).
       const open = tasks.some((t) => t.kind === 'agent' && t.id === a.agentId) || (!a.background && !!a.pending);
-      const running = live && open && !p.finished;
+      const running = live && open && !p.finished && !copied;
       if (!running) {
         // A stop on its way has landed: its logs say it ended.
         this.stopping.delete(`${key}#${a.agentId}`);
@@ -1844,39 +1907,69 @@ export class TranscriptPanels {
     }
   }
 
+  /**
+   * Where the tab's session was forked from, and its own forks (SA-733); none for a run, a new session's tab, or before
+   * the sessions are loaded, when an original would seem gone.
+   */
+  private forksFor(tab: TranscriptTab): ForkLinks | undefined {
+    const from = tab.run ? undefined : tab.draft?.fork?.from;
+    if (from) {
+      // Not started yet: its log says nothing of the original.
+      return { from: { key: sessionKey(from), title: from.title }, forks: [] };
+    }
+    return tab.run || tab.draft || !this.model.isLoaded ? undefined : forkLinks(tab.session, this.model.allSessions);
+  }
+
+  /** A fork's chip, or a row under Forks in Session details: opens that session, if it is still one of the tab's own. */
+  private async openForkLink(tab: TranscriptTab, key: string | undefined): Promise<void> {
+    const links = this.forksFor(tab);
+    const known = key !== undefined && (links?.from?.key === key || links?.forks.some((f) => f.key === key));
+    const session = known ? this.model.find(key) : undefined;
+    if (session) {
+      await this.open(session);
+    }
+  }
+
   /** The vault changed (SA-437): each tab's vault chip and Session details follow, without reading its log again. */
   private refreshVaultItems(): void {
     for (const tab of this.tabs()) {
-      if (tab.vaultQueued || tab.disposed || !tab.shown || !tab.vaultDrawn) {
-        continue;
-      }
-      tab.vaultQueued = true;
-      tab.queue = tab.queue
-        .then(async () => {
-          tab.vaultQueued = false;
-          const drawn = tab.vaultDrawn;
-          if (tab.disposed || !tab.shown || !tab.insights || !drawn) {
-            return;
-          }
-          const items = this.vaultItemsFor(tab);
-          const chips = drawn.chipsBase + renderVaultChip(items);
-          const progress = await this.subagentProgress(tab, tab.insights);
-          const side = renderSideSections(tab.insights, projectPath(tab.session), progress, this.vaultServerFor(tab), items);
-          tab.vaultDrawn = { chipsBase: drawn.chipsBase, chips, keys: vaultKeys(items) };
-          const update: { type: 'update'; chips?: string; side?: string } = { type: 'update' };
-          if (chips !== drawn.chips) {
-            update.chips = chips;
-          }
-          if (side !== tab.sideHtml) {
-            tab.sideHtml = side;
-            update.side = side;
-          }
-          if (update.chips !== undefined || update.side !== undefined) {
-            panelPost(tab, update);
-          }
-        })
-        .catch(() => undefined);
+      this.refreshLinks(tab);
     }
+  }
+
+  /** Draws the tab's fork and vault chips, and Session details, again where they changed, without reading its log. */
+  private refreshLinks(tab: TranscriptTab): void {
+    if (tab.vaultQueued || tab.disposed || !tab.shown || !tab.vaultDrawn) {
+      return;
+    }
+    tab.vaultQueued = true;
+    tab.queue = tab.queue
+      .then(async () => {
+        tab.vaultQueued = false;
+        const drawn = tab.vaultDrawn;
+        if (tab.disposed || !tab.shown || !tab.insights || !drawn) {
+          return;
+        }
+        const items = this.vaultItemsFor(tab);
+        const forks = this.forksFor(tab);
+        const chips = drawn.chipsBase + renderForkChip(forks) + renderVaultChip(items);
+        const progress = await this.subagentProgress(tab, tab.insights);
+        const side = renderSideSections(tab.insights, projectPath(tab.session), progress, this.vaultServerFor(tab), items, forks);
+        tab.vaultDrawn = { chipsBase: drawn.chipsBase, chips, keys: vaultKeys(items) };
+        tab.forksDrawn = forksHtml(forks);
+        const update: { type: 'update'; chips?: string; side?: string } = { type: 'update' };
+        if (chips !== drawn.chips) {
+          update.chips = chips;
+        }
+        if (side !== tab.sideHtml) {
+          tab.sideHtml = side;
+          update.side = side;
+        }
+        if (update.chips !== undefined || update.side !== undefined) {
+          panelPost(tab, update);
+        }
+      })
+      .catch(() => undefined);
   }
 
   /** The page's vault chip or a Session details row: the item at that place in the tab's list, never a key from the page. */
@@ -1904,7 +1997,7 @@ export class TranscriptPanels {
           return;
         }
         const progress = await this.subagentProgress(tab, tab.insights);
-        const side = renderSideSections(tab.insights, projectPath(tab.session), progress, this.vaultServerFor(tab), this.vaultItemsFor(tab));
+        const side = renderSideSections(tab.insights, projectPath(tab.session), progress, this.vaultServerFor(tab), this.vaultItemsFor(tab), this.forksFor(tab));
         if (side !== tab.sideHtml) {
           tab.sideHtml = side;
           panelPost(tab, { type: 'update', side });
@@ -1986,21 +2079,22 @@ export class TranscriptPanels {
   /**
    * A check, a chat's get_usage or figures read told how the login is billed: kept and stored with the time it was
    * learned (which a check by itself counts from), and the spend line follows when it changed. So does a plan's extra
-   * usage on the Plan usage line, when it was there before or is now.
+   * usage on the Plan usage line, when it was there before or is now. `fromChat`: a chat's get_usage said it.
    */
-  private gotBilling(info: BillingInfo): void {
+  private gotBilling(info: BillingInfo, fromChat = false): void {
     const before = this.currentBillingRecord();
     const changed = !sameBilling(before, info);
-    this.billing = { ...info, at: Date.now() };
+    this.billing = learnedBilling(before, info, Date.now(), fromChat);
     try {
       this.hooks.billing?.save(this.billing);
     } catch {
       // Not stored: this window still knows.
     }
+    // Also when it is the same: a figure read again in a new month is that month's (SA-775).
+    this.refreshSpend();
     if (!changed) {
       return;
     }
-    this.refreshSpend();
     const extra = (b: BillingInfo | undefined) => b?.billing === 'plan' && !!b.reported;
     if (extra(before) || extra(info)) {
       this.postLimits({ type: 'limits', limits: this.currentLimitsView() ?? null });
@@ -2011,10 +2105,10 @@ export class TranscriptPanels {
    * A check or a chat's get_usage found a login that plainly uses no API key (a setup-token subscription,
    * noApiKeyInUse): the login is a plan, here and in storage, even when nothing was known before. So the line is the
    * plan line, even with a spend limit set, until a later check finds API or usage billing. A `plan` already known is
-   * left as it is.
+   * left as it is, and so is an API billing only a chat has found, unless `sure` (noKeyOverrides).
    */
-  private gotNoApiKey(): void {
-    if (this.currentBilling() !== 'plan') {
+  private gotNoApiKey(sure = false): void {
+    if (noKeyOverrides(this.currentBillingRecord(), sure)) {
       this.gotBilling({ billing: 'plan' });
     }
   }
@@ -2219,7 +2313,7 @@ export class TranscriptPanels {
       this.gotBilling(r.billing);
     } else if (r.noApiKey) {
       // A subscription with no figures to give (a setup-token): a plan, whatever was learned or set before.
-      this.gotNoApiKey();
+      this.gotNoApiKey(r.otherLogin);
     }
     // A long reason (a stderr line, a path) is cut to fit the line; the output channel has the whole of it. A check
     // that started by itself fails quietly: the reason is only in the output channel.
@@ -2518,7 +2612,7 @@ export class TranscriptPanels {
     }
   }
 
-  async open(session: SessionInfo, highlight: string[] = [], keepOpen = false, run?: SubagentRun): Promise<void> {
+  async open(session: SessionInfo, highlight: string[] = [], keepOpen = false, run?: SubagentRun, back?: SessionInfo): Promise<void> {
     const usePreview = !keepOpen && vscode.workspace.getConfiguration('claudeSessions').get<boolean>('reuseTranscriptTab', true);
     const key = tabKey(session, run);
     let tab = this.pinned.get(key);
@@ -2534,6 +2628,9 @@ export class TranscriptPanels {
     if (tab) {
       const switched = sessionKey(tab.session) !== sessionKey(session);
       tab.session = session;
+      // Before the mode is worked out: a subagent run's tab has none, so after a run the session's own would be missed.
+      tab.run = run;
+      tab.runBack = back && sessionKey(back);
       // The preview tab may switch to a session of another tool, whose chat has other modes. A mode it only started in
       // is the setting's, read again for the new session; one the user picked stays. A chat's own tab never switches.
       const kept = switched && !tab.chatModePicked ? undefined : tab.chatFollows && !tab.chatModePicked ? tab.chatMode : chatModeFor(session, tab.chatMode);
@@ -2568,7 +2665,6 @@ export class TranscriptPanels {
       if (switched || run) {
         tab.ended = undefined;
       }
-      tab.run = run;
       tab.highlight = highlight;
       this.showEnding(tab);
       // Asked for again (the second click of a double-click, say): what came before this no longer counts as elsewhere.
@@ -2578,6 +2674,7 @@ export class TranscriptPanels {
       return;
     }
     tab = this.create(session, highlight, usePreview, run);
+    tab.runBack = back && sessionKey(back);
     this.showEnding(tab);
     await this.render(tab);
   }
@@ -2644,6 +2741,12 @@ export class TranscriptPanels {
     if (!session) {
       return;
     }
+    const fork = tab.draft!.fork;
+    if (fork && findForkLog(session.id, fork.from.filePath)?.holds !== 'message') {
+      // The log was only begun: the copied conversation is still to come, or the process died before it did. Then the next
+      // one makes the fork under a new id, and this may still be the old one, so it is the log of this id that is looked at.
+      return;
+    }
     const from = tabKey(tab.session);
     // A log read before its first prompt was written has only bookkeeping records, with no cwd; the folder is known.
     const cwd = tab.draft!.cwd;
@@ -2660,25 +2763,151 @@ export class TranscriptPanels {
       }
     }
     tab.session = session.cwd ? session : { ...session, cwd };
+    // Its chat may have ended before the tab took it: the mode is the one that left the session in.
+    followMode(tab);
     void this.render(tab);
   }
 
   /**
+   * Fork Session (SA-737): opens a tab that shows the conversation of `session` as a fork that has not started. As in a
+   * new session's tab (openNew), nothing runs and no log is written until the first message; that starts the fork, and
+   * the tab takes it (adopt). Until then the tab follows the original, as Claude Code copies what is there at that
+   * moment. A session with nothing to fork yet opens no tab, and says why.
+   */
+  async openFork(session: SessionInfo): Promise<void> {
+    await this.hooks.live?.refresh();
+    const key = sessionKey(session);
+    const from = this.model.find(key) ?? session;
+    const fork = newFork(from.id);
+    const extent = forkExtent(fork, originalNow(from.filePath, this.atWork(from)));
+    if ('refused' in extent) {
+      vscode.window.showInformationMessage(extent.refused);
+      return;
+    }
+    const cwd = projectPath(from) ?? '';
+    const name = forkName(from.title);
+    const tab = this.create({ ...draftSession(cwd), title: name, agent: from.agent }, [], false);
+    const forkTab: ForkTab = {
+      from,
+      fork,
+      source: forkSource(fork, (id) => findForkLog(id, forkTab.from.filePath), () => originalNow(forkTab.from.filePath, this.atWork(forkTab.from))),
+    };
+    tab.draft = { cwd, name, fork: forkTab };
+    applyStartMode(tab, from, this.managedTier());
+    // What is picked in the original's own tab can be newer than its log.
+    const open = this.tabs().find((t) => !t.run && !t.draft && sessionKey(t.session) === key);
+    if (open?.chatModePicked) {
+      tab.chatMode = open.chatMode;
+      tab.chatFollows = open.chatFollows;
+      tab.chatBeforePlan = open.chatBeforePlan;
+      tab.chatModePicked = true;
+    }
+    tab.chatModel = open?.chatModel;
+    tab.chatEffort = open?.chatEffort;
+    await this.render(tab);
+  }
+
+  /** Whether something works on a turn of the session now: a chat in this window, or a process that doesn't say it is idle. */
+  private atWork(session: SessionInfo): boolean {
+    return this.chatReplying(session) || this.liveElsewhere(session).some((p) => p.status !== 'idle');
+  }
+
+  /** The tab's fork has not started, and nothing is starting it. */
+  private forkWaits(tab: TranscriptTab): boolean {
+    const chat = tab.chat ?? tab.ending;
+    return !tab.waiting && !chat?.active && !chat?.status.busy && this.forkUnmade(tab);
+  }
+
+  /** The tab is a fork's, and no fork was made yet, though a process may be about to. */
+  private forkUnmade(tab: TranscriptTab): boolean {
+    const fork = tab.run ? undefined : tab.draft?.fork;
+    return !!fork && fork.fork.known === undefined && fork.source.look() === 'none';
+  }
+
+  /**
+   * An open tab takes the model's newest reading of its session, or of the original for a fork not made yet, and the
+   * mode with it (followMode). Every place that takes a newer reading does it here, so that none leaves the tab in an
+   * older mode. Returns whether there was a newer one.
+   */
+  private takeNewest(tab: TranscriptTab): boolean {
+    const before = pickerSession(tab);
+    const newest = this.model.find(sessionKey(before)) ?? before;
+    if (newest === before) {
+      return false;
+    }
+    const fork = tab.draft?.fork;
+    if (!fork) {
+      tab.session = newest;
+    } else if (this.forkUnmade(tab)) {
+      fork.from = newest;
+    } else {
+      // The fork was made from the older reading: what the original does since is not the fork's.
+      return false;
+    }
+    followMode(tab);
+    return true;
+  }
+
+  /** Draws a fork's tab again when the original has changed, not more often than ForkTab.readAfter allows. */
+  private followOriginal(tab: TranscriptTab): void {
+    if (this.forkWaits(tab) && this.takeNewest(tab)) {
+      // The pickers don't wait for the pause: a message sent in it starts the fork with what they show.
+      this.dropLeftBehind(tab);
+      this.postChatState(tab);
+    }
+    const fork = tab.draft?.fork;
+    if (!fork || fork.fork.point || fork.timer || tab.disposed) {
+      return;
+    }
+    const wait = (fork.readAfter ?? 0) - Date.now();
+    if (wait <= 0) {
+      this.update(tab);
+      return;
+    }
+    fork.timer = setTimeout(() => {
+      fork.timer = undefined;
+      if (tab.draft?.fork === fork) {
+        this.update(tab);
+      }
+    }, wait);
+    fork.timer.unref?.();
+  }
+
+  /**
    * Opens one of a Claude Code session's subagent runs, by agent id, as a read-only transcript of its own log. A run
-   * whose log is gone gets a message instead.
+   * whose log is gone gets a message instead. One that a fork copied is opened as the original's, where its log is and
+   * where it can be sent to or stopped if it still runs.
    */
   async openSubagent(session: SessionInfo, agentId: string, keepOpen = false): Promise<void> {
-    const run = isClaude(session)
-      ? await findSubagentRun(session.filePath, session.id, agentId)
+    let owner = session;
+    let run = isClaude(session)
+      ? await findSubagentRun(session.filePath, session.id, agentId, this.model.subagentLogs)
       : sourceOf(session) === 'copilot-cli'
         ? // A Copilot CLI run's records are in the session's own log (SA-343).
           findCopilotSubagentRun(await fs.readFile(session.filePath, 'utf8').catch(() => ''), session.filePath, agentId)
         : undefined;
+    const { originals, gone } = originalsOf(session, this.model.allSessions);
+    for (const original of run?.file ? [] : originals) {
+      run = await findSubagentRun(original.filePath, original.id, agentId, this.model.subagentLogs);
+      if (run?.file) {
+        owner = original;
+        break;
+      }
+    }
     if (!run?.file) {
-      vscode.window.showInformationMessage("This subagent run's log is no longer on disk, so only what the session recorded of it can be shown.");
+      vscode.window.showInformationMessage(
+        gone
+          ? `${COPIED_RUN_GONE} Only what this session recorded of it can be shown.`
+          : "This subagent run's log is no longer on disk, so only what the session recorded of it can be shown.",
+      );
       return;
     }
-    await this.open(session, [], keepOpen, run);
+    await this.open(owner, [], keepOpen, run, owner === session ? undefined : session);
+  }
+
+  /** The fork a run's tab was opened from, when the run is its original's. */
+  private backFrom(tab: TranscriptTab): SessionInfo | undefined {
+    return tab.runBack === undefined ? undefined : this.model.find(tab.runBack);
   }
 
   private create(session: SessionInfo, highlight: string[], preview: boolean, run?: SubagentRun): TranscriptTab {
@@ -2827,7 +3056,7 @@ export class TranscriptPanels {
         // A subagent run is not a session: nothing resumes, continues, sends to or renames it.
         return;
       }
-      if (tab.draft && DRAFT_IGNORED.has(msg?.command)) {
+      if (tab.draft && DRAFT_IGNORED.has(msg?.command) && !(tab.draft.fork && msg.command === 'openSubagent')) {
         // A new session not started yet has no id, log or terminal to act on; its page offers none of these.
         return;
       }
@@ -2843,11 +3072,17 @@ export class TranscriptPanels {
       switch (msg?.command) {
         case 'openSubagent':
           if (typeof msg.arg === 'string') {
-            await this.openSubagent(tab.session, msg.arg);
+            await this.openSubagent(this.backFrom(tab) ?? pickerSession(tab), msg.arg);
           }
           break;
         case 'openVaultItem':
           this.openVaultItem(tab, msg.arg);
+          break;
+        case 'openForkOrigin':
+          await this.openForkLink(tab, this.forksFor(tab)?.from?.key);
+          break;
+        case 'openFork':
+          await this.openForkLink(tab, typeof msg.arg === 'string' ? msg.arg : undefined);
           break;
         case 'openVaultHref': {
           // Only the first item's HANDOFF is drawn, so a link is that item's.
@@ -2862,7 +3097,7 @@ export class TranscriptPanels {
           break;
         case 'openParent':
           if (tab.run) {
-            await this.open(tab.session);
+            await this.open(this.backFrom(tab) ?? tab.session);
           }
           break;
         case 'keepWarmMenu':
@@ -2910,7 +3145,7 @@ export class TranscriptPanels {
           // `/clear` would move the chat to a new session this tab does not show (doc section 13): it stays in the box,
           // and the tab says why and offers Continue in new session.
           if (isClaude(tab.session) && typeof msg.text === 'string' && isClearCommand(msg.text)) {
-            tab.notice = tab.draft ? DRAFT_CLEAR_NOTICE : CLEAR_NOTICE;
+            tab.notice = tab.draft ? (tab.draft.fork ? FORK_CLEAR_NOTICE : DRAFT_CLEAR_NOTICE) : CLEAR_NOTICE;
             this.postChat(tab);
             panel.webview.postMessage({ type: 'sendFailed' });
             break;
@@ -2918,7 +3153,7 @@ export class TranscriptPanels {
           // `/rewind` as a turn only gets "isn't available in this environment" back (SA-330): it stays in the box, and
           // the tab points at the Rewind button on a prompt.
           if (isClaude(tab.session) && typeof msg.text === 'string' && isRewindCommand(msg.text)) {
-            tab.notice = REWIND_COMMAND_NOTICE;
+            tab.notice = tab.draft?.fork ? FORK_REWIND_NOTICE : REWIND_COMMAND_NOTICE;
             this.postChat(tab);
             panel.webview.postMessage({ type: 'sendFailed' });
             break;
@@ -3162,7 +3397,7 @@ export class TranscriptPanels {
           break;
         case 'rename':
           if (await vscode.commands.executeCommand<boolean>('claudeSessions.rename', tab.session)) {
-            tab.session = this.model.find(sessionKey(tab.session)) ?? tab.session;
+            this.takeNewest(tab);
             this.render(tab);
           }
           break;
@@ -3171,6 +3406,13 @@ export class TranscriptPanels {
             openSessionFile(tab.session, msg.arg);
           }
           break;
+        case 'openSubagentFile': {
+          const file = tab.insights?.bySubagents?.files.find((f) => f.path === msg.arg);
+          if (file) {
+            await openSubagentFile(tab.session, file);
+          }
+          break;
+        }
         case 'showCommit':
         case 'showCommitMessage':
           if (typeof msg.arg === 'string' && /^[0-9a-f]{7,40}$/.test(msg.arg)) {
@@ -3214,7 +3456,7 @@ export class TranscriptPanels {
         case 'refresh':
           // Re-read the log first so the stats are current too.
           await this.model.reload();
-          tab.session = this.model.find(sessionKey(tab.session)) ?? tab.session;
+          this.takeNewest(tab);
           this.render(tab);
           break;
         case 'pinHeader':
@@ -3409,6 +3651,7 @@ export class TranscriptPanels {
         tab.chatMode = settingsShownMode(tab.chatDefaults);
       }
       const mode = tab.chatMode;
+      tab.chatMadeFrom = pickerSession(tab);
       // With nothing picked, the model and level the session last ran on (SA-312), as the pickers show them.
       const probed: Probed = (m) => this.defaultsProber.answer(m);
       const effortSeed = seedEffort(tab, shownDefaults(tab, probed));
@@ -3520,13 +3763,15 @@ export class TranscriptPanels {
             })
           : new ClaudeChat({
               ...common,
-              // A new session's tab starts one (no --resume), or resumes the one its earlier chat started.
-              sessionId: tab.draft ? tab.draft.sessionId : session.id,
+              // A new session's tab starts one (no --resume), or resumes the one its earlier chat started. A fork's
+              // asks each time whether the fork is there.
+              sessionId: tab.draft ? (tab.draft.fork ? undefined : tab.draft.sessionId) : session.id,
+              fork: tab.draft?.fork?.source,
               onSessionId: (id) => {
                 if (vaultStart) {
                   this.hooks.vaultServer?.record(id, { ...vaultStart, status: vaultStatus });
                 }
-                if (tab.draft && !tab.draft.sessionId) {
+                if (tab.draft && (tab.draft.fork || !tab.draft.sessionId)) {
                   tab.draft.sessionId = id;
                   // Its log is on disk by now (doc section 15): the model reads it, and the tab takes it (adopt).
                   void this.model.reload();
@@ -3576,11 +3821,15 @@ export class TranscriptPanels {
               // its error says how to send the one-click to the session's own tool instead.
               launch: () => chatLaunch(tab.session, !!tab.draft, !!tab.draft?.oneClick),
               spawn: spawnChat,
-              // A new session's tab has no log to read until it has taken its session (adopt).
-              readLog: (since) => (tab.draft ? undefined : readLogTail(tab.session.filePath, since)),
+              // A new session's tab has no log to read until it has taken its session (adopt). A fork's reads the fork's own,
+              // never the original's, whose work may put a turn before the first message.
+              readLog: (since) =>
+                tab.draft
+                  ? tab.draft.fork && readForkTail(tab.draft.fork.fork, tab.draft.fork.from.filePath, since)
+                  : readLogTail(tab.session.filePath, since),
               onLimits: (limits) => this.gotLimits(limits),
-              onBilling: (billing) => this.gotBilling(billing),
-              onNoApiKey: () => this.gotNoApiKey(),
+              onBilling: (billing) => this.gotBilling(billing, true),
+              onNoApiKey: () => this.gotNoApiKey(true),
               onCommands: (commands) => this.gotCommands(tab, commands),
             });
       made = tab.chat;
@@ -3767,7 +4016,7 @@ export class TranscriptPanels {
       const cut = running.filter((t) => cutIds.has(t.id));
       const cutShells = cut.filter((t) => t.kind === 'shell');
       const background = { cutAgents: cut.length - cutShells.length, cutShells: cutShells.length, kept: running.length - cut.length };
-      const ask = rewindConfirm(prompt, dry, tab.session.cwd, background, midTurn && { start: midTurn.uuid ? midTurn.text : undefined });
+      const ask = rewindConfirm(prompt, dry, tab.session.cwd, background, midTurn && { start: midTurn.uuid ? midTurn.text : undefined }, forkOrigin(tab.session, this.model.allSessions) !== undefined);
       e2eRecord({ event: 'rewind', session: tab.session.id, phase: 'confirm', buttons: ask.buttons, files: dry?.filesChanged.length ?? 0, canRewind: dry?.canRewind ?? false, midTurn: !!midTurn, background });
       const asked = await vscode.window.showWarningMessage(ask.message, { modal: true, detail: ask.detail }, ...ask.buttons);
       if (!asked || asked === REWIND_KEEP || tab.disposed) {
@@ -4140,7 +4389,7 @@ export class TranscriptPanels {
       return { text, buttons: out.exiting === 'exit' && !out.stuck ? [SHOW_TERMINAL_BUTTON] : [SHOW_TERMINAL_BUTTON, notices.back] };
     }
     const button = noticeButton(tab.notice);
-    return { text: tab.notice, buttons: button ? [button] : undefined };
+    return { text: tab.notice ?? (this.forkWaits(tab) ? tab.draft?.fork?.notice : undefined), buttons: button ? [button] : undefined };
   }
 
   /**
@@ -4218,7 +4467,7 @@ export class TranscriptPanels {
     }
     t.chatDefaults = fresh;
     if (!t.chatModePicked && !t.chat && isClaude(t.session)) {
-      resetMode(t, t.session);
+      resetMode(t, pickerSession(t));
     } else if (t.chatFollows && !t.chat) {
       t.chatMode = settingsShownMode(t.chatDefaults);
     }
@@ -4360,8 +4609,9 @@ export class TranscriptPanels {
           }
           // With no mode picked, the next chat starts in the mode the ended one left the session in (SA-312).
           if (!t.disposed && !t.chat && !t.chatModePicked && !t.run && isClaude(t.session)) {
-            t.session = this.model.find(sessionKey(t.session)) ?? t.session;
-            resetMode(t, t.session);
+            this.takeNewest(t);
+            // Also with nothing newer now: what was taken while the chat ran left the mode alone.
+            followMode(t);
           }
           this.postChat(t);
         }
@@ -4412,14 +4662,24 @@ export class TranscriptPanels {
    * or another window: the pickers and the next chat then start on what the session last ran with, for anything not
    * picked in the tab (SA-312), and not on what the old chat held. Nothing waits in such a chat: what it could not send
    * went back to the box as its process exited. Its errors stay on the tab, since they may not have been read yet. One
-   * whose session did not move on stays, and its next process goes on as the last one did.
+   * whose session did not move on stays, and its next process goes on as the last one did. A chat that never ran goes
+   * too once only the session's mode changed, and a fork's that made no fork once the original moved on (SA-821).
    */
   private dropLeftBehind(tab: TranscriptTab): void {
-    if (!tab.draft && !tab.run && tab.chat instanceof ClaudeChat && tab.chat.leftBehind(tab.session)) {
+    if (tab.chat instanceof ClaudeChat && !tab.run && (tab.draft ? this.forkLeftBehind(tab, tab.chat) : tab.chat.leftBehind(tab.session) || modeMovedOn(tab, tab.chat))) {
       const errors = tab.chat.live.takeErrors();
       tab.keptErrors = errors.length ? errors : undefined;
       void this.retire(tab);
     }
+  }
+
+  /** The fork's chat has no process, none it let go of may still make the fork, and the original is not as it started from. */
+  private forkLeftBehind(tab: TranscriptTab, chat: ClaudeChat): boolean {
+    if (chat.active || tab.draft?.fork?.fork.left.size || !this.forkUnmade(tab)) {
+      return false;
+    }
+    this.takeNewest(tab);
+    return pickerSession(tab) !== tab.chatMadeFrom;
   }
 
   /**
@@ -5044,6 +5304,11 @@ export class TranscriptPanels {
     this.terminalOut.delete(key);
     const { early, code } = out.ended ?? { early: false };
     for (const t of this.tabs()) {
+      if (!t.run && !t.disposed && t.draft?.fork && sessionKey(pickerSession(t)) === key) {
+        // A fork of the session, not started yet: its pickers start where the session's own do.
+        this.rereadDefaults(t);
+        this.postChatState(t);
+      }
       if (t.run || t.disposed || sessionKey(t.session) !== key) {
         continue;
       }
@@ -5211,11 +5476,15 @@ export class TranscriptPanels {
     const { panel, run } = tab;
     // A new session's tab has no log yet: it is drawn empty, and only in full (adopt draws it from its log).
     const draft = !!tab.draft && !run;
-    if (draft && !full) {
+    // A fork that has not started is drawn from the original's log, and follows it until the first message.
+    const fork = draft ? tab.draft?.fork : undefined;
+    if (draft && !full && !(fork && this.forkWaits(tab))) {
       return;
     }
-    const file = run?.file ?? tab.session.filePath;
-    const sig = draft ? '' : logSignature(await fs.stat(file).catch(() => undefined));
+    let moved = !!fork && this.takeNewest(tab);
+    const working = !!fork && this.atWork(fork.from);
+    const file = run?.file ?? pickerSession(tab).filePath;
+    const sig = draft && !fork ? '' : `${logSignature(await fs.stat(file).catch(() => undefined))}${working ? ' at work' : ''}`;
     if (!full) {
       // A tab whose log did not change is left alone; so is one not drawn yet, which a full draw is on its way to.
       if (!tab.shown || tab.shown.file !== file) {
@@ -5223,12 +5492,11 @@ export class TranscriptPanels {
       }
       if (tab.shown.sig === sig) {
         // The log is as this tab drew it, but the model may have read it later than the tab did: a new session's
-        // name appended between the model's read and the tab's adopt draw (SA-405). The tab's title follows the model.
-        const fresh = run ? undefined : this.model.find(sessionKey(tab.session));
-        if (fresh) {
-          const moved = fresh !== tab.session;
-          tab.session = fresh;
-          panel.title = fresh.title;
+        // name appended between the model's read and the tab's adopt draw (SA-405), or a turn in another mode
+        // (SA-816). The tab's title and pickers follow the model.
+        if (!run) {
+          moved = this.takeNewest(tab) || moved;
+          panel.title = tab.session.title;
           this.dropLeftBehind(tab);
           if (moved) {
             this.postChatState(tab);
@@ -5238,11 +5506,7 @@ export class TranscriptPanels {
       }
       // The session's stats come from the model, which has re-read the log by the time it fires.
       if (!run) {
-        tab.session = this.model.find(sessionKey(tab.session)) ?? tab.session;
-        // With no mode picked and no chat, the mode follows the one the session last ran in, wherever it ran (SA-312).
-        if (!tab.chatModePicked && !tab.chat && !tab.ending && isClaude(tab.session)) {
-          resetMode(tab, tab.session);
-        }
+        this.takeNewest(tab);
       }
     }
     this.dropLeftBehind(tab);
@@ -5257,9 +5521,13 @@ export class TranscriptPanels {
           : new vscode.ThemeIcon(isClaude(session) ? 'comment-discussion' : SOURCES[sourceOf(session)].icon);
     }
     let entries: TranscriptEntry[];
+    let pullRequests: Set<string> | undefined;
+    let bySubagents: SubagentWork | undefined;
+    let runs: SubagentRun[] = [];
     let logText = '';
+    tab.copiedRuns = undefined;
     try {
-      if (draft) {
+      if (draft && !fork) {
         entries = [];
         tab.tasks = undefined;
         tab.copilotRuns = undefined;
@@ -5267,29 +5535,47 @@ export class TranscriptPanels {
         // A Copilot CLI run's records are in the session's own log (SA-343): its view is the records with its agent id.
         const raw = await fs.readFile(run.file);
         const progress = new Map<string, SubagentProgress>();
-        entries = parseCopilotTranscript(raw.toString('utf8'), { agentId: run.agentId, progress });
+        entries = parseCopilotTranscript(raw.toString('utf8'), { agentId: run.agentId, progress, pullRequests: (pullRequests = new Set()) });
         tab.copilotRuns = progress;
         tab.tasks = undefined;
       } else if (run?.file) {
         // The run's own log, with the runs it started itself as their cards (SA-295), so a running one can be stopped
         // from here as from the session's view; and what it launched in the background with no word of ending.
         // Read as bytes, so the prompts' images can be placed in them (fixImageRanges).
-        const nested = isClaude(session) && run.agentId ? await readNestedRuns(session.filePath, session.id, run.agentId) : [];
+        const nested = isClaude(session) && run.agentId ? await readNestedRuns(session.filePath, session.id, run.agentId, this.model.subagentLogs) : [];
         const raw = await fs.readFile(run.file);
         const tracker = trackTasks({ sidechain: true });
         entries = parseTranscript(raw.toString('utf8'), { sidechain: true, sessionId: session.id, subagents: nested, onRecord: tracker.add });
         fixImageRanges(raw, entries);
         tab.tasks = tracker.tasks();
       } else {
-        const subagents = isClaude(session) ? await readSubagentRuns(session.filePath, session.id) : [];
-        const raw = await fs.readFile(session.filePath);
-        logText = raw.toString('utf8');
-        const read = parseTranscriptAndTasks(session, logText, subagents);
+        const from = pickerSession(tab);
+        const shownRuns = isClaude(from) ? await readShownRuns(from, originalsOf(from, this.model.allSessions).originals, this.model.subagentLogs) : undefined;
+        tab.copiedRuns = shownRuns?.copied;
+        const raw = await fs.readFile(from.filePath);
+        const began = Date.now();
+        const text = raw.toString('utf8');
+        const extent = fork && forkExtent(fork.fork, { text, working });
+        const read = parseTranscriptAndTasks(from, text, shownRuns?.runs, extent && 'point' in extent ? extent.point?.before : undefined);
         entries = read.entries;
+        pullRequests = read.pullRequests;
         tab.copilotRuns = read.copilotRuns;
         fixImageRanges(raw, entries);
-        tab.tasks = read.tasks && (await settleWaitingFromDisk(read.tasks, session.filePath, session.id));
-        tab.rewoundAgents = read.cutByRewind;
+        const tasks = read.tasks && (await settleWaitingFromDisk(read.tasks, from.filePath, from.id, (log) => this.model.subagentLogs.waiting(log)));
+        if (fork && extent) {
+          // The original's runs and shells stay with it, so none is this tab's. Nor may its text take the first message
+          // out of the chat's pending part (forget).
+          tab.tasks = undefined;
+          fork.notice = 'refused' in extent ? extent.refused : forkNotice({ leavesOut: extent.leavesOut, background: liveTasks(this.sessionLive(from), tasks ?? []).length > 0, loop: extent.state.loop, goal: extent.state.goal });
+          fork.readAfter = Date.now() + Math.max(FORK_READ_PAUSE_MS, FORK_READ_PAUSE_TIMES * (Date.now() - began));
+        } else {
+          // Not of a fork that has not started, nor of the runs a fork copied: their files and commits are the original's.
+          runs = shownRuns?.own ?? [];
+          bySubagents = subagentWork(runs, entries, from.id);
+          logText = text;
+          tab.tasks = tasks;
+          tab.rewoundAgents = read.cutByRewind;
+        }
       }
     } catch (err) {
       // A live update that cannot read the log (moved, mid-rewrite) keeps the page as it is.
@@ -5298,7 +5584,8 @@ export class TranscriptPanels {
       }
       return;
     }
-    const insights = collectInsights(entries);
+    const insights = collectInsights(entries, pullRequests);
+    insights.bySubagents = bySubagents;
     // A Copilot CLI session's to-dos are in its database, not its log (SA-389); an update_todo list from the log stands
     // where there is no database to read.
     const dbTodos = draft ? undefined : copilotDbTodos(session, run);
@@ -5308,7 +5595,9 @@ export class TranscriptPanels {
     tab.todos = run || !canChatHere(session) ? undefined : dbTodos ? TodoTracker.fromList(dbTodos) : todoTracker(entries);
     const liveNow = (tab.chat ?? tab.ending ?? tab.ended)?.live;
     tab.todosRead = liveNow instanceof CopilotLive ? liveNow.todosChanged : undefined;
-    await resolveQuietCommits(session, insights);
+    // A shell that ended in the background may have been a commit or an amend.
+    const shells = (tab.tasks ?? []).filter((t) => t.kind === 'shell').map((t) => t.id);
+    await resolveQuietCommits(tab, session, insights, [historyMark(entries, runs), ...shells].join(' '), full);
     if (tab.disposed && !full) {
       return;
     }
@@ -5335,7 +5624,7 @@ export class TranscriptPanels {
     const fromLive = tab.shown ? tookLivePlace(entries, tab.shown.blocks.length, pending, livePieces(tab)) : [];
     const options: HtmlOptions = {
       subagent: run
-        ? { name, agentId: run.agentId ?? '', agentType: run.agentType, description: run.description, blocked: runBlocked, unsent: tab.runUnsent, stop: runStop, model: runState?.own }
+        ? { name, agentId: run.agentId ?? '', agentType: run.agentType, description: run.description, blocked: runBlocked, unsent: tab.runUnsent, stop: runStop, model: runState?.own, back: this.backFrom(tab)?.title }
         : undefined,
       showThinking,
       lineWidth: lineWidthSetting(),
@@ -5360,13 +5649,14 @@ export class TranscriptPanels {
       liveNotice: run ? undefined : this.liveHtml(tab),
       limits: !run && isClaude(session) ? { view: this.currentLimitsView(), checking: this.usageChecker.busy, spend: this.currentSpend() } : undefined,
       keepWarm: !run && !draft && isClaude(session) ? { view: this.keepWarmViewFor(session) } : undefined,
-      draft,
+      draft: fork ? 'fork' : draft,
       adoptedFrom: tab.adoptedFrom,
       highlight: tab.highlight,
       preview: tab.preview,
       insights,
       vaultServer: this.vaultServerFor(tab),
       vaultItems: this.vaultItemsFor(tab),
+      forks: this.forksFor(tab),
       subagentProgress,
       hasClaudeCode: this.hasClaudeCode(),
       cspSource: webview.cspSource,
@@ -5407,6 +5697,7 @@ export class TranscriptPanels {
     tab.liveHtml = options.liveNotice;
     tab.sideHtml = parts.side;
     tab.vaultDrawn = { chipsBase: parts.chipsBase, chips: parts.chips, keys: vaultKeys(options.vaultItems) };
+    tab.forksDrawn = forksHtml(options.forks);
     tab.shown = { file, sig, blocks: parts.blocks, shape: parts.shape };
     tab.drawn = subagentProgress?.size ? { entries, showThinking, running: runningKey(entries, subagentProgress), subagent: options.subagent } : undefined;
     tab.images = { file, byId: promptImages(entries) };
@@ -5417,8 +5708,9 @@ export class TranscriptPanels {
       // What the session's log now says of its background subagents decides whether their open runs can be sent to.
       this.refreshRunBoxes(session);
     }
-    if (forgot && !full && shown && shown.shape === parts.shape) {
-      // Right after the update that brought the same messages in from the log, so nothing shows twice.
+    if ((forgot || fork) && !full && shown && shown.shape === parts.shape) {
+      // Right after the update that brought the same messages in from the log, so nothing shows twice. For a fork, what
+      // its notice says may have changed.
       this.postChat(tab);
     } else if (!full && !run) {
       // The log may name another model or level than before (a turn in a terminal, say), which the pickers and the next
@@ -5693,13 +5985,19 @@ function usageCheckLaunch(): { exe: string } | { error: string } {
   return 'error' in found ? found : { exe: found.exe };
 }
 
+/** Starts Check now's process: as spawnChat does, but killed with everything it started (spawnUsageCheck). */
+function spawnCheck(exe: string, args: string[], cwd: string | undefined): ChatChild {
+  return exe === e2eEnv(STAND_IN_ENV) ? spawnChat(exe, args, cwd) : spawnUsageCheck(exe, args, cwd && launchFolder(cwd));
+}
+
 function resolveEnv() {
-  return {
-    platform: process.platform,
-    pathEnv: process.env.PATH ?? process.env.Path ?? '',
-    home: os.homedir(),
-    isFile: (p: string) => !!statSync(p, { throwIfNoEntry: false })?.isFile(),
-  };
+  return { ...thisComputer(), home: os.homedir() };
+}
+
+/** `found` (resolveExecutable) as it is started: npm's shim for Copilot CLI is left out, and node runs the file it names. */
+function copilotProgram(found: { exe: string; shell?: boolean }): CopilotProgram {
+  const program = found.shell ? shimProgram(found.exe, thisComputer(), NPM_PACKAGES.copilot) : undefined;
+  return program ? { exe: program[0], args: program.slice(1) } : { exe: found.exe, shell: found.shell };
 }
 
 /**
@@ -5732,60 +6030,50 @@ function e2eSkillsClock(): (() => number) | undefined {
 }
 
 /**
- * Starts one Copilot CLI turn: copilot.exe without a shell, or an npm .cmd shim through cmd.exe (its arguments are
- * fixed flags and the session id; the message goes on stdin). Stop kills the whole process tree (taskkill /T on
+ * Starts one Copilot CLI turn: copilot.exe, or node for npm's shim, without a shell, or another script through cmd.exe
+ * with SCRIPT_ENV (its arguments are fixed flags and the session id; the message goes on stdin). Stop kills the whole
+ * process tree (taskkill /T on
  * Windows, the turn's own process group on macOS and Linux), so a shim's copilot and the commands it runs go with it.
  * The folder goes through launchFolder here, as in spawnChat. `extra` holds variables to set in the environment it
  * inherits, whatever they were there (SA-523); without it the environment is inherited unchanged.
  */
 function spawnCopilot(exe: string, args: string[], cwd: string | undefined, shell: boolean, extra?: Readonly<Record<string, string>>): ChatChild {
   cwd = cwd && launchFolder(cwd);
-  const env = extra && withEnv(process.env, extra);
+  const env = extra || shell ? withEnv(process.env, { ...extra, ...(shell ? SCRIPT_ENV : {}) }) : undefined;
   const standIn = e2eEnv(COPILOT_STAND_IN_ENV);
   const child =
     standIn && exe === standIn
       ? spawn(process.execPath, [standIn, ...args], turnSpawnOptions({ cwd, shell: false, windowsHide: true, stdio: 'pipe', env: { ...(env ?? process.env), ELECTRON_RUN_AS_NODE: '1' } }))
       : spawn(shell ? `"${exe}"` : exe, args, turnSpawnOptions({ cwd, shell, windowsHide: true, stdio: 'pipe', ...(env ? { env } : {}) }));
-  const kill = () => killTurnTree(child);
-  return {
-    stdin: child.stdin,
-    stdout: child.stdout,
-    stderr: child.stderr,
-    get pid() {
-      return child.pid;
-    },
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    on: (event: string, f: (...a: any[]) => void) => child.on(event, f),
-    kill,
-  } as ChatChild;
+  return killedWithTree(child) as ChatChild;
 }
 
 /**
  * SA-334: where `copilot help config` runs, which lists the models the picker offers: the copilot a turn would run (the
  * stand-in under the e2e tests), without a folder of its own. Or why there is none.
  */
-function copilotModelsLaunch(): { exe: string; shell?: boolean } | { error: string } {
+function copilotModelsLaunch(): CopilotProgram | { error: string } {
   const standIn = e2eEnv(COPILOT_STAND_IN_ENV);
   if (standIn) {
     return { exe: standIn };
   }
   const command = vscode.workspace.getConfiguration('claudeSessions').get<string>('copilotCommand', 'copilot') || 'copilot';
   const found = resolveExecutable(command, resolveEnv(), COPILOT_EXECUTABLE);
-  return 'error' in found ? found : { exe: found.exe, shell: found.shell };
+  return 'error' in found ? found : copilotProgram(found);
 }
 
 /** Runs `copilot help config` (readCopilotOutput), outside any folder. */
-function readCopilotHelpConfig(where: { exe: string; shell?: boolean }): Promise<string> {
+function readCopilotHelpConfig(where: CopilotProgram): Promise<string> {
   return readCopilotOutput(where, ['help', 'config'], os.tmpdir(), COPILOT_MODELS_TIMEOUT_MS, COPILOT_MODELS_MAX_BYTES);
 }
 
 /**
  * Runs copilot with `args` in `cwd` and resolves to what it printed, or rejects when it fails, exits other than 0 or
  * takes longer than `timeoutMs` (killed then, its whole tree as a turn's is). Output past `maxBytes` is not kept. Its
- * arguments are fixed ones of ours, so an npm .cmd shim runs through cmd.exe as a turn does. The commands it runs
+ * arguments are fixed ones of ours, so a script runs through cmd.exe as a turn does. The commands it runs
  * (`help config`, `skill list --json`) read no session and call no model.
  */
-function readCopilotOutput(where: { exe: string; shell?: boolean }, args: string[], cwd: string, timeoutMs: number, maxBytes: number): Promise<string> {
+function readCopilotOutput(where: CopilotProgram, args: string[], cwd: string, timeoutMs: number, maxBytes: number): Promise<string> {
   return new Promise((resolve, reject) => {
     const standIn = e2eEnv(COPILOT_STAND_IN_ENV);
     // stderr is not read, so it is not piped: a chatty one could fill the pipe and stall the read until the timeout.
@@ -5795,7 +6083,11 @@ function readCopilotOutput(where: { exe: string; shell?: boolean }, args: string
       child =
         standIn && where.exe === standIn
           ? spawn(process.execPath, [standIn, ...args], turnSpawnOptions({ ...options, shell: false, env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' } }))
-          : spawn(where.shell ? `"${where.exe}"` : where.exe, args, turnSpawnOptions({ ...options, shell: !!where.shell }));
+          : spawn(
+              where.shell ? `"${where.exe}"` : where.exe,
+              [...(where.args ?? []), ...args],
+              turnSpawnOptions({ ...options, shell: !!where.shell, ...(where.shell ? { env: withEnv(process.env, SCRIPT_ENV) } : {}) }),
+            );
     } catch (err) {
       reject(err as Error);
       return;
@@ -5817,11 +6109,9 @@ function readCopilotOutput(where: { exe: string; shell?: boolean }, args: string
       killTurnTree(child);
       finish(new Error(`no answer in ${timeoutMs / 1000} s`));
     }, timeoutMs);
-    // Decoded as a stream, so a character split across two chunks (a skill's description) arrives whole.
-    child.stdout?.setEncoding('utf8');
-    child.stdout?.on('data', (d) => {
+    onText(child.stdout, (text) => {
       if (out.length < maxBytes) {
-        out += String(d);
+        out += text;
       }
     });
     child.on('error', (err) => finish(err));
@@ -5829,8 +6119,8 @@ function readCopilotOutput(where: { exe: string; shell?: boolean }, args: string
   });
 }
 
-/** Where a Copilot CLI turn starts: copilot (an executable, or a .cmd shim) in the session's own folder, or why not. */
-function copilotLaunch(session: SessionInfo): { exe: string; cwd?: string; shell?: boolean } | { error: string } {
+/** Where a Copilot CLI turn starts: copilot in the session's own folder, or why not. */
+function copilotLaunch(session: SessionInfo): (CopilotProgram & { cwd?: string }) | { error: string } {
   const cwd = launchFolder(projectPath(session));
   if (!cwd || !existsSync(cwd)) {
     return {
@@ -5843,7 +6133,7 @@ function copilotLaunch(session: SessionInfo): { exe: string; cwd?: string; shell
   }
   const command = vscode.workspace.getConfiguration('claudeSessions').get<string>('copilotCommand', 'copilot') || 'copilot';
   const found = resolveExecutable(command, resolveEnv(), COPILOT_EXECUTABLE);
-  return 'error' in found ? found : { exe: found.exe, cwd, shell: found.shell };
+  return 'error' in found ? found : { ...copilotProgram(found), cwd };
 }
 
 /** The message that brings an open page from `blocks` to `parts` in place (see transcript.js; `fromLive`: tookLivePlace). */
@@ -5862,36 +6152,85 @@ export function liveUpdate(blocks: readonly string[], parts: PageParts, fromLive
   };
 }
 
+/** What git last said of a session's quiet commits (resolveQuietCommits). */
+interface QuietCommits {
+  session: string;
+  /** Changes when a git command has run since that can have changed the answer. */
+  mark: string;
+  /** Each row asked for, by its list and subject: since when it has had no hash; undefined for one that has it. */
+  rows: Map<string, number | undefined>;
+  /** Every commit with one of the subjects, oldest first. */
+  found: Map<string, Commit[]>;
+}
+
+/** How long git is asked again for a quiet commit it doesn't have: one made in the background comes after its result. */
+const QUIET_RETRY_MS = 10 * 60_000;
+
 /**
- * Looks up commits made with `git commit -q`, which print no hash, in the session's repository: a commit with the
- * same subject made while the session ran. Leaves the insights alone when there is no repository or git.
+ * Looks up commits made with `git commit -q`, which print no hash, in the session's repository: the first commit with
+ * the same subject made while the session ran that isn't listed yet, for its own and its subagents'. One without such a
+ * commit, or without a repository or git, stays unresolved.
+ *
+ * git's answer is kept for the tab's live updates. It is asked again for a new subject, when `mark` changed, for some
+ * minutes while a commit is missing, and when the tab is drawn in full (`full`).
  */
-function resolveQuietCommits(session: SessionInfo, insights: SessionInsights): Promise<void> {
+async function resolveQuietCommits(tab: TranscriptTab, session: SessionInfo, insights: SessionInsights, mark: string, full: boolean): Promise<void> {
+  const lists = [insights, ...(insights.bySubagents ? [insights.bySubagents] : [])];
   const cwd = projectPath(session);
-  if (!insights.unresolvedCommits.length || !cwd || session.startTime === undefined) {
-    return Promise.resolve();
+  const wanted = [...new Set(lists.flatMap((l) => l.unresolvedCommits))];
+  if (!wanted.length || !cwd || session.startTime === undefined) {
+    return;
   }
+  const key = sessionKey(session);
+  const known = !full && tab.quietCommits?.session === key ? tab.quietCommits : undefined;
+  const now = Date.now();
+  const rowKey = (list: SessionInsights | SubagentWork, subject: string) => `${list === insights ? 'main' : 'subagents'} ${subject}`;
+  const settled = (row: string) => {
+    const since = known?.rows.get(row);
+    return !!known?.rows.has(row) && (since === undefined || now - since >= QUIET_RETRY_MS);
+  };
+  const keep = known?.mark === mark && lists.every((l) => l.unresolvedCommits.every((s) => settled(rowKey(l, s))));
+  const answer = keep ? undefined : await findCommits(cwd, session.startTime, session.lastTime ?? now, wanted);
+  const found = answer ?? known?.found ?? new Map<string, Commit[]>();
+  const rows = new Map<string, number | undefined>();
+  for (const list of lists) {
+    list.unresolvedCommits = list.unresolvedCommits.filter((subject) => {
+      // Printed hashes are short ones.
+      const commit = found.get(subject)?.find((c) => !lists.some((l) => l.commits.some((listed) => c.hash.startsWith(listed.hash))));
+      if (commit) {
+        list.commits.push(list === insights ? { ...commit, branch: session.gitBranch ?? '' } : commit);
+      }
+      // A git that failed is asked again as for a missing commit: the hash it gave before may be an old one.
+      const row = rowKey(list, subject);
+      rows.set(row, commit && (keep || answer) ? undefined : (known?.rows.get(row) ?? now));
+      return !commit;
+    });
+  }
+  tab.quietCommits = { session: key, mark, rows, found };
+}
+
+/** The commits with each of `subjects` made between two times, give or take an hour, oldest first; undefined when git fails. */
+function findCommits(cwd: string, start: number, end: number, subjects: readonly string[]): Promise<Map<string, Commit[]> | undefined> {
   const hour = 3_600_000;
-  const since = new Date(session.startTime - hour).toISOString();
-  const until = new Date((session.lastTime ?? Date.now()) + hour).toISOString();
+  const since = new Date(start - hour).toISOString();
+  const until = new Date(end + hour).toISOString();
   // --no-show-signature: log.showSignature would add "gpg: ..." lines and a signature check per commit.
   const args = ['log', '--all', '--no-show-signature', `--since=${since}`, `--until=${until}`, '--format=%H%x1f%s'];
   return new Promise((resolve) => {
     runGit(args, { cwd, localOnly: true, timeout: 5000, maxBuffer: 4 * 1024 * 1024 }, (err, stdout) => {
-      if (!err) {
-        const wanted = new Set(insights.unresolvedCommits);
-        const known = new Set(insights.commits.map((c) => c.hash));
-        // git log lists newest first; the session's commits read oldest first.
-        for (const line of stdout.split(/\r?\n/).reverse()) {
-          const [hash, subject] = line.split('\x1f');
-          if (hash && subject && wanted.has(subject) && !known.has(hash)) {
-            insights.commits.push({ hash, subject, branch: session.gitBranch ?? '' });
-            wanted.delete(subject);
-          }
-        }
-        insights.unresolvedCommits = [...wanted];
+      if (err) {
+        resolve(undefined);
+        return;
       }
-      resolve();
+      const found = new Map<string, Commit[]>(subjects.map((s) => [s, []]));
+      // git log lists newest first.
+      for (const line of stdout.split(/\r?\n/).reverse()) {
+        const [hash, subject] = line.split('\x1f');
+        if (hash && subject) {
+          found.get(subject)?.push({ hash, subject, branch: '' });
+        }
+      }
+      resolve(found);
     });
   });
 }
@@ -6204,15 +6543,40 @@ async function reviewAllChanges(tab: TranscriptTab): Promise<void> {
 
 /** A file the session touched; relative paths are taken from the session's folder. */
 async function openSessionFile(session: SessionInfo, file: string): Promise<void> {
-  const cwd = projectPath(session);
-  const full = path.isAbsolute(file) || !cwd ? file : path.join(cwd, file);
-  try {
-    await fs.access(full);
-  } catch {
-    vscode.window.showInformationMessage(`${full} no longer exists.`);
-    return;
+  if (!(await openFirst(session, [file]))) {
+    vscode.window.showInformationMessage(`${fullPath(session, file)} no longer exists.`);
   }
-  await vscode.commands.executeCommand('vscode.open', vscode.Uri.file(full));
+}
+
+/**
+ * A file the session's subagents changed: where the last of them changed it, else (a worktree is often removed once its
+ * work is merged) the same file in the project, else in an earlier one's worktree.
+ */
+async function openSubagentFile(session: SessionInfo, file: SubagentFile): Promise<void> {
+  const [last, ...earlier] = file.logged;
+  if (!(await openFirst(session, [last, file.path, ...earlier]))) {
+    vscode.window.showInformationMessage(`${fullPath(session, file.path)} no longer exists${inWorktree(file) ? ", nor does it in the subagent's worktree" : ''}.`);
+  }
+}
+
+/** Whether a subagent changed the file in a worktree of the project. */
+const inWorktree = (file: SubagentFile) => file.logged.some((l) => projectFileOf(l) !== l);
+
+const fullPath = (session: SessionInfo, file: string) => {
+  const cwd = projectPath(session);
+  return path.isAbsolute(file) || !cwd ? file : path.join(cwd, file);
+};
+
+/** Opens the first of `files` that exists; false when none does. */
+async function openFirst(session: SessionInfo, files: readonly string[]): Promise<boolean> {
+  for (const file of files) {
+    const full = fullPath(session, file);
+    if (await fs.access(full).then(() => true, () => false)) {
+      await vscode.commands.executeCommand('vscode.open', vscode.Uri.file(full));
+      return true;
+    }
+  }
+  return false;
 }
 
 /**
@@ -6448,6 +6812,8 @@ interface HtmlOptions {
   vaultServer?: VaultServerRecord;
   /** The agent vault items the session (or the run) worked on, for the header chip and the side panel (SA-437). */
   vaultItems?: TabVault;
+  /** Where the session was forked from, for the header chip, and its own forks, for the side panel (SA-733). */
+  forks?: ForkLinks;
   /** Search words for transcript.js to mark. */
   highlight?: string[];
   /** Shown in the shared preview tab: offer "Keep open". */
@@ -6471,6 +6837,8 @@ interface HtmlOptions {
      * (SA-281); none before its first request.
      */
     model?: Partial<ModelEffort> & { earlier?: readonly ModelEffort[] };
+    /** The title of the fork it was opened from, when the session is the original the fork copied it from. */
+    back?: string;
   };
   /**
    * Offer keep-warm on the prompt cache tile and the top-bar timer (a Claude Code session's own tab), starting with
@@ -6479,9 +6847,10 @@ interface HtmlOptions {
   keepWarm?: { view?: KeepWarmView };
   /**
    * A new Claude Code session not started yet (TranscriptTab.draft): no top-bar actions, Chat here as the message box's
-   * only target, no Remote Control button, and a placeholder that says the first message starts the session.
+   * only target, no Remote Control button, and a placeholder that says the first message starts the session. 'fork': it
+   * is to be a fork, shown with the original's conversation (SA-737).
    */
-  draft?: boolean;
+  draft?: boolean | 'fork';
   /** The key the page had as a new session's tab, so the box keeps what was typed there (transcript.js). */
   adoptedFrom?: string;
   hasClaudeCode: boolean;
@@ -6570,7 +6939,11 @@ function toolLabel(name: string): string {
   return m ? `${m[1].replace(/^claude_ai_|^plugin_/, '').replace(/_/g, ' ')} › ${m[2].replace(/_/g, ' ')}` : name;
 }
 
-function time(ts: string | undefined): string {
+/** Kept for the same reason as formatDateTime's in format.ts. */
+let shortTime: Intl.DateTimeFormat | undefined;
+
+/** A message's time of day, with the date as well in its tooltip. */
+export function time(ts: string | undefined): string {
   if (!ts) {
     return '';
   }
@@ -6578,7 +6951,8 @@ function time(ts: string | undefined): string {
   if (Number.isNaN(t)) {
     return '';
   }
-  const short = new Date(t).toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' });
+  shortTime ??= new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit' });
+  const short = shortTime.format(t);
   return `<time title="${escapeHtml(formatDateTime(t))}">${escapeHtml(short)}</time>`;
 }
 
@@ -7045,7 +7419,7 @@ function composerData(session: SessionInfo, o: HtmlOptions) {
       tool: SOURCES[own].label,
       assistant: chatSpeaker(own).name,
       // A new session's tab: the line under the box says the first message starts it.
-      draft: !!o.draft || undefined,
+      draft: o.draft || undefined,
       // Pasted or dropped images go with the message to Claude Code only (docs/dev/copilot-chat.md says why not Copilot).
       images: own === 'claude' ? { types: CHAT_IMAGE_TYPES, maxBytes: MAX_IMAGE_BYTES, max: MAX_IMAGES, maxTotalBytes: MAX_MESSAGE_IMAGE_BYTES } : null,
     },
@@ -7106,7 +7480,7 @@ function renderComposer(session: SessionInfo, o: HtmlOptions): string {
   const chatPickers = o.chat ? `<div class="chat-pickers" id="chat-pickers" role="group" aria-label="Chat settings" hidden>${pickers}</div>\n    ` : '';
   const pickMenu = o.chat ? '\n    <div class="composer-menu chat-pick-menu" id="chat-pick-menu" role="listbox" hidden></div>' : '';
   const notice = o.liveNotice ?? '';
-  const prompt = o.draft ? `Message to start a new ${tool} session` : 'Message to continue this session';
+  const prompt = o.draft === 'fork' ? 'Message to start the fork' : o.draft ? `Message to start a new ${tool} session` : 'Message to continue this session';
   // The box's `data-vscode-context` puts Paste as Plain Text in its right-click menu, beside VS Code's own Cut, Copy and
   // Paste (package.json, webview/context), and nowhere else on the page.
   return `<footer class="composer" id="composer" data-composer="${escapeHtml(JSON.stringify(data))}">
@@ -7393,6 +7767,8 @@ function sideSection(id: string, icon: string, title: string, rows: string[], op
 
 const countBadge = (n: number) => (n > 1 ? `<span class="side-badge">×${n}</span>` : '');
 
+/** Why a fork has no log of a subagent run, when the original is gone: on the run's row, and when it is to be opened. */
+const COPIED_RUN_GONE = "This session is a fork. If it copied this subagent's run, the run's log was with the original session, which is gone.";
 /** The tooltips of a changed file's two diffs, which say how they differ. */
 const COMPARE_TITLE = 'Compare with before the session: the file at the last commit before the session against the file now, from git, so changes made since show too';
 const SHOW_EDITS_TITLE = "Show this session's edits: the file before the session's first edit against after its last, from the session's log, so changes made since do not show";
@@ -7420,7 +7796,7 @@ export function vaultServerRow(v: VaultServerRecord): string {
  * The session's side panel: what it changed and committed, what it used, and its prompts to jump between.
  * Every list comes from the transcript, so it shows what the log records, not what is on disk now.
  */
-export function renderSideSections(ins: SessionInsights, cwd: string, progress?: Map<string, RowProgress>, vault?: VaultServerRecord, vaultItems?: TabVault): string {
+export function renderSideSections(ins: SessionInsights, cwd: string, progress?: Map<string, RowProgress>, vault?: VaultServerRecord, vaultItems?: TabVault, forks?: ForkLinks): string {
   const fileRow = (f: FileTouch, changed: boolean) => {
     const rel = shortPath(f.path, cwd);
     const name = rel.split('/').pop() ?? rel;
@@ -7440,6 +7816,41 @@ export function renderSideSections(ins: SessionInsights, cwd: string, progress?:
       : '';
     return `<li class="has-actions"><button class="side-row" data-cmd="openFile" data-arg="${arg}" title="Open ${arg}"><span class="side-main">${escapeHtml(name)}${f.written ? '<span class="side-tag" title="Written whole in this session: created or overwritten">New</span>' : ''}</span><span class="side-sub">${escapeHtml(dir)}</span>${countBadge(f.count)}</button>${actions}</li>`;
   };
+  // Seen from the project, which a session that ran in a worktree itself is not in.
+  const project = projectFileOf(`${cwd}/`).slice(0, -1);
+  const subagentFileRow = (f: SubagentFile) => {
+    const rel = shortPath(f.path, project);
+    const name = rel.split('/').pop() ?? rel;
+    const arg = escapeHtml(f.path);
+    const tip = inWorktree(f) ? `Open ${arg}, changed in a worktree: the file there, or the project's own once the worktree is gone` : `Open ${arg}`;
+    return (
+      `<li class="has-actions"><button class="side-row" data-cmd="openSubagentFile" data-arg="${arg}" title="${tip}"><span class="side-main">${escapeHtml(name)}</span><span class="side-sub">${escapeHtml(rel.slice(0, rel.length - name.length).replace(/\/$/, ''))}</span></button>` +
+      `<span class="side-actions"><button class="icon-btn" data-cmd="searchSidebar" data-arg="${escapeHtml(searchValue('file', name))}" title="Find sessions that changed ${escapeHtml(name)}"><i class="codicon codicon-search"></i></button></span></li>`
+    );
+  };
+  // The row opens the commit's changes; its hover action shows the message and the files' line counts.
+  const commitRow = (c: Commit) =>
+    `<li class="has-actions"><button class="side-row" data-cmd="showCommit" data-arg="${escapeHtml(c.hash)}" title="Open the changes of commit ${escapeHtml(c.hash)}"><span class="side-main">${escapeHtml(c.subject)}</span><span class="side-sub"><code>${escapeHtml(c.hash.slice(0, 7))}</code>${c.branch ? ` · ${escapeHtml(c.branch)}` : ''}</span></button>` +
+    `<span class="side-actions"><button class="icon-btn" data-cmd="showCommitMessage" data-arg="${escapeHtml(c.hash)}" title="Show commit message and stat"><i class="codicon codicon-note"></i></button></span></li>`;
+  const commitRows = (made: Pick<SessionInsights, 'commits' | 'unresolvedCommits'>) => [
+    ...made.commits.map(commitRow),
+    ...made.unresolvedCommits.map(
+      (subject) =>
+        `<li><div class="side-row static" title="Committed quietly (git commit -q) and not found in the session's repository"><span class="side-main">${escapeHtml(subject)}</span><span class="side-sub">hash not recorded</span></div></li>`,
+    ),
+  ];
+  /** What the subagents changed and committed, closed until the reader opens it. */
+  const bySubagentsSection = () => {
+    if (!ins.bySubagents) {
+      return '';
+    }
+    const files = ins.bySubagents.files.map(subagentFileRow);
+    const commits = commitRows(ins.bySubagents);
+    return sideSection('bySubagents', 'hubot', 'By subagents', [...files, ...commits], false, '', [
+      { key: 'files', label: 'Files changed', rows: files, shown: SIDE_ROWS },
+      { key: 'commits', label: 'Commits', rows: commits, shown: SIDE_ROWS },
+    ]);
+  };
   const named = (n: { name: string; count: number }) =>
     `<li><div class="side-row static"><span class="side-main">${escapeHtml(n.name)}</span>${countBadge(n.count)}</div></li>`;
   const maxCost = Math.max(0, ...ins.prompts.map((p) => p.turn?.cost ?? 0));
@@ -7458,6 +7869,7 @@ export function renderSideSections(ins: SessionInsights, cwd: string, progress?:
    * row in the next draw, whichever group either draw puts it in.
    */
   const holdKey = (key: string) => ` data-hold="${escapeHtml(key)}"`;
+  const originalGone = !!forks?.from && forks.from.key === undefined;
   const subagentRow = (a: SessionInsights['subagents'][number], p: RowProgress | undefined, order: number) => {
     // The model and effort it ran at as a chip on the title line, so the second line keeps room for its type and
     // what it did.
@@ -7483,7 +7895,7 @@ export function renderSideSections(ins: SessionInsights, cwd: string, progress?:
     const hold = holdKey(a.callId ? `call:${a.callId}` : `order:${order}`);
     return a.agentId
       ? `<li${stop ? ' class="has-stop"' : ''}${hold}><button class="${cls}" data-cmd="openSubagent" data-arg="${escapeHtml(a.agentId)}" data-agent="${escapeHtml(a.agentId)}" title="Open this run's full log.${escapeHtml(tip)}">${body}</button>${stop}</li>`
-      : `<li${hold}><div class="${cls} static">${body}</div></li>`;
+      : `<li${hold}><div class="${cls} static"${originalGone ? ` title="${COPIED_RUN_GONE}"` : ''}>${body}</div></li>`;
   };
   /**
    * The subagents in the order they started. While any runs (SA-286), the running ones go first under a Running
@@ -7550,22 +7962,8 @@ export function renderSideSections(ins: SessionInsights, cwd: string, progress?:
       // the session for at least one of them.
       ins.changed.some((f) => f.beforeLogged) ? `<button class="icon-btn side-head-action" data-cmd="reviewChanges" title="${REVIEW_ALL_TITLE}" aria-label="Review all changes"><i class="codicon codicon-diff-multiple"></i></button>` : '',
     ),
-    sideSection(
-      'commits',
-      'git-commit',
-      'Commits',
-      ins.commits.map(
-        (c) =>
-          // The row opens the commit's changes; its hover action shows the message and the files' line counts.
-          `<li class="has-actions"><button class="side-row" data-cmd="showCommit" data-arg="${escapeHtml(c.hash)}" title="Open the changes of commit ${escapeHtml(c.hash)}"><span class="side-main">${escapeHtml(c.subject)}</span><span class="side-sub"><code>${escapeHtml(c.hash.slice(0, 7))}</code>${c.branch ? ` · ${escapeHtml(c.branch)}` : ''}</span></button>` +
-          `<span class="side-actions"><button class="icon-btn" data-cmd="showCommitMessage" data-arg="${escapeHtml(c.hash)}" title="Show commit message and stat"><i class="codicon codicon-note"></i></button></span></li>`,
-      ).concat(
-        ins.unresolvedCommits.map(
-          (subject) =>
-            `<li><div class="side-row static" title="Committed quietly (git commit -q) and not found in the session's repository"><span class="side-main">${escapeHtml(subject)}</span><span class="side-sub">hash not recorded</span></div></li>`,
-        ),
-      ),
-    ),
+    sideSection('commits', 'git-commit', 'Commits', commitRows(ins)),
+    bySubagentsSection(),
     sideSection(
       'prs',
       'git-pull-request',
@@ -7576,6 +7974,7 @@ export function renderSideSections(ins: SessionInsights, cwd: string, progress?:
       }),
     ),
     vaultItemsSection(vaultItems),
+    forksSection(forks),
     todosSection(),
     sideSection(
       'skills',
@@ -7636,6 +8035,34 @@ function renderSide(sections: string, width: number): string {
 </aside>`;
 }
 
+/** The header's chip on a fork (SA-733): the session it came from, which it opens, or that its log is gone. */
+export function renderForkChip(f: ForkLinks | undefined): string {
+  if (!f?.from) {
+    return '';
+  }
+  const { text, tip, opens } = forkLabel(f.from);
+  const inside = `<i class="codicon codicon-repo-forked"></i><span>${escapeHtml(text)}</span>`;
+  return opens
+    ? `<button class="chip fork" data-cmd="openForkOrigin" title="${escapeHtml(tip)}">${inside}</button>`
+    : `<span class="chip fork" title="${escapeHtml(tip)}">${inside}</span>`;
+}
+
+/** Session details' Forks section (SA-733): the sessions forked from this one, each row opening that fork. */
+function forksSection(f: ForkLinks | undefined): string {
+  return sideSection(
+    'forks',
+    'repo-forked',
+    'Forks',
+    (f?.forks ?? []).map(
+      (r) =>
+        `<li><button class="side-row" data-cmd="openFork" data-arg="${escapeHtml(r.key)}" title="Open the fork: ${escapeHtml(r.title)}"><span class="side-main">${escapeHtml(r.title)}</span><span class="side-sub">Last active ${escapeHtml(formatDateTime(r.lastTime))}</span></button></li>`,
+    ),
+  );
+}
+
+/** All a tab shows of its session's forks, to tell whether a change to the sessions changes it. */
+const forksHtml = (f: ForkLinks | undefined): string => renderForkChip(f) + forksSection(f);
+
 /** The keys a tab's `openVaultItem` indexes name (SA-437): the owned items, then the touched ones. */
 export function vaultKeys(v: TabVault | undefined): string[] {
   return v ? [...v.chip.owned, ...v.chip.touched].map((i) => i.key) : [];
@@ -7685,7 +8112,7 @@ function vaultItemsSection(v: TabVault | undefined): string {
     // A function, so a `$` in the HANDOFF's text is never read as a replacement pattern.
     owned[0] = owned[0].replace(
       /<\/li>$/,
-      () => `<div class="side-handoff${more ? ' clamped' : ''}" data-handoff="${escapeHtml(handoff.key)}"><div class="side-handoff-head"><i class="codicon codicon-pinned"></i><span>Latest HANDOFF</span><span class="side-handoff-by">${escapeHtml(handoff.author)}${at}</span></div><div class="md side-handoff-body">${renderVaultMarkdown(handoff.body, 'user')}</div>${more}</div></li>`,
+      () => `<div class="side-handoff${more ? ' clamped' : ''}" data-handoff="${escapeHtml(handoff.key)}"><div class="side-handoff-head"><i class="codicon codicon-pinned"></i><span>Latest HANDOFF</span><span class="side-handoff-by">${escapeHtml(handoff.author)}${at}</span></div><div class="md side-handoff-body">${renderVaultMarkdown(handoff.body, 'handoff')}</div>${more}</div></li>`,
     );
   }
   const touched = chip.touched.map((i, n) => row(i, chip.owned.length + n));
@@ -7725,7 +8152,7 @@ function renderChips(session: SessionInfo, entries: TranscriptEntry[], sub: Html
         `<span class="chip agent" title="Agent type"><i class="codicon codicon-hubot"></i>${escapeHtml(sub.agentType ?? sub.name)}</span>`,
         // The chip its card has, from the same reading of its own log; nothing when no model is recorded (SA-281).
         modelEffortHtml(sub.model, escapeHtml),
-        `<button class="chip parent" data-cmd="openParent" title="Back to the session that ran this agent"><i class="codicon codicon-arrow-left"></i>${escapeHtml(session.title)}</button>`,
+        `<button class="chip parent" data-cmd="openParent" title="Back to ${sub.back === undefined ? 'the session' : 'this fork of the session'} that ran this agent"><i class="codicon codicon-arrow-left"></i>${escapeHtml(sub.back ?? session.title)}</button>`,
         `<span class="chip" title="${escapeHtml(proj || NO_FOLDER)}"><i class="codicon codicon-folder"></i>${escapeHtml(projectName(proj))}</span>`,
         session.gitBranch ? `<span class="chip"><i class="codicon codicon-git-branch"></i>${escapeHtml(session.gitBranch)}</span>` : '',
         times.length
@@ -7782,7 +8209,7 @@ export interface PageParts {
   title: string;
   blocks: string[];
   chips: string;
-  /** `chips` without the agent vault chip (SA-437), which a change to the vault redraws on its own. */
+  /** `chips` without the fork chip (SA-733) and the agent vault chip (SA-437), which are redrawn on their own. */
   chipsBase: string;
   /** The usage tiles and cost breakdown under the title; empty for a run or a source without usage. */
   heroStats: string;
@@ -7810,13 +8237,13 @@ export function pageParts(session: SessionInfo, entries: TranscriptEntry[], o: H
   return {
     title: sub ? `${sub.name}: ${sub.description ?? 'subagent run'}` : session.title,
     blocks: renderBlocks(session, entries, o),
-    chips: chipsBase + renderVaultChip(o.vaultItems),
+    chips: chipsBase + renderForkChip(o.forks) + renderVaultChip(o.vaultItems),
     chipsBase,
     heroStats: usage ? renderStats(usage, keepWarm) : '',
     strip,
     toolCount,
     toolLabel: toolLabelText(toolCount),
-    side: renderSideSections(o.insights ?? collectInsights(entries), projectPath(session), o.subagentProgress, sub ? undefined : o.vaultServer, o.vaultItems),
+    side: renderSideSections(o.insights ?? collectInsights(entries), projectPath(session), o.subagentProgress, sub ? undefined : o.vaultServer, o.vaultItems, o.forks),
     composer: composer && { context: composer.context, cacheExpires: composer.cacheExpires, contextTokens: composer.contextTokens },
     shape: JSON.stringify([!!usage, toolCount > 0, !!strip]),
   };
@@ -7848,7 +8275,7 @@ function buildPage(session: SessionInfo, o: HtmlOptions, parts: PageParts, fromL
     ? ''
     : sub
     ? `
-    <button class="btn" data-cmd="openParent" title="Back to ${escapeHtml(session.title)}"><i class="codicon codicon-arrow-left"></i><span>Back to session</span></button>
+    <button class="btn" data-cmd="openParent" title="Back to ${escapeHtml(sub.back ?? session.title)}"><i class="codicon codicon-arrow-left"></i><span>Back to session</span></button>
     ${keepOpen}
     <button class="icon-btn" data-cmd="refresh" title="Reload"><i class="codicon codicon-refresh"></i></button>
     <button class="icon-btn" data-cmd="copyId" title="Copy agent ID"><i class="codicon codicon-copy"></i></button>

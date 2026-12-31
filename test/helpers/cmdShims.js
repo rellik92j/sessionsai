@@ -1,5 +1,5 @@
 // The .cmd files a terminal's `claude` can be on Windows (SA-532), for the unit tests and the end-to-end scenarios:
-// npm's two templates, as npm 11's cmd-shim package writes them, and one written by hand. All paths are synthetic.
+// npm's two templates, as npm 11's cmd-shim package writes them, npm 12's for a script, and one written by hand. All paths are synthetic.
 const HEAD = ['@ECHO off', 'GOTO start', ':find_dp0', 'SET dp0=%~dp0', 'EXIT /b', ':start', 'SETLOCAL', 'CALL :find_dp0'];
 const lines = (list) => list.join('\r\n') + '\r\n';
 
@@ -20,6 +20,12 @@ const npmNodeShim = (target, flags = '') =>
     '',
     `endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%" ${flags} "%dp0%\\${target}" %*`,
   ]);
+
+/** The same as npm 12 writes it (cmd-shim 9.0.2): .JS leaves PATHEXT on the last line, not in the block. */
+const npm12NodeShim = (target, flags = '') =>
+  npmNodeShim(target, flags)
+    .replace('  SET PATHEXT=%PATHEXT:;.JS;=;%\r\n', '')
+    .replace('title %COMSPEC% & ', 'title %COMSPEC% & set PATHEXT=%PATHEXT:;.JS;=;% & ');
 
 /** A shim someone wrote: it runs `script` with `node`. */
 const handShim = (node, script) => lines([`@"${node}" "${script}" %*`]);
@@ -45,12 +51,12 @@ const pnpmNodeShim = (target) =>
  */
 const packageShims = (js, exe) => {
   const find = [':find_dp0', 'SET dp0=%~dp0', 'EXIT /b'];
-  const prog = (dir, at = '', pathExt = true) => [
+  const prog = (dir, at = '') => [
     `${at}IF EXIST "${dir}\\node.exe" (`,
     `  ${at}SET "_prog=${dir}\\node.exe"`,
     ') ELSE (',
     `  ${at}SET "_prog=node"`,
-    ...(pathExt ? [`  ${at}SET PATHEXT=%PATHEXT:;.JS;=;%`] : []),
+    `  ${at}SET PATHEXT=%PATHEXT:;.JS;=;%`,
     ')',
     '',
   ];
@@ -66,7 +72,7 @@ const packageShims = (js, exe) => {
     'npm, cmd-shim 4 to 9, a script': npmNodeShim(js),
     'npm, cmd-shim 4 to 9, a script with flags': npmNodeShim(js, '--no-warnings=1 --enable-source-maps'),
     'npm, cmd-shim 4 to 9, a program': npmExeShim(exe),
-    'npm, cmd-shim 9 with PATHEXT set last': lines([...HEAD, '', ...prog('%dp0%', '', false), `endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & set PATHEXT=%PATHEXT:;.JS;=;% & "%_prog%"  "%dp0%\\${js}" %*`]),
+    'npm, cmd-shim 9 with PATHEXT set last': npm12NodeShim(js),
     'pnpm, a script': pnpm(),
     'pnpm, a script with flags': pnpm([], '--no-warnings'),
     'pnpm, NODE_PATH after the user\'s': pnpm([...nodePath(DIRS), `  @SET "NODE_PATH=%NODE_PATH%;${DIRS}"`, ')']),
@@ -113,4 +119,4 @@ const psFileShim = (file) => lines([`@"${POWERSHELL}" "${file}" %*`]);
 
 const PACKAGE = 'node_modules\\@anthropic-ai\\claude-code';
 
-module.exports = { handBlockShim, handShim, npmExeShim, npmNodeShim, PACKAGE, packageShims, pnpmNodeShim, POWERSHELL, psFileShim, quotingShims };
+module.exports = { handBlockShim, handShim, npm12NodeShim, npmExeShim, npmNodeShim, PACKAGE, packageShims, pnpmNodeShim, POWERSHELL, psFileShim, quotingShims };

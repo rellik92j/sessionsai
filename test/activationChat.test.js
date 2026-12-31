@@ -5,7 +5,7 @@ const assert = require('node:assert/strict');
 const path = require('path');
 const fs = require('fs');
 const os = require('os');
-const { stopStandInsAndRemove, waitFor, wholeLines, writeSession, activateWithSidebar } = require('./helpers/activation');
+const { stopStandInsAndRemove, waitFor, wholeLines, stateSinceSent, writeSession, activateWithSidebar } = require('./helpers/activation');
 
 test('Chat here: refuses a second writer, shows start errors in the tab, and spawns the CLI without a shell', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-chat-'));
@@ -470,7 +470,7 @@ process.stdin.on('end', () => {
       await panel.onMessage({ command: 'chatSend', text, permissionMode: 'read' });
       return state.panelPosts.find((m) => m.type === 'sent' || m.type === 'sendFailed')?.type;
     };
-    const turnDone = (n) => waitFor(() => spawned.length >= n && !alive(spawned[n - 1].child) && lastState()?.busy === false, `turn ${n} to end`);
+    const turnDone = (n) => waitFor(() => spawned.length >= n && !alive(spawned[n - 1].child) && stateSinceSent(state.panelPosts)?.busy === false, `turn ${n} to end`);
     const modelArg = (n) => spawned[n].args.find((a) => a.startsWith('--model='));
 
     // The seed goes as --model.
@@ -797,7 +797,7 @@ setInterval(() => {}, 1000);
     assert.deepEqual(menu.map((c) => c.name), ['rc', 'remote-control', 'clear', 'reset', 'new', 'demo-skill', 'compact', 'color']);
     assert.equal(menu.find((c) => c.name === 'demo-skill').kind, 'skill');
     assert.equal(menu.find((c) => c.name === 'color').terminal, true);
-    await waitFor(() => state.panelPosts.filter((m) => m.type === 'chatState').at(-1)?.busy === false, 'the turn to end');
+    await waitFor(() => stateSinceSent(state.panelPosts)?.busy === false, 'the turn to end');
     // Another folder reported since (another window): this folder is no longer the newest stored.
     const ours = Object.keys(state.memento.slashCommands)[0];
     state.memento.slashCommands = { '/elsewhere': { commands: ['compact'], skills: [], terminal: [] }, ...state.memento.slashCommands };
@@ -1112,7 +1112,7 @@ setInterval(() => {}, 1000);
     assert.ok(spawned[3].args.includes('--resume'), 'a chat, not a probe');
     assert.deepEqual(posts().at(-1).commands.map((c) => c.name).slice(5), ['here-skill', 'late-skill', 'compact']);
     assert.deepEqual(state.memento.slashCommands[key(folders.repo)].commands, ['here-skill', 'late-skill', 'compact']);
-    await waitFor(() => state.panelPosts.filter((m) => m.type === 'chatState').at(-1)?.busy === false, 'the turn to end');
+    await waitFor(() => stateSinceSent(state.panelPosts)?.busy === false, 'the turn to end');
 
     for (const p of state.panels) await p.dispose();
     await require(path.join(process.env.EXT_DIR || path.join(__dirname, '..'), 'dist', 'extension.js')).deactivate();
@@ -1318,11 +1318,15 @@ const ACCOUNT = {
   plan: { subscriptionType: 'Claude Plan-test', apiProvider: 'firstParty' },
   'plan-extra': { subscriptionType: 'Claude Max', apiProvider: 'firstParty' },
   token: { tokenSource: 'CLAUDE_CODE_OAUTH_TOKEN', apiProvider: 'firstParty' },
+  none: { tokenSource: 'none', apiProvider: 'firstParty' },
+  helper: { tokenSource: 'apiKeyHelper', apiProvider: 'firstParty' },
   enterprise: { subscriptionType: 'Claude Enterprise', apiProvider: 'firstParty' },
 }[mode];
 const USAGE = {
   api: NO_PLAN,
   token: NO_PLAN,
+  none: NO_PLAN,
+  helper: NO_PLAN,
   plan: { subscription_type: 'plan-test', rate_limits_available: true, rate_limits: { five_hour: { utilization: 17, resets_at: new Date(Date.now() + 3600_000).toISOString() } }, behaviors: null },
   'plan-extra': {
     subscription_type: 'max',
@@ -1533,6 +1537,34 @@ setInterval(() => {}, 1000);
     await require(bundle).deactivate();
     assert.deepEqual(switched.errors, []);
 
+    // A chat found an API key and no check has: the key may be in a project's settings, which a check does not read. So a
+    // check that finds no login at all leaves the line on API spend (SA-775).
+    setMode('none');
+    const project = makeState();
+    project.memento.usageBilling = { billing: 'api', kind: 'API key', at: Date.now() - 60_000, fromChat: true };
+    await activateWithSidebar(project);
+    await project.commands['claudeSessions.openTranscript']({ sessionKey: `claude:${IDS[0]}` });
+    await project.panels[0].onMessage({ command: 'checkLimits' });
+    await waitFor(() => project.panelPosts.some((m) => m.type === 'limitsCheck' && m.checking === false), "the check beside a project's key to end");
+    assert.equal(project.memento.usageBilling.billing, 'api');
+    assert.deepEqual(project.panelPosts.filter((m) => m.type === 'apiSpend' && !m.spend), [], 'the spend line stays');
+    await waitFor(() => !alive(spawned[7]), 'that check process to exit');
+    // Then a key helper that has not returned yet: the same login as one that has. And a setup-token, which is another
+    // login: the check brings the plan line back.
+    const checkAs = async (mode) => {
+      setMode(mode);
+      const [n, ended] = [spawned.length, project.panelPosts.length];
+      await project.panels[0].onMessage({ command: 'checkLimits' });
+      await waitFor(() => project.panelPosts.slice(ended).some((m) => m.type === 'limitsCheck' && m.checking === false), `the ${mode} check to end`);
+      await waitFor(() => !alive(spawned[n]), `the ${mode} check process to exit`);
+      return { ...project.memento.usageBilling, at: 0 };
+    };
+    assert.deepEqual(await checkAs('helper'), { billing: 'api', kind: 'API key from apiKeyHelper', at: 0 });
+    project.memento.usageBilling = { billing: 'api', kind: 'API key', at: Date.now(), fromChat: true };
+    assert.deepEqual(await checkAs('token'), { billing: 'plan', at: 0 });
+    await require(bundle).deactivate();
+    assert.deepEqual(project.errors, []);
+
     // A spend limit set and nothing known: the spend line shows at first. A setup-token check finds no API key in use,
     // so the login is stored as a plan and the line is the plan row, the limit notwithstanding.
     const limited = makeState({ apiSpendLimitUsd: 20 });
@@ -1550,8 +1582,8 @@ setInterval(() => {}, 1000);
     limited.config.apiSpendLimitUsd = 30;
     limited.changeConfig('apiSpendLimitUsd');
     assert.deepEqual(limited.panelPosts.filter((m) => m.type === 'apiSpend').map((m) => m.spend), [null]);
-    await waitFor(() => !alive(spawned[7]), 'the limited check process to exit');
-    assert.equal(spawned.length, 8, 'no check started by itself');
+    await waitFor(() => !alive(spawned[10]), 'the limited check process to exit');
+    assert.equal(spawned.length, 11, 'no check started by itself');
     await require(bundle).deactivate();
     assert.deepEqual(limited.errors, []);
   } finally {
@@ -3460,7 +3492,7 @@ setInterval(() => {}, 1000);
 
     // Sent with the chip's number: the typed text, then Claude Code's own selection block.
     await panel.onMessage({ command: 'chatSend', text: 'What does this do?', context: chip.id });
-    await waitFor(() => spawned.length === 1 && sentUsers().length === 1 && posted('chatState').at(-1)?.busy === false, 'the first turn to end');
+    await waitFor(() => spawned.length === 1 && sentUsers().length === 1 && stateSinceSent(state.panelPosts)?.busy === false, 'the first turn to end');
     assert.deepEqual(sentUsers()[0], [
       { type: 'text', text: 'What does this do?' },
       {
@@ -3476,11 +3508,11 @@ setInterval(() => {}, 1000);
     // Dismissed (no number), a slash command, or an @ mention (Claude Code reads one only in a message of text alone):
     // the message goes as typed.
     await panel.onMessage({ command: 'chatSend', text: 'again' });
-    await waitFor(() => sentUsers().length === 2 && posted('chatState').at(-1)?.busy === false, 'the second turn to end');
+    await waitFor(() => sentUsers().length === 2 && stateSinceSent(state.panelPosts)?.busy === false, 'the second turn to end');
     await panel.onMessage({ command: 'chatSend', text: '/review now', context: chip.id });
-    await waitFor(() => sentUsers().length === 3 && posted('chatState').at(-1)?.busy === false, 'the third turn to end');
+    await waitFor(() => sentUsers().length === 3 && stateSinceSent(state.panelPosts)?.busy === false, 'the third turn to end');
     await panel.onMessage({ command: 'chatSend', text: 'Compare with @notes.txt', context: chip.id });
-    await waitFor(() => sentUsers().length === 4 && posted('chatState').at(-1)?.busy === false, 'the fourth turn to end');
+    await waitFor(() => sentUsers().length === 4 && stateSinceSent(state.panelPosts)?.busy === false, 'the fourth turn to end');
     assert.deepEqual(sentUsers().slice(1), ['again', '/review now', 'Compare with @notes.txt']);
 
     // Another file, nothing selected: a new number, the file alone. Closing it clears the chip.

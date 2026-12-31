@@ -38,14 +38,15 @@ the `~/.copilot/logs/process-*.log` files the runs wrote, all deleted afterwards
   and an info notice says why (`dropEffortOnAuto`, e2e `copilot-effort-on-auto`). Picking Auto itself already sends
   none. A new session created with no model whose reply names no model is not caught: its level goes with it.
 - **Turn end** is `session.idle` (`aborted: true` after Stop).
-- **Permissions.** The session is opened with `permissions: { request: true }`, and the runtime asks about every tool
-  call with a `permission.requested` event, **reads included**, even of a file in the session's folder (prompt mode
-  allows those by rule). The chat answers with `session.permissions.handlePendingPermissionRequest` by the mode it is in
-  at that moment (`permissionAnswer`). In Ask me, the default, it approves reads inside the folder and shows a card for
-  everything else (see "Approval cards"). In the other three: reads inside the folder always; writes inside the folder
-  in Allow edits and Allow all tools; shell commands whose `possiblePaths` are all inside the folder, MCP, custom tools
-  and memory in Allow all tools. URLs, hooks, extensions, unknown kinds and anything with `managedApprovalRequired` are
-  declined in all three. A mode change therefore applies to the next request, even mid-turn.
+- **Permissions.** The session is opened with `permissions: { request: true }`, and the runtime asks about every tool call
+  with a `permission.requested` event, **reads included**, even of a file in the session's folder (prompt mode allows those
+  by rule). The chat answers with `session.permissions.handlePendingPermissionRequest` by the mode it is in at that moment
+  (`permissionAnswer`). In Ask me, the default, it approves reads inside the folder and shows a card for everything else
+  (see "Approval cards"). In the other three: reads inside the folder always; writes inside the folder in Allow edits and
+  Allow all tools; shell commands whose `possiblePaths` are all inside the folder, MCP, custom tools and memory in Allow all
+  tools. URLs, hooks, extensions, unknown kinds and anything with `managedApprovalRequired` are declined in all three, and
+  so is a request to leave the sandbox, whatever its kind (see "The sandbox"). A mode change therefore applies to the next
+  request, even mid-turn.
 - **Declining.** Answering `{ kind: "reject" }` with no `feedback` **aborts the whole turn** (the tool's error code
   `rejected`, then an `abort` record and `session.idle` with `aborted: true`). Answering `{ kind: "user-not-available"
   }` is logged as `denied-no-approval-rule-and-could-not-request-from-user` with error code `denied`, and the model
@@ -81,6 +82,153 @@ The e2e stand-in (`test/e2e/stand-in-copilot.mjs`) speaks this protocol when sta
 It says a session's folder is trusted, unless `COPILOT_HOME/e2e-folder-untrusted.txt` exists (docs/dev/e2e.md, "The stand-in
 copilot").
 
+### The session's permission mode (SA-795)
+
+A Copilot CLI session has a permission mode of its own: `manual` (Manual Approval), `assisted` or `allow-all`. In
+`allow-all` the runtime asks the chat about no tool call, and in `assisted` a request comes with a model's advice on it. The
+permission button answers plain requests, so `followModeButton` has the session in `manual` before **every** message, new
+sessions included:
+
+1. `session.permissions.getMode { sessionId }`. On `manual`, done.
+2. On anything else, or no answer: `session.permissions.clearResumeEscalation { sessionId }`, then `getMode` again.
+3. Still not `manual`: the message is not sent. It goes back to the box and the tab says why. The next one tries again.
+
+It comes after `session.create` or `session.resume` and before the sandbox and the folder's trust, whose question can stay
+open for minutes and whose options start the repository's servers and hooks. Each request has `MODE_WAIT_MS` (5 s). Stop
+during it sends the message back with no error. The tab notes a mode other than `manual` once per chat. The note names no
+mode when the first `getMode` gave none and the session was `manual` once cleared.
+
+**What a resume brings back** (1.0.123):
+
+| Done before | Mode on resume |
+|---|---|
+| `/allow-all` or `/permissions` in the terminal, `copilot --allow-all`, `session.permissions.setMode` | that mode |
+| `--allow-all-tools`, `COPILOT_ALLOW_ALL`, `defaultPermissionMode` | `manual` |
+
+The log's record is `session.permissions_changed`, with `allowAllPermissionMode` at `on` (`allow-all`), `auto` (`assisted`)
+or `off`, unlike the `mode` that the type file names.
+
+**The clearing call:**
+- It writes no record, so a resume in the terminal has the session's own mode again. `permissions.mode` on
+  `session.resume` sets the mode too, but writes a record, and the terminal would lose its own.
+- It holds for the session as it is open. A detach and a resume in the same process bring the mode back.
+- The mode stays `manual` after trusting the folder, `session.options.update` and `session.model.switchTo`.
+- `getMode` took 0.7 ms and the call 2.2 ms. 1.0.116, 1.0.117 and 1.0.122 have both.
+
+**What it leaves,** and the runtime doesn't ask about: approvals saved for the repository (`permissions-config.json`), and
+what the terminal's path prompts allowed for the session, which comes back with a resume
+(`session.permission_grants_recorded`). It leaves the agent mode and the sandbox alone too (see "The sandbox").
+
+A saved approval for writes covers the session's folder and the Temp folder, which Copilot CLI counts as inside. Seen in
+1.0.123, with "don't ask again for file operations when in this repo" answered in the terminal, there on a file outside
+both, and the same in **Read only** and **Allow all tools**:
+
+| Write to | The same session, resumed | A new session |
+|---|---|---|
+| a file in the folder, or in Temp | runs, not asked about | runs, not asked about |
+| the file outside that the answer was given on, or another | declined | declined |
+| a file outside whose path the terminal was told to remember for the session | runs, not asked about | declined |
+
+The terminal asks about the path of a file outside before it asks about the edit, and does so again for the next one.
+
+**A process per message** needs none of this: prompt mode makes the same call itself.
+
+**Not checked:** a session with a schedule (`/every`) or extensions, between its resume and the call.
+
+`node scripts/check-copilot-permissions.mjs` goes through the button's modes against a real `copilot`, with a stand-in model,
+for a session in each of the three modes, or for one made by hand in a scratch home (`--session`). It costs nothing. Run it
+when a new Copilot CLI is out: one that renames `manual` would keep every message from being sent.
+
+### The sandbox (SA-743)
+
+Copilot CLI has a sandbox for commands, off by default: `sandbox` in `COPILOT_HOME/settings.json`, set with `/sandbox` in the
+terminal. A runtime session has the sandbox its client passes, and it isn't in the session's log. So the chat reads the user's
+setting before **every** message and passes it on. The rules are in `src/copilotSandbox.ts`; `openRuntimeSession`,
+`wantedSandbox` and `followSandbox` use them.
+
+1. `user.settings.get {}`, which reads the file again on each call. When the setting can't be told, the message isn't sent
+   and no session is opened.
+2. When it is on, `session.create` and `session.resume` pass `permissions.sandbox` and `sandboxSource: "user_enabled"`. When it
+   is off they pass nothing.
+3. After the mode check, a setting that differs from what the open session has goes on with `session.options.update
+   { permissions: { sandbox, sandboxSource } }`. `user_disabled` is passed only for a setting read as off. An update that fails
+   sends the message back, and the next message passes the setting on again.
+4. `session.sandbox.getState { sessionId }`: when the sandbox should be on and `config.enabled` isn't `true`, the message goes
+   back. On with the user's setting off is an organization's policy, and the tab says so.
+5. `sandbox.getHostSupport {}` when the tab is about to say that it's on. With `supported: false` the sandbox stays on, commands
+   fail, and the tab says why.
+
+This comes before the folder's trust, which can start the repository's servers and hooks. Each request has `SANDBOX_WAIT_MS`
+(5 s). Stop during it sends the message back with no error. A running reply keeps the sandbox it began with.
+
+**What to pass** is the reply's `default` with the user's `value` over it, level by level, lists replaced. Tried with a folder
+granted, a folder in the repository denied and a host blocked (1.0.123):
+
+| Passed | Granted folder | Denied folder | Asking to leave, git and gh sign-in |
+|---|---|---|---|
+| `default` with `value` over it | written | blocked | on, as in the terminal |
+| `value` alone | written | blocked | off |
+| the `sandbox.settings.applyDefaults` reply | blocked | written | on |
+
+That reply has the rules under `filesystem` and `network`. `permissions.sandbox` wants them under `userPolicy`, and drops others
+with no error. `sandbox: null` succeeds and changes nothing.
+
+**A settings file Copilot CLI can't use** gives the defaults with `isDefault: true` and no warning, so the sandbox is off:
+broken JSON, a wrong type in any key (`"enabled": "true"`, `"sandbox": true`, `"model": 5`). On that reply the chat reads the
+file itself (`seemsOn`). If it seems to turn the sandbox on, or doesn't parse and has the word `sandbox` in it, the message goes
+back and the tab names the file. Comments, a byte order mark and `Sandbox` in any case are fine for Copilot CLI and for this
+check. A stored `"sandbox": {}` has `isDefault: false`.
+
+**When a change waits.** The sandbox lets commands write in the session's folder, in the folders the user granted and, as a rule
+(below), in the repository that holds the session's folder. When the settings file is in one of those (`canChangeSettings`), a
+sandbox that is on stays as it is until the chat is started again, and the tab says so. Turning it on counts at once
+everywhere. In a chat on the home folder a sandboxed command could change the file, and so could the `edit` tool.
+
+From a subfolder of a repository, a `node` command wrote at the repository's root and in its other folders, in a trusted folder
+and in one that isn't. It didn't where the repository held Copilot CLI's own folder: the home folder as the repository, or
+`COPILOT_HOME` inside it. There the settings file couldn't be written from the subfolder either, and `canChangeSettings` counts
+it all the same. With no repository the folder above was closed too. `create` and `Set-Content` at the root asked to leave the
+sandbox everywhere (1.0.123 on Windows).
+
+**Requests to leave** have `requestSandboxBypass: true`, and Copilot CLI's reason in `requestSandboxBypassReason`:
+
+| Call | Asks |
+|---|---|
+| `create` or `view` outside, or in a denied folder in the repository | to leave, at once |
+| `Set-Content` there | a plain request, then a second one to leave, with `requestSandboxPermissive` too |
+| a detached command, whatever it does | to leave, at once |
+| `node -e` that writes outside | plainly; the write is blocked, with no second request |
+
+- `asksToLeave` counts either flag. With `requestSandboxPermissive`, a retry that is still blocked runs outside the sandbox
+  with no other question, so its card says the same.
+- Ask me shows a card with no Allow for this session, though the request can have `canOfferSessionApproval: true`. One approval
+  covers one call.
+- The other modes answer `user-not-available`, and so does picking one of them while the card waits. Nothing is written or read
+  then. A shell command kept in this way ends as a success, so the tab's note is made with the answer (`noteKeptIn`).
+- An approval saved in the terminal for the repository, or for a command, doesn't cover one: the request came all the same
+  (1.0.123, for `create` outside and in a denied folder, and for a detached command).
+
+**What leaves the sandbox as it is:** trusting the folder and its `session.options.update`, `clearResumeEscalation`, and
+`/sandbox disable session` sent as a message. A subagent's commands run in it too. In a trusted folder, the repository's
+`.github/copilot/settings.json` changed nothing about it.
+
+**The agent vault's server** (SA-431) doesn't start in the sandbox, so the session has no vault tools: the server can't read its
+own files in the extension's folder. With that folder under `readonlyPaths` it starts and reads the vault, and a write fails at
+the vault's lock. With the vault under `readwritePaths` as well, or with `sandboxMcpServers: false`, it writes and commits. The
+chat grants none of these by itself (1.0.123 on Windows, the server started by VS Code's own executable).
+
+**A process per message** needs none of this. Prompt mode reads the setting itself, declines a request to leave, and has the
+sandbox off, with no word, for a file it can't use. A change there counts from the next message everywhere.
+
+**Checked 2026-12-30 with 1.0.123 on Windows**, throwaway homes and folders, a stand-in model on localhost. 1.0.116, 1.0.117
+and 1.0.122 have the same setting, `getState`, updates and requests. **Not checked:** macOS and Linux, a computer that can't run
+the sandbox, and a real organization's policy. **Not seen by the chat:** a sandbox turned on for one terminal session
+(`--sandbox`, `/sandbox enable session`), which Copilot CLI doesn't save.
+
+`node scripts/check-copilot-sandbox.mjs` runs the chat's own code against a real `copilot`, with a stand-in model: new and
+resumed sessions, each mode, granted and denied folders, changes between messages, and a chat on the home folder. It costs
+nothing. Run it when a new Copilot CLI is out: one that moves the setting would keep every message from being sent.
+
 ### Folder trust (SA-702, SA-691)
 
 What a repository brings to a chat (its skills, custom agents, hooks and MCP servers, and the `lsp` tool) follows the
@@ -89,7 +237,8 @@ doesn't trust the folder. The options and the questions are in `src/copilotTrust
 `followFolderTrust` use them.
 
 1. `user.settings.get {}` for `skillDirectories`, `disabledSkills` and `ignoredSkillsLocations`: the runtime applies none
-   of the three to a session by itself. No answer means none of them.
+   of the three to a session by itself. The same reply has the sandbox, and with no answer no session is opened (see
+   "The sandbox").
 2. `session.create` and `session.resume` always pass the options of `sessionSetup`: `enableConfigDiscovery: false`,
    `hooks: { enableRepositoryHooks: false }`, `tools: { excludedTools: ['lsp'] }`, and the user's own folders as
    `skills.directories` and `agents.directories`. Those are `skills` and `agents` under `COPILOT_HOME`, else under
@@ -219,8 +368,8 @@ Windows: edits of an existing file (`test/fixtures/copilot-runtime/edit-rejected
   too, and the two host names do not match each other: either may decline a file that is inside, never approve one that
   is not. A drive letter mapped to WSL looks like any other drive, so there case is still ignored.
 - **Closing a card.** A mode picked while it waits answers it by that mode. Stop sends `session.abort`, then a bare
-  `reject`. End chat rejects it with `ENDED_DENY_MESSAGE`, so the running turn can finish; a request after that is
-  declined with `user-not-available`. A `permission.completed` for a waiting card closes it as answered elsewhere.
+  `reject`, also for a request that comes after it, in every mode. End chat rejects it with `ENDED_DENY_MESSAGE`, so the
+  running turn can finish; a request after that is declined with `user-not-available`. A `permission.completed` for a waiting card closes it as answered elsewhere.
 - **In the log** a call rejected with feedback is a `tool.execution_complete` with `error.code: "denied"`, the same code a
   call no rule allows has, so only its text ("The user rejected this tool call. …") tells them apart (seen). A bare
   `reject` has the code `rejected` (seen). The transcript reads both as declined by the user, with the note
@@ -243,7 +392,7 @@ in the session's folder, with the message written to its stdin and stdin then cl
 - **Piped stdin is the prompt.** With no `-p`, Copilot CLI reads the prompt from a piped stdin and runs it
   non-interactively, as `-p` would. The message never reaches a command line, so quotes, newlines, `%`, `$`,
   backticks, `^` and `|` arrive as typed (checked: the session log's `user.message` content was byte for byte the
-  message), there is no Windows command-line length limit, and an npm `.cmd` shim run through cmd.exe has nothing to
+  message), there is no Windows command-line length limit, and a `.cmd` shim run through cmd.exe has nothing to
   rewrite. (`-p <text>` works too when spawned without a shell, but not through a shim.)
 - **Same session, same log.** Each run with `--resume=<id>` appends to `~/.copilot/session-state/<id>/events.jsonl`:
   a `session.resume`, the turn's records, and a `session.shutdown` at exit. Three runs in a row left one log with all
@@ -402,13 +551,20 @@ reads context and cache for Claude Code sessions only), and the 1M model pick (`
   there) that `fileAccess` in `src/tools.ts` counts as a write or edit adds its `path`. `apply_patch` takes the patch
   itself as a string argument, so its files come from the `*** Add File:` / `*** Update File:` / `*** Delete File:` /
   `*** Move to:` lines (`patchFiles`). A `tool.execution_complete` that changed files lists them in
-  `fileEdits: [{ path, kind }]`, which is added too. As in Claude Code, a request counts whether or not it succeeded.
+  `fileEdits: [{ path, kind }]`, which is added too. As in Claude Code, a failed or declined call's files are left out,
+  and a call with no result yet counts (`FileCalls` in `src/tools.ts`, SA-715). A failed call's `fileEdits` still count:
+  the schema (1.0.121) says they are the changes really made, "present on successful edits and on partial failures when
+  earlier mutations were committed". No log with such a failure was seen. Session details and the handoff read the
+  parsed transcript instead, through `changedFilesOf` in `src/tools.ts`, which has the same rule, each file once. `apply_patch` names its files from the session's
+  folder, `fileEdits` in full, and a successful patch can have no `fileEdits` (1.0.93), so `parseCopilotTranscript`
+  joins the two in `files` on the call. Which of a moved file's two paths `fileEdits` lists was not seen; both are kept.
 - **Commits.** A shell call (`bash`, `powershell`) whose `command` runs `git commit`, counted when its
   `tool.execution_complete` has no `success: false` and no `error`.
 - **Pull request.** A shell call running `gh pr create` that succeeded: the first `github.com/<owner>/<repo>/pull/<n>`
   address in its own output (`result.content`, then `result.detailedContent`) sets `prUrl`, `prNumber` and
   `prRepository`, so the card's badge and **Open Pull Request** work as they do for Claude Code's `pr-link` record. A
-  failed call, or one with no address in its output, sets nothing.
+  failed call, or one with no address in its output, sets nothing. Session details lists every address found this way,
+  a subagent's too (`pullRequests` of `parseCopilotTranscript`).
 - **Skills.** A skill the session *used*, never one it only had available. See the next section for the records.
 
 ## Skill records (SA-354)
@@ -941,7 +1097,7 @@ back to Default, Auto and the session's own model when the read fails or finds n
 the window. A failed read is kept for 60 s (`COPILOT_MODELS_RETRY_MS`); the first request for the list after that reads
 it once more, with the fallback still shown, so a slow first start of copilot recovers without a window reload.
 
-**The id on the command line.** A turn may run through cmd.exe (an npm `.cmd` shim), so `--model=<id>` is passed only
+**The id on the command line.** A turn may run through cmd.exe (a `.cmd` shim that isn't npm's), so `--model=<id>` is passed only
 for ids of letters, digits, `.`, `_` and `-` (`isCopilotModel`). A turn whose model fails that check starts no process,
 and the tab says why.
 
@@ -1143,13 +1299,38 @@ checked with the real Copilot CLI on either platform.
 A run killed mid-reply left the log ending at `assistant.turn_start` with no `turn_end`; the next `--resume` of the
 session worked normally.
 
+## Finding and starting `copilot` on Windows
+
+The lookups (`resolveExecutable` for Chat here, `terminalCommandParts` for a terminal) take only the folders the PATH
+names in full (`commandPathFolders` in `src/programs.ts`) and give a full path, since the process works in another folder than
+the one they look from. A folder that can't be reached is passed over. How a script is then started:
+
+- **npm's `copilot.cmd`** is left out (`shimProgram`): node starts with the file the script names, no cmd.exe. The whole
+  text must be what npm writes for a file of `@github/copilot`, that file must be inside the script's folder, and node
+  must be a `node.exe`, beside the script or the first `node` on the PATH as cmd.exe reads it (`scriptPathFolders`: a
+  space round an entry is part of the folder's name). npm writes two texts: 7 to 11 take `.JS` out of `PATHEXT` in the
+  block, and 12 (cmd-shim 9.0.2) on the last line. In a terminal the script runs after all, as below, when
+  `terminal.integrated.env.windows` sets a `PATH`: it then finds the terminal's own node. A PATH that another extension
+  or a shell's profile changes can't be seen. Copilot CLI's environment is then the one it
+  has as `copilot.exe`, and each argument arrives whole. Tried with `@github/copilot` 1.0.129: `--version`,
+  `skill list --json` and `help config` print the same as through the script.
+- **Any other `.cmd` or `.bat`**, and `cmd /c copilot` in a terminal (also as `${env:ComSpec} /c copilot`: a variable VS
+  Code fills in is filled in here first, and one whose value isn't certain, or has a variable in it, gets the variable below too), runs through cmd.exe with
+  `NoDefaultCurrentDirectoryInExePath=1` (`SCRIPT_ENV`), so cmd.exe looks for the programs the script names on the PATH
+  only, as PowerShell does. Copilot CLI and its commands get the variable too: in cmd.exe they need `.\` before a script
+  in the current folder, and an `npm run` script that names one without it fails. Claude Code terminals through another
+  script than npm's get it as well (`claudeShell`); Claude Code sets it for its own commands anyway.
+
+Lines typed into a terminal (Resume, Send, Continue in Copilot CLI) are left to the terminal's shell.
+
 ## Continue in terminal (SA-335)
 
 Continue in terminal starts Copilot CLI as the terminal's own process, `<copilotCommand> --resume <id>` (with `--model <id>`
-only when the tab's model chip is on a model, picked or seeded, and the id passes `isCopilotModel`: an npm shim runs
+only when the tab's model chip is on a model, picked or seeded, and the id passes `isCopilotModel`: a script runs
 the terminal's process through cmd.exe too; `copilotTerminalArgs`), not typed into a shell as Resume does. Its exit ends the terminal, which is how
 the tab knows the session is free again. On Windows a bare `copilotCommand` is looked up on the PATH as `copilot.exe`,
-then as an npm `copilot.cmd` or `.bat` shim (`src/terminalCommand.ts`), and the full path is given to the terminal. The
+then as a `copilot.cmd` or `.bat` shim (`copilotCommand` in `src/terminalCommand.ts`), and started as in
+[Finding and starting `copilot` on Windows](#finding-and-starting-copilot-on-windows). The
 id is checked with `unsafeCopilotSessionId` first, as for Resume.
 
 Copilot CLI keeps no registry of running sessions with a busy or idle state, as Claude Code does. It does write
@@ -1250,8 +1431,8 @@ naming the same content-addressed config file under the extension's global stora
 - **Where:** the Chat here runtime and each process per message (`CopilotChatOptions.startWith`, asked at every start);
   Resume, Send to a terminal and Continue in New Session in Copilot CLI (typed lines); Continue in terminal (the
   terminal's own process). Not Copy Resume Command, `help config` or `skill list`.
-- **Quoting:** through an npm `.cmd` shim (`shell: true`) Node joins the arguments with spaces and quotes nothing, so the
-  value goes as `"@<path>"` and only after `unsafeShellPath` passes it; `copilot.exe` gets a plain `@<path>`. A typed line
+- **Quoting:** through a `.cmd` shim that isn't npm's (`shell: true`) Node joins the arguments with spaces and quotes nothing, so the
+  value goes as `"@<path>"` and only after `unsafeShellPath` passes it; `copilot.exe`, and node for npm's shim, get a plain `@<path>`. A typed line
   always has `"@<path>"`, since a bare `@word` is splatting in PowerShell. A Continue in terminal argument is checked too
   (a `.cmd` shim runs through cmd.exe) and the terminal quotes a path with a space itself.
 - **New sessions** from Continue in New Session get `--session-id <uuid>` with the flag, so the server is recorded
@@ -1291,6 +1472,14 @@ afterwards):
 - `--session-id <uuid>` on a new session makes the session under that id (its session-state folder has that name), as
   1.0.123's help says. `--resume` is documented for existing sessions only.
 - Shapes are in `test/fixtures/copilot-mcp-status/` (synthetic ids and text).
+
+**An MCP call in the log (SA-741).** Copilot CLI names the tool `<server>-<tool>`, which can't be split: `a-b-c` can be
+server `a` or `a-b`. In 1.0.123 the message's tool request and `tool.execution_start` both also have `mcpServerName` and
+`mcpToolName` (the start has `mcpConfigServerName`, `mcpConfigSource` and `mcpTransport` too), and Session details and the
+handoff take the server from `mcpServerName`. Copilot CLI's changelog has the names on `tool.execution_start` from 0.0.393;
+a call without them lists no server. Not checked: what `mcpServerName` holds for a server whose name Copilot CLI changes
+to make a tool name, and calls of GitHub's own server. Shapes are in `test/fixtures/copilot-cli-mcp/` (synthetic names,
+ids and text).
 
 ## Long-lived modes: ACP and the SDK runtime (SA-344)
 
@@ -1410,6 +1599,189 @@ Not checked: Stop (`session/cancel` over ACP, `session.abort` in the SDK), how e
 runtime's Stop and declined permissions; see "Long-lived chat" above. Its kill path on macOS and Linux is the same
 process-tree kill as a per-message turn's, not checked with the real CLI there.)
 
+## Forking a session (SA-735)
+
+What the SDK runtime's `sessions.fork` does, for **Fork session** and **Fork from here** on Copilot CLI sessions
+(SA-738). Checked 2026-12-29 with Copilot CLI 1.0.123 on Windows 11, through `src/copilotRuntime.ts`. **No message was
+sent, so no model ran.** The sessions were made-up `events.jsonl` folders with two typed prompts, a steering message, a
+subagent, usage records, a shutdown, a resume and a third prompt, and sessions from `session.create` that were never
+sent to. `COPILOT_HOME` and `COPILOT_CACHE_HOME` were in a temp folder, with `remoteExport: false` so that nothing was
+synced. Each answer says how it is known: **run**, **read** (the CLI's types, help and changelog) or **inferred**.
+
+### In short
+
+- **It works with no model call and without the original being open.** It writes the new session at once, in under a
+  second, and answers `{ sessionId, name }` (run).
+- **To fork just before a message, `toEventId` is that `user.message` record's own `id`.** Everything before it is kept
+  (run).
+- **Usage records are copied with the original's accounting ids**, so the Overview already counts them once. The one
+  exception is a stretch of a log with no usage records (run).
+- **The origin is in the log**, in words: a `session.info` record with `infoType: "fork"` (run).
+- **The original's `events.jsonl` stays the same only when the original is not open in the runtime that forks it**
+  (run).
+
+### The call
+
+`sessions.fork { sessionId, toEventId?, name? }`, marked experimental. The types of 1.0.116, 1.0.117, 1.0.122 and
+1.0.123 all have it (read), so the versions Chat here's runtime accepts should too. `/fork` in the terminal makes the
+same call (read).
+
+| The original | Result | How known |
+|---|---|---|
+| Not open anywhere | works | run |
+| Resumed in the same runtime, idle | works, and **writes to the original's log**: its pending `session.resume`, then a `session.info` "Forked this session into …". Closing the session then adds a `session.shutdown` | run |
+| Resumed in another process, idle | works, and leaves the original's log alone | run |
+| Created and never sent to, same runtime | works: a fork with `session.start` and the fork record only | run |
+| Created and never sent to, another process | refused: it has no log yet | run |
+| In the middle of a turn | `/fork` does it since 1.0.88 (read). The call was not run on a live turn. A log that stops at a running tool call forks as it is: no result is made up for the call, not even when the fork is resumed | see "Needs a real turn" |
+
+A 30 MB log took 0.7 s, a small one 0.2 to 0.5 s (run). Two calls at once make two forks, so a double click has to be
+stopped by the caller (run).
+
+### Where to cut
+
+`toEventId` is exclusive, and it is a record's `id`, not the `messageId` in its `data` (run):
+
+| `toEventId` | The fork ends with |
+|---|---|
+| A typed prompt's `user.message` | the turn before it, with its usage records and checkpoint |
+| The first prompt after a resume | the `session.shutdown` and `session.resume` before the prompt |
+| A steering message | the running turn up to there: the tool call before it with its result, without the message |
+| The first prompt | `session.start` alone: an empty session, and no error |
+| A subagent's record, or one between a tool call and its result | cut there too, with the subagent or the call left open. No typed prompt or steering message in the made-up log falls there |
+| A prompt before a compaction | the turns before it, without the compaction record and its checkpoint file |
+| The first record | refused |
+
+`null` counts as no point: **the whole session is forked.** So a message whose id is not known has to be refused, never
+sent without a point. Our transcript entries do not carry the record's `id` for a Copilot CLI prompt today; the parser
+has to hand it out.
+
+What is refused (run). Nothing is left behind, and every error but the last has code -32603, with `Request sessions.fork
+failed with message: ` before the text:
+
+| Case | Error |
+|---|---|
+| No such session, one with no log yet, or an older flat `<id>.jsonl` | `Cannot fork session <id>: no persisted or in-memory events found` |
+| No such event, or an empty string | `Event <id> not found in session <id>` |
+| The first record | `Cannot fork: truncation to the specified event would result in an empty session` |
+| A broken line anywhere in the log, half a last line included | `Failed to load session events: …` |
+| A name with `"`, a control character, a space at either end, over 100 characters, or empty | `Session name must not contain double quotes.` and the like |
+| **A method the CLI does not have** | `Unhandled method <name>`, code **-32601** |
+
+The last was run with a made-up method name on 1.0.123; that an older CLI answers a missing `sessions.fork` the same way
+is inferred. Half a last line is what a reader can meet while another process writes the log, so that error is worth one
+retry (inferred). A record of a type the CLI does not know is copied, not refused. The call also takes logs that
+`session.resume` then refuses as corrupted, such as one whose record ids are not UUIDs (run), so a fork that was made
+can still fail to open.
+
+### What the fork holds
+
+All run, on the made-up sessions:
+
+- **`events.jsonl`:** the records up to the cut with their own `id`, `parentId` and `timestamp`. Only `session.start`
+  changes (the new `sessionId`, and the fork's own `startTime` and `timestamp`), and the `checkpointPath` of a
+  `session.compaction_complete`, which then names the fork's own folder. One `session.info` is added at the end.
+- **Usage records, checkpoints and shutdowns** are copied as they are, `accounting.sourceSessionId` still the
+  original's. `session.usage.getMetrics` on a resumed fork gives the totals of the copied records, also for a cut one.
+- **`workspace.yaml`:** a new `id`, `created_at` and `updated_at`, and `fork_count: 0`. The folder, branch and
+  repository are kept. The `mc_*` keys (GitHub sync) are not copied. Nothing in it names the original.
+- **Name:** the one given, with `user_named: true`. With none, `<original's name> (fork)`, then `(fork 2)` and so on,
+  with `user_named: false`, cut to 100 characters. The number comes from the original's `fork_count`, which goes up.
+- **Model and effort:** those the session was on at the cut.
+- **`session.db` (the to-do list), `plan.md` and `files/`:** copied as they are now, **not as they were at the cut**.
+- **Rewind:** tracking stays on, but the snapshots are not copied. The copied prompts are rewind points for the
+  conversation only (`canRestoreFiles: false`).
+- **Not copied:** `inuse.*` locks, `vscode.metadata.json` and files Copilot CLI does not know.
+
+**The original** keeps its log byte for byte, unless it is open in the forking runtime (above). In `workspace.yaml` only
+`fork_count` changes, and with a `name` in the call not even that.
+
+### Where the origin is
+
+The added `session.info` is the only place in the fork's folder that says so, and it is text, not fields:
+
+```
+Forked from "<name>" (<original id>) as "<fork's name>" (<fork id>).
+Forked from "<name>" (<original id>) before event <event id> as "<fork's name>" (<fork id>).
+Forked from <original id> as "<fork's name>" (<fork id>).          (an original with no name)
+```
+
+`SessionInfo.forkedFrom` can be filled from it. This matched all 43 forks made here, forks of forks and names with
+quotes and brackets included:
+
+```js
+/^Forked from (?:"(?:[^"\\]|\\.)*" \()?([0-9a-f-]{36})\)?(?: before event \S+)? as "(?:[^"\\]|\\.)*" \(([0-9a-f-]{36})\)\.$/
+```
+
+- Take the last such record **whose second id is the session's own**. A fork of a fork also holds the first fork's
+  record.
+- `Forked this session into …` has the same `infoType` and is in the **original's** log. It does not make that a fork.
+- With `forkedFrom` set, `src/forks.ts` works as it is: it looks an original up among sessions of the same tool.
+- **A rewind can lose it.** Rewinding a fork to a copied prompt cuts the log there, and the fork record goes too. Then
+  nothing says it is a fork.
+- The wording is Copilot CLI's own and may change. A text that does not match has to mean "no fork", not an error.
+
+### What our readers make of it
+
+Run with `parseCopilotSession`, `countedOnce` and `buildOverview` on an original, its fork and a fork of that:
+
+| | Today |
+|---|---|
+| Cost in the Overview | **counted once**, in the original, also with no `forkedFrom`: the key is `sourceSessionId` and `sequence`, and the original's `session.start` is the older |
+| Cost of a stretch with no usage records (1.0.92, or a first 1.0.93 segment) | **counted twice**: that gap has no id to match on |
+| Prompts in the Overview | the fork's copied prompts count again, as a Claude Code fork's do |
+| The fork's own cost, AI credits, premium requests and tokens (card, details, transcript) | include what it inherited, as for Claude Code |
+| Sidebar | a card of its own. It starts at the first copied prompt and was last active when it was forked |
+| Transcript | the copied messages; the fork record is not shown |
+
+The gap can be fixed by giving it an id from the checkpoint or shutdown record it came from, whose `id` a fork keeps,
+and the model.
+
+### Recommendation for SA-738
+
+**Fork when the first message is sent, not when the tab opens.** The call writes a session at once, so a tab opened and
+closed would leave a card behind. Until then the tab can show the original up to the cut.
+
+1. Start the tab's own runtime and call `sessions.fork` there. Do not resume the original in it, and do not use the
+   runtime of a tab that has the original open: that would write to its log.
+2. Always pass a `name`, such as `Fork: <title>`, with quotes and control characters taken out, trimmed, and at most 100
+   characters.
+3. Remember the new id at once, then `session.resume` it with what Chat here always passes, set the model, and send. If
+   that turn fails, the next try goes to the same fork and does not make a second one.
+
+**Refuse,** before anything is made:
+
+- a chat that runs one process per message (it has no runtime), and a CLI that answers -32601. Both get a plain message;
+- a message whose record `id` is not known, since leaving the point out forks everything;
+- **Fork from here** on the first prompt: the fork would be an empty session, so New Session is the better offer;
+- an older flat session, and one that was never sent to.
+
+A `Failed to load session events` error is worth one retry, then a message that the original's log cannot be read. Say
+that the to-do list and the plan are today's, not those of the chosen message.
+
+**To undo a fork nobody used,** `session.delete { sessionId }` in the same runtime removes its folder, also while it is
+open there (run). It is needed only when the first message was never taken, and only if the tab is then closed. Two
+guards:
+
+- Delete only an id that this tab's own `sessions.fork` returned, and only while its log has no `user.message` after the
+  fork record. **The call deletes any session, for good.**
+- Do not count on Copilot CLI to protect a session in use. It refuses one with a live `inuse.<pid>.lock`, but a session
+  that was resumed and not sent to had no lock, and `sessions.bulkDelete` from another process deleted it.
+
+### Needs a real turn
+
+Two typed prompts and one steering message, on a cheap model, would answer all of these:
+
+1. In a scratch session, a prompt that runs a slow command, with a steering message sent meanwhile. Fork it during the
+   command, from the same runtime and from another, whole and before the prompt. After the turn, fork before the
+   steering message. This shows whether a live turn can be forked, what the fork holds of it, whether the original's
+   turn goes on undisturbed, and where a real steering record sits.
+2. One prompt in the whole fork from step 1. This shows what the model makes of the tool call left open, whether the
+   fork's own usage records carry its own id, whether its next checkpoint includes the inherited total, and how much of
+   the first request comes from the prompt cache.
+
+Not checked: macOS and Linux, a fork of a synced session, and a real log with tracked file edits.
+
 ## Rename (SA-342)
 
 **Checked 2026-12-08 with Copilot CLI 1.0.123 on Windows**, with `--model auto`: one throwaway session in a temp
@@ -1495,13 +1867,13 @@ on `gpt-6-luna` cost well under one.
 | Continue in terminal between turns, and during a reply with Stop It Now | Luna | Worked. |
 | Back to chat here | Luna | The first message, if sent within 10 s, asks if the session is open elsewhere (SA-693). During a reply, the reply is lost (SA-694). |
 | Continue in New Session from a Claude Code session (synthetic) into Copilot CLI | Luna | Worked, with a typed model and Low. |
-| Continue from a Copilot CLI session to Claude Code, in a terminal and in Chat here | stand-in `claude` | The handoff arrives, but leaves out files changed with `apply_patch` (SA-692). |
+| Continue from a Copilot CLI session to Claude Code, in a terminal and in Chat here | stand-in `claude` | The handoff arrives, but left out files changed with `apply_patch` (fixed since, SA-692). |
 | Send into the same session in a terminal | Luna | Worked. The chat is ended first, after asking. |
 | Send with a model and effort, same session | `gpt-5.6-luna` at Low | Worked. |
 | Send to a new session with a handoff | Default (`gpt-6.1-sol`) | Started and read the handoff. The window was closed before it answered. |
 | Rename with an idle chat | Luna | Worked, and the next message kept the name. |
 | Close the tab during a reply | Luna | The reply finished in the log. |
-| Sidebar, search, Session details | all | `file:`, `skill:`, text and `source:` found the sessions. Files changed leaves out `apply_patch` files (SA-692), and those rows name no file (SA-697). |
+| Sidebar, search, Session details | all | `file:`, `skill:`, text and `source:` found the sessions. Files changed left out `apply_patch` files (fixed since, SA-692), and those rows name no file (SA-697). |
 | Cost and tokens | all | Session details and the Overview matched Copilot's log. |
 
 **Why skills didn't load.** The chat opened its sessions without `enableConfigDiscovery`, which the SDK's types give as

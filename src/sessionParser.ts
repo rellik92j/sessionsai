@@ -1,14 +1,14 @@
 // Pure parsing of Claude Code session logs (~/.claude/projects/<project>/<sessionId>.jsonl).
 // No VS Code imports here so it can be unit-tested with plain Node.
 
-import { fileAccess, filePathOf, isCommitCommand, isShellTool, SkillCalls } from './tools';
-import { UsageCollector, UsageSummary } from './usage';
+import { changedFilesOf, Commit, commitsOf, FileCalls, isCommitCommand, isHistoryCommand, isShellTool, SkillCalls } from './tools';
+import { LoggedRequest, RequestCost, UsageCollector, UsageSummary } from './usage';
 import { answerLoggedAsk, ASK_TOOL_NAME, LoggedAsk, loggedAsk } from './loggedQuestions';
 import { LoggedPlan, loggedPlan, PLAN_TOOL_NAME, settleLoggedPlan } from './loggedPlans';
 import { denialNote, isUserDenial } from './denyMessages';
 import { HookRun, loggedStartHook } from './loggedHooks';
 import { IdeContext, ideContextPlaceholder, splitIdeContext } from './editorContext';
-import { VaultCalls, VaultWork } from './vaultWork';
+import { VaultCall, vaultCall, VaultCallDone, VaultCalls, vaultToolName, VaultWork } from './vaultWork';
 
 export type TitleSource = 'custom' | 'ai' | 'prompt' | 'command' | 'none';
 
@@ -113,17 +113,34 @@ export interface SessionInfo {
   searchText: string;
   /** Tokens, cost, context and cache state; undefined when the log records no API usage. */
   usage?: UsageSummary;
-  /** Files its tools wrote or edited, for the `file:` search filter (Claude Code and Copilot CLI). */
+  /** The requests in `usage`'s daily figures, so one that another session's log repeats is counted once (repeatedRequests.ts). */
+  requestCosts?: RequestCost[];
+  /**
+   * Claude Code only: the id of the session this one was forked from, when its own log settles that. Not set when it
+   * has `clearedFrom`, which needs other logs as well: `forkedFromId` (forks.ts) gives the answer for both.
+   */
+  forkedFrom?: string;
+  /**
+   * Claude Code only: its `derived-from` record opens with a `/clear` of the session `id`, before any fork. `forks` are
+   * those the record names after it, in its order. Either that `/clear` started this session, and `forks` are what `id`
+   * itself came from; or this is a fork of a session started so, and the last of `forks` is its original.
+   */
+  clearedFrom?: { id: string; forks: string[] };
+  /** When its log file was made, ms since epoch, where the file system keeps that. */
+  fileCreated?: number;
+  /** Files its tools and its subagents' wrote or edited, for the `file:` search filter (Claude Code and Copilot CLI). */
   changedFiles?: string[];
   /** Skills it invoked, for the `skill:` search filter (Claude Code and Copilot CLI). */
   skills?: string[];
-  /** Successful `git commit` runs, for `has:commits` (Claude Code and Copilot CLI). */
+  /** Successful `git commit` runs, its subagents' too, for `has:commits` (Claude Code and Copilot CLI). */
   commitCount?: number;
   /**
    * Claude Code only (SA-437): the agent vault items it and its subagent runs wrote to, and under which name, from the
    * vault tool calls whose result was not an error. Unset when there were none.
    */
   vaultWork?: VaultWork[];
+  /** Claude Code only: the calls `vaultWork` adds up, to tell a fork's own from those it copied (`ownVaultWork`). */
+  vaultCalls?: VaultCallDone[];
 }
 
 export type TranscriptPart =
@@ -139,11 +156,29 @@ export type TranscriptPart =
       /** The input's short string fields (paths, commands, skill names…), for the insights sidebar. */
       args?: Record<string, string>;
       /**
+       * The files a Copilot CLI call changes when its arguments have no path of their own: those an `apply_patch` patch
+       * names and, once it succeeded, those its result lists. Absolute where the log says the session's folder. Read it
+       * through changedFilesOf (tools.ts).
+       */
+      files?: string[];
+      /**
+       * The files a VS Code Chat call's message links to ("Read [](file:///c%3A/repo/a.ts)"), which is often all its log
+       * says of them. Read them through changedFilesOf and readFileOf (tools.ts).
+       */
+      linkedFiles?: string[];
+      /** A long shell command without its heredocs' text, since `input` is cut (Copilot CLI and VS Code Chat). */
+      command?: string;
+      /**
        * A `skill` call whose log names the skill differently from `args.skill`: the name the `skill:` search filter
        * counts it under (a Copilot CLI plugin skill as `<plugin>:<skill>`, from its `skill.invoked` record). The
        * details panel lists the skill under this name; `args`, `hint` and `input` stay as logged.
        */
       skillName?: string;
+      /**
+       * A Copilot CLI call of an MCP server's tool: the server's name and the tool's own, as logged beside the joined
+       * `<server>-<tool>` in `name`, which can't be split safely. Read the server through mcpServerOf (tools.ts).
+       */
+      mcp?: { server: string; tool?: string };
       /** For edit-style tools: the replaced and replacement text. */
       diff?: { before: string; after: string };
       /**
@@ -178,9 +213,10 @@ export type TranscriptPart =
        * `declined`: the call never ran because it was not allowed (`isError` is still true, as the log has it). Drawn
        * as declined rather than failed. `declinedBy` says who: a PreToolUse hook, or the user (a denied Chat here card,
        * a rejection at the terminal prompt, or the chat answering for them when it was stopped or closed). `note` is
-       * what the user said when they denied it, when they said something.
+       * what the user said when they denied it, when they said something. `changed`: the files a failed Copilot CLI call
+       * changed before it failed, as its result lists them.
        */
-      result?: { text: string; isError: boolean; declined?: true; declinedBy?: 'hook' | 'user'; note?: string };
+      result?: { text: string; isError: boolean; changed?: string[]; declined?: true; declinedBy?: 'hook' | 'user'; note?: string };
       /**
        * A Claude Code AskUserQuestion call with at least one question: its questions, and once its result is in, the
        * answers and how it ended. The transcript draws it as the chat's answered question card (SA-227).
@@ -534,6 +570,10 @@ export interface SubagentRun {
    * "[Request interrupted by user…]" row (a run stopped because its parent was has only the row).
    */
   stopped?: true;
+  /** The agent id of the run that started it; unset for one the main session started (set by readSubagentRuns). */
+  parent?: string;
+  /** What it changed and committed (set by readSubagentRuns). */
+  work?: Pick<SubagentLog, 'changed' | 'made' | 'quiet' | 'historyCommands'>;
 }
 
 /** The text Claude Code puts in where a turn or a run was stopped (a user record, or an interrupted call's result). */
@@ -564,8 +604,6 @@ export function isUserInterrupt(r: any): boolean {
 
 const MAX_TITLE = 120;
 const MAX_TOOL_TEXT = 4000;
-/** Search text kept per session; tool-heavy logs can otherwise make every state update huge. */
-export const MAX_SEARCH_TEXT = 200_000;
 
 /** Lines that look like user messages but are generated by the CLI, not typed by the user. */
 const NOISE_PATTERNS = [
@@ -939,12 +977,6 @@ export function parseTime(value: unknown): number | undefined {
   return Number.isNaN(t) ? undefined : t;
 }
 
-/** Joins search text parts, stopping at MAX_SEARCH_TEXT characters. */
-export function joinSearchText(parts: string[]): string {
-  const text = parts.join('\n');
-  return text.length > MAX_SEARCH_TEXT ? text.slice(0, MAX_SEARCH_TEXT) : text;
-}
-
 /** Parsed JSONL records, skipping blank and unparseable lines. */
 export function* records(text: string): Generator<any> {
   for (const { record } of numberedRecords(text)) {
@@ -981,14 +1013,15 @@ export function* numberedRecords(text: string): Generator<{ record: any; line: n
 
 /**
  * Extracts summary metadata for one session log. `subagentLogs` are the logs of its subagents
- * (`<sessionId>/subagents/*.jsonl`), which only add to its usage; one whose records name another session is skipped.
+ * (`<sessionId>/subagents/*.jsonl`), as text or already read (`readSubagentLog`). They add to its usage, vault work,
+ * changed files, commits and search text; one whose records name another session is skipped.
  */
 export function parseSession(
   text: string,
   filePath: string,
   projectDir: string,
   id: string,
-  subagentLogs: string[] = [],
+  subagentLogs: readonly (string | SubagentLog)[] = [],
 ): SessionInfo {
   const info: SessionInfo = {
     id,
@@ -1024,18 +1057,17 @@ export function parseSession(
   /** The `last-prompt` records' prompts, with the entry each was written at, for a log whose prompts aren't read. */
   const lastPromptRecords: { text: string; leaf?: string }[] = [];
   const assistantIds = new Set<string>();
-  const changedFiles = new Set<string>();
+  const work: SessionWork = { usage: new UsageCollector(), vaultCalls: new VaultCalls(), changedFiles: new Set(), commitCount: 0 };
+  const { usage, vaultCalls, changedFiles } = work;
+  /** The main thread's edits, counted unless their result says they failed or were denied. */
+  const edits = new FileCalls();
   const skills = new Set<string>();
   /** A slash command the user typed, until the next user or assistant record says whether it loaded a skill. */
   let pendingCommand: string | undefined;
   /** Ids of `git commit` tool calls, counted once their result comes back without an error. */
   const commitCalls = new Set<string>();
-  let commitCount = 0;
   /** Skill tool calls, counted once their result comes back without an error. */
   const skillCalls = new SkillCalls();
-  /** Agent vault writes, the session's own and its runs', counted once their result comes back without an error. */
-  const vaultCalls = new VaultCalls();
-  const usage = new UsageCollector();
   /** Hand-backs already added to the search text, by delivery. */
   const handbacks = new HandbackDeliveries();
   /** Prompts queued mid-turn since the last typed prompt, so a user record repeating one is not counted twice. */
@@ -1109,6 +1141,31 @@ export function parseSession(
       case 'agent-name':
         if (typeof r.agentName === 'string') {
           info.agentName = r.agentName;
+        }
+        continue;
+      case 'derived-from':
+        // A session's own record. Those a fork copied from the original still carry the original's id.
+        // What the original was derived from comes first in the list, so of several forks the last is this one's. A
+        // later record says it all again, so the last to name a fork counts (docs/dev/rewind-and-checkpoints.md).
+        // A `/clear` puts its own entry first instead, before what the cleared session came from (claude-fork.md there).
+        if (r.sessionId === id && Array.isArray(r.sessions)) {
+          const forks: string[] = [];
+          let cleared: string | undefined;
+          for (const s of r.sessions) {
+            const from = str(s?.id);
+            if (!from || from === id) {
+              continue;
+            }
+            if (s.via === 'fork') {
+              forks.push(from);
+            } else if (s.via === 'clear' && !forks.length) {
+              cleared ??= from;
+            }
+          }
+          if (forks.length || (cleared && info.forkedFrom === undefined && !info.clearedFrom?.forks.length)) {
+            info.forkedFrom = cleared ? undefined : forks.at(-1);
+            info.clearedFrom = cleared ? { id: cleared, forks } : undefined;
+          }
         }
         continue;
       case 'agent-setting':
@@ -1203,11 +1260,7 @@ export function parseSession(
               }
             }
             const name = String(p.name ?? '');
-            const access = fileAccess(name, p.input);
-            const file = access && access !== 'read' ? filePathOf(p.input) : undefined;
-            if (file) {
-              changedFiles.add(file);
-            }
+            edits.call(p.id, changedFilesOf({ name, args: p.input }));
             skillCalls.call(p);
             vaultCalls.call(p, t);
             if (isShellTool(name) && typeof p.input.command === 'string' && isCommitCommand(p.input.command) && typeof p.id === 'string') {
@@ -1224,14 +1277,15 @@ export function parseSession(
     if (spawned) {
       subagentOwners.set(spawned, owner);
     }
-    if ((commitCalls.size || skillCalls.size || vaultCalls.size) && Array.isArray(r.message?.content)) {
+    if ((edits.size || commitCalls.size || skillCalls.size || vaultCalls.size) && Array.isArray(r.message?.content)) {
       for (const p of r.message.content) {
         if (p?.type !== 'tool_result') {
           continue;
         }
         vaultCalls.result(p);
+        edits.result(p.tool_use_id, !!p.is_error);
         if (commitCalls.delete(p.tool_use_id) && !p.is_error) {
-          commitCount++;
+          work.commitCount++;
         }
         // A skill counts once it loaded: not an unknown one, a call a hook or the user refused, or one still running.
         const skill = skillCalls.result(p);
@@ -1275,38 +1329,28 @@ export function parseSession(
     }
   }
   owner = undefined;
+  edits.files().forEach((file) => changedFiles.add(file));
 
-  for (const log of subagentLogs) {
-    // A log whose records name another session is not this session's, as in the transcript: it adds nothing here.
-    // One whose records name no session is still counted.
-    const run = parseSubagentRun(log);
-    if (run.sessionId && run.sessionId !== id) {
+  for (const l of subagentLogs) {
+    const log = typeof l === 'string' ? readSubagentLog(Buffer.from(l)) : l;
+    if (!addSubagentLog(log, id, work)) {
       continue;
     }
-    // The run's own agent vault writes, under its agent id: a worker's claim is usually here, not in the main thread.
-    const runId = run.agentId;
-    for (const r of records(log)) {
-      if (r?.type === 'assistant') {
-        usage.add(r, true);
-      }
-      if (runId && (r?.type === 'assistant' || r?.type === 'user') && Array.isArray(r.message?.content)) {
-        for (const p of r.message.content) {
-          if (p?.type === 'tool_use' && r.type === 'assistant') {
-            vaultCalls.call(p, parseTime(r.timestamp), runId);
-          } else if (p?.type === 'tool_result' && r.type === 'user') {
-            vaultCalls.result(p);
-          }
-        }
-      }
-    }
+    owner = log.agentId ? subagentOwners.get(log.agentId) : undefined;
     // The transcript shows each subagent's reply, so a search for it should find the session.
-    if (run.reply) {
-      owner = run.agentId ? subagentOwners.get(run.agentId) : undefined;
-      search(run.reply);
+    const reply = subagentRun(log).reply;
+    if (reply) {
+      search(reply);
     }
+    // And so should one for a file it changed, as for the session's own.
+    log.changed.forEach(search);
   }
   owner = undefined;
-  info.usage = usage.summary();
+  const requestCosts: RequestCost[] = [];
+  info.usage = usage.summary(requestCosts);
+  if (requestCosts.length) {
+    info.requestCosts = requestCosts;
+  }
   if (info.permissionMode === 'plan' && lastNonPlan) {
     info.modeBeforePlan = lastNonPlan;
   }
@@ -1324,10 +1368,11 @@ export function parseSession(
   info.searchText = (cut ? searchParts.filter((_, i) => live(searchOwners[i])) : searchParts).join('\n');
   info.changedFiles = [...changedFiles];
   info.skills = [...skills];
-  info.commitCount = commitCount;
+  info.commitCount = work.commitCount;
   const vaultWork = vaultCalls.done();
   if (vaultWork) {
     info.vaultWork = vaultWork;
+    info.vaultCalls = vaultCalls.went;
   }
   const recorded = info.lastPrompt ? undefined : lastPromptRecords.filter((p) => p.text && live(p.leaf)).pop();
   if (recorded) {
@@ -1518,68 +1563,186 @@ export function truncate(text: string, max = MAX_TOOL_TEXT): string {
 const str = (v: unknown): string | undefined => (typeof v === 'string' && v.trim() ? v : undefined);
 
 /**
- * Reads one subagent log and its meta file (JSON text, if any) into the prompt it was given and the reply it sent
- * back. The reply is its SubagentHandback message, or else the text of its last message.
+ * What one subagent's log says, without its meta file: enough to work out its run and what it adds to its session's
+ * figures, so the log need not be read again until it changes (subagentLogs.ts). Its requests and vault calls are kept
+ * one by one, not added up, since the main log or another subagent's log can hold the same ones.
  */
-export function parseSubagentRun(log: string, metaText?: string): SubagentRun {
-  let meta: any;
-  try {
-    meta = metaText ? JSON.parse(metaText) : undefined;
-  } catch {
-    // A meta file being written, or a shape we don't know; the log alone still gives prompt and reply.
-  }
-  const run: SubagentRun = {};
-  if (meta && typeof meta === 'object') {
-    run.toolUseId = str(meta.toolUseId);
-    run.agentType = str(meta.agentType);
-    run.isBuiltIn = typeof meta.isBuiltIn === 'boolean' ? meta.isBuiltIn : undefined;
-    run.description = str(meta.description);
-    if (meta.requestShape === 'background' || meta.requestShape === 'foreground') {
-      run.background = meta.requestShape === 'background';
+export interface SubagentLog {
+  /** From the first record that says so, as is `sessionId`. */
+  agentId?: string;
+  sessionId?: string;
+  prompt?: string;
+  /** Its SubagentHandback message. */
+  handback?: string;
+  /** The text of its last message, when it did not hand back. */
+  lastText?: string;
+  /** When it handed back or, before that, wrote its last text. */
+  timestamp?: string;
+  /** The log's last word is Claude Code's stop row: nothing the run wrote came after it. */
+  stoppedRow: boolean;
+  requests: LoggedRequest[];
+  /** Its agent vault calls and their results, in order. */
+  vault: ({ call: VaultCall } | { result: string; ok: boolean })[];
+  /** The files its edit tools changed, each once, as logged: not one whose edits all failed or were refused. */
+  changed: string[];
+  /** Its `git commit` calls that came back without an error. */
+  commits: number;
+  /** The commits those calls printed, in order. */
+  made: Commit[];
+  /** The subjects of those that printed none (`git commit -q`). */
+  quiet: string[];
+  /** Its calls with a result, failed ones too, that can have changed which commits there are (`isHistoryCommand`). */
+  historyCommands: number;
+}
+
+const REPLY_TYPE = Buffer.from('"assistant"');
+const TYPE_KEY = Buffer.from('"type"');
+const RESULT_KEY = Buffer.from('"tool_use_id"');
+const NEWLINE = 0x0a;
+const COLON = 0x3a;
+const QUOTE = 0x22;
+
+/**
+ * Where the next `"type":"assistant"` is, from `from` on, or -1. Any spacing counts. Text a record holds cannot match,
+ * since a quote inside it is escaped.
+ */
+function nextReply(bytes: Buffer, from: number): number {
+  const skipSpace = (i: number) => {
+    while (bytes[i] === 0x20 || bytes[i] === 0x09) {
+      i--;
+    }
+    return i;
+  };
+  for (let at = bytes.indexOf(REPLY_TYPE, from); at >= 0; at = bytes.indexOf(REPLY_TYPE, at + REPLY_TYPE.length)) {
+    const colon = skipSpace(at - 1);
+    if (bytes[colon] === COLON) {
+      const key = skipSpace(colon - 1) + 1;
+      if (key >= TYPE_KEY.length && TYPE_KEY.equals(bytes.subarray(key - TYPE_KEY.length, key))) {
+        return at;
+      }
     }
   }
-  let handback: string | undefined;
+  return -1;
+}
+
+/**
+ * Whether a line holds the result of one of the calls in `waiting`, whose keys are the ids as JSON. Each id in the line
+ * is looked up, so the time does not grow with the number of calls that wait. Text a record holds cannot match, since a
+ * quote inside it is escaped. Ids are letters, digits, _ and -, so the next quote ends one.
+ */
+function holdsResult(line: Buffer, waiting: ReadonlyMap<string, unknown>): boolean {
+  for (let at = line.indexOf(RESULT_KEY); at >= 0; at = line.indexOf(RESULT_KEY, at)) {
+    at += RESULT_KEY.length;
+    while (line[at] === 0x20 || line[at] === 0x09 || line[at] === COLON) {
+      at++;
+    }
+    const close = line[at] === QUOTE ? line.indexOf(QUOTE, at + 1) : -1;
+    if (close >= 0 && waiting.has(line.toString('utf8', at, close + 1))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** The record in one line of a log's bytes; undefined for a blank or unparseable one. */
+function recordAt(bytes: Buffer, start: number, end: number): any {
+  const line = bytes.toString('utf8', start, end).trim();
+  if (!line) {
+    return undefined;
+  }
+  try {
+    return JSON.parse(line);
+  } catch {
+    // A partially written last line (the run still going) or a corrupt one; skip it.
+    return undefined;
+  }
+}
+
+/** The text of a user record that is a prompt, not a tool's result; '' for none. */
+function promptText(content: unknown): string {
+  const raw =
+    typeof content === 'string'
+      ? content
+      : Array.isArray(content) && !content.some((p) => p?.type === 'tool_result')
+        ? content.filter((p) => p?.type === 'text' && typeof p.text === 'string').map((p) => p.text).join('\n')
+        : '';
+  return raw.replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, '').trim();
+}
+
+/**
+ * Reads one subagent log. Most of its bytes are tool results and copies of requests, which nothing here needs, so only
+ * these lines are decoded and parsed: every line until the ids and the prompt are known, the replies, the results of
+ * the calls it asks for (`awaitResult`: its agent vault calls, edits and git commands), and what follows the last reply
+ * (for the stop row).
+ */
+export function readSubagentLog(bytes: Buffer): SubagentLog {
+  const log: SubagentLog = { stoppedRow: false, requests: [], vault: [], changed: [], commits: 0, made: [], quiet: [], historyCommands: 0 };
+  const usage = new UsageCollector();
+  /** What takes the result of each call that is asked for and has not come, by the call's id as JSON. */
+  const waiting = new Map<string, (result: any) => void>();
+  /** Has the line with the call's `tool_result` read too, and gives `take` that part of it. */
+  const awaitResult = (callId: string, take: (result: any) => void) => {
+    waiting.set(JSON.stringify(callId), take);
+  };
+  const changed = new Set<string>();
+  /** The files of each edit without a result yet, by its call's id, or by the call itself when it has none. */
+  const edits = new Map<unknown, string[]>();
   let lastId: unknown;
   let lastText: string[] = [];
-  /** The log's last word is Claude Code's stop row: nothing the run wrote came after it. */
-  let stoppedRow = false;
-  for (const r of records(log)) {
-    if (!r || typeof r !== 'object') {
-      continue;
+
+  /** Notes the files a tool call changes, and the commit it makes. */
+  const noteWork = (p: any) => {
+    if (!p.input || typeof p.input !== 'object') {
+      return;
     }
-    run.agentId ??= str(r.agentId);
-    run.sessionId ??= str(r.sessionId);
-    if (isUserInterrupt(r)) {
-      stoppedRow = true;
-      continue;
-    }
-    if (r.type === 'assistant') {
-      stoppedRow = false;
-    }
-    if (r.type === 'user' && run.prompt === undefined && !r.isMeta) {
-      const content = r.message?.content;
-      const raw =
-        typeof content === 'string'
-          ? content
-          : Array.isArray(content) && !content.some((p) => p?.type === 'tool_result')
-            ? content.filter((p) => p?.type === 'text' && typeof p.text === 'string').map((p) => p.text).join('\n')
-            : '';
-      const prompt = raw.replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, '').trim();
-      if (prompt) {
-        run.prompt = prompt;
+    const name = String(p.name ?? '');
+    const id = str(p.id);
+    const files = changedFilesOf({ name, args: p.input });
+    if (files.length) {
+      edits.set(id ?? p, files);
+      if (id) {
+        awaitResult(id, (result) => {
+          edits.delete(id);
+          if (!result.is_error) {
+            files.forEach((file) => changed.add(file));
+          }
+        });
       }
-      continue;
+    } else if (id && isShellTool(name) && typeof p.input.command === 'string' && isHistoryCommand(p.input.command)) {
+      const command: string = p.input.command;
+      awaitResult(id, (result) => {
+        log.historyCommands++;
+        if (!result.is_error && isCommitCommand(command)) {
+          log.commits++;
+          const { commits, quiet } = commitsOf(command, stringifyToolContent(result.content));
+          log.made.push(...commits);
+          if (quiet) {
+            log.quiet.push(quiet);
+          }
+        }
+      });
     }
-    if (r.type !== 'assistant' || !Array.isArray(r.message?.content)) {
-      continue;
+  };
+  const reply = (r: any) => {
+    usage.add(r, true);
+    if (!Array.isArray(r.message?.content)) {
+      return;
     }
     const texts: string[] = [];
     for (const p of r.message.content) {
       if (p?.type === 'text' && typeof p.text === 'string' && p.text.trim()) {
         texts.push(p.text);
-      } else if (p?.type === 'tool_use' && p.name === 'SubagentHandback' && typeof p.input?.message === 'string') {
-        handback = p.input.message;
-        run.timestamp = str(r.timestamp) ?? run.timestamp;
+      } else if (p?.type === 'tool_use') {
+        if (p.name === 'SubagentHandback' && typeof p.input?.message === 'string') {
+          log.handback = p.input.message;
+          log.timestamp = str(r.timestamp) ?? log.timestamp;
+        }
+        const call = vaultCall(p.id, vaultToolName(p.name), p.input, parseTime(r.timestamp));
+        if (call) {
+          log.vault.push({ call });
+          awaitResult(call.id, (result) => log.vault.push({ result: call.id, ok: !result.is_error }));
+        }
+        noteWork(p);
       }
     }
     if (texts.length) {
@@ -1587,22 +1750,166 @@ export function parseSubagentRun(log: string, metaText?: string): SubagentRun {
       const id = r.message.id ?? r.uuid;
       lastText = id !== undefined && id === lastId ? [...lastText, ...texts] : texts;
       lastId = id;
-      if (handback === undefined) {
-        run.timestamp = str(r.timestamp) ?? run.timestamp;
+      if (log.handback === undefined) {
+        log.timestamp = str(r.timestamp) ?? log.timestamp;
       }
     }
+  };
+  const user = (r: any) => {
+    const content = r.message?.content;
+    if (waiting.size && Array.isArray(content)) {
+      for (const p of content) {
+        const id = p?.type === 'tool_result' ? JSON.stringify(p.tool_use_id) : '';
+        const take = waiting.get(id);
+        if (take) {
+          waiting.delete(id);
+          take(p);
+        }
+      }
+    }
+    if (log.prompt === undefined && !r.isMeta && !isUserInterrupt(r)) {
+      log.prompt = promptText(content) || undefined;
+    }
+  };
+
+  const lineEnd = (start: number) => {
+    const end = bytes.indexOf(NEWLINE, start);
+    return end < 0 ? bytes.length : end;
+  };
+  /** Where the lines after the last reply start. */
+  let tail = 0;
+  let next = nextReply(bytes, 0);
+  for (let start = 0, end: number; start < bytes.length; start = end + 1) {
+    end = lineEnd(start);
+    const isReply = next >= 0 && next < end;
+    if (isReply) {
+      next = nextReply(bytes, end);
+    }
+    const known = log.agentId !== undefined && log.sessionId !== undefined && log.prompt !== undefined;
+    if (known && !isReply && !(waiting.size && holdsResult(bytes.subarray(start, end), waiting))) {
+      continue;
+    }
+    const r = recordAt(bytes, start, end);
+    if (!r || typeof r !== 'object') {
+      continue;
+    }
+    log.agentId ??= str(r.agentId);
+    log.sessionId ??= str(r.sessionId);
+    if (r.type === 'assistant') {
+      tail = end + 1;
+      reply(r);
+    } else if (r.type === 'user') {
+      user(r);
+    }
   }
-  // Stopped before it handed back: what it last wrote was not a reply. A meta file that says it finished, written after
-  // a resumed run ended, outweighs a stop row from before.
-  const stopped = handback === undefined && ((meta?.stoppedByUser === true && meta?.finished !== true) || stoppedRow);
-  if (stopped) {
+  for (let start = tail, end: number; start < bytes.length && !log.stoppedRow; start = end + 1) {
+    end = lineEnd(start);
+    log.stoppedRow = isUserInterrupt(recordAt(bytes, start, end));
+  }
+  if (log.handback === undefined && lastText.length) {
+    log.lastText = lastText.join('\n\n');
+  }
+  log.requests = usage.added();
+  // An edit without a result counts, as in the main log.
+  log.changed = [...new Set([...changed, ...[...edits.values()].flat()])];
+  return log;
+}
+
+/** What a subagent's meta file (`agent-<id>.meta.json`) says of its run. */
+export interface SubagentMeta {
+  /** The agent id of the run that started it: '' for one the main session started, or when the file is not JSON. */
+  parent: string;
+  /** What it gives the run; none when the file is not JSON. */
+  run?: Pick<SubagentRun, 'toolUseId' | 'agentType' | 'isBuiltIn' | 'description' | 'background'>;
+  /** Stopped by the user, and not said to have finished since. */
+  stopped: boolean;
+}
+
+export function parseSubagentMeta(text: string): SubagentMeta {
+  let meta: any;
+  try {
+    meta = JSON.parse(text);
+  } catch {
+    // A meta file being written: the log alone still gives prompt and reply.
+  }
+  if (!meta || typeof meta !== 'object') {
+    return { parent: '', stopped: false };
+  }
+  return {
+    parent: typeof meta.parentAgentId === 'string' ? meta.parentAgentId : '',
+    run: {
+      toolUseId: str(meta.toolUseId),
+      agentType: str(meta.agentType),
+      isBuiltIn: typeof meta.isBuiltIn === 'boolean' ? meta.isBuiltIn : undefined,
+      description: str(meta.description),
+      ...(meta.requestShape === 'background' || meta.requestShape === 'foreground' ? { background: meta.requestShape === 'background' } : {}),
+    },
+    // A meta file that says it finished, written after a resumed run ended, outweighs a stop from before.
+    stopped: meta.stoppedByUser === true && meta.finished !== true,
+  };
+}
+
+/**
+ * One subagent's run, from its log and its meta file, if it has one: the prompt it was given and the reply it sent back.
+ * The reply is its SubagentHandback message, or else the text of its last message. A new object each time.
+ */
+export function subagentRun(log: SubagentLog, meta?: SubagentMeta): SubagentRun {
+  const run: SubagentRun = { ...meta?.run };
+  for (const key of ['agentId', 'sessionId', 'prompt', 'timestamp'] as const) {
+    if (log[key] !== undefined) {
+      run[key] = log[key];
+    }
+  }
+  // Stopped before it handed back: what it last wrote was not a reply.
+  if (log.handback === undefined && (meta?.stopped || log.stoppedRow)) {
     run.stopped = true;
   }
-  const reply = handback ?? (stopped ? '' : lastText.join('\n\n'));
-  if (reply.trim()) {
+  const reply = log.handback ?? (run.stopped ? undefined : log.lastText);
+  if (reply?.trim()) {
     run.reply = reply;
   }
   return run;
+}
+
+/** `subagentRun` from the text of a subagent's log and of its meta file, if any. */
+export function parseSubagentRun(log: string, metaText?: string): SubagentRun {
+  return subagentRun(readSubagentLog(Buffer.from(log)), metaText === undefined ? undefined : parseSubagentMeta(metaText));
+}
+
+/** What a session's main log and its subagents' logs both add to. */
+interface SessionWork {
+  usage: UsageCollector;
+  /** Agent vault writes, counted once their result comes back without an error. */
+  vaultCalls: VaultCalls;
+  changedFiles: Set<string>;
+  commitCount: number;
+}
+
+/**
+ * Adds one of a session's subagent logs to its usage and other work, as reading the log's lines after the main log's
+ * would. False, with nothing added, for a log whose records name another session: as in the transcript, it is not this
+ * session's. One whose records name no session is still counted.
+ */
+function addSubagentLog(log: SubagentLog, sessionId: string, work: SessionWork): boolean {
+  if (log.sessionId && log.sessionId !== sessionId) {
+    return false;
+  }
+  for (const req of log.requests) {
+    work.usage.addRequest(req, true);
+  }
+  log.changed.forEach((file) => work.changedFiles.add(file));
+  work.commitCount += log.commits;
+  // The run's own agent vault writes, under its agent id: a worker's claim is usually here, not in the main thread.
+  if (log.agentId) {
+    for (const v of log.vault) {
+      if ('call' in v) {
+        work.vaultCalls.wait(v.call, log.agentId);
+      } else {
+        work.vaultCalls.settle(v.result, v.ok);
+      }
+    }
+  }
+  return true;
 }
 
 const AGENT_ID = /\bagentId: ([\w-]+)/;
@@ -1628,6 +1935,11 @@ export interface TranscriptOptions {
    * the log (what still runs in the background) gets it from the same parse rather than a second one.
    */
   onRecord?: (record: any) => void;
+  /**
+   * The uuid of a record: only what comes before it is shown, as in a fork that starts there. Rewinds are still judged
+   * from the whole log, and `onRecord` gets all of it.
+   */
+  until?: string;
 }
 
 /** A message the main session sent a running subagent; logged in the subagent's log as a meta user record. */
@@ -1701,6 +2013,63 @@ export const startsTurn = (r: any): 'prompt' | 'other' | undefined => {
   const text = typeof content === 'string' ? content : Array.isArray(content) ? content.map((p) => (typeof p?.text === 'string' ? p.text : '')).join('') : '';
   return /^\s*<(task-notification|bash-input)>/.test(text) ? 'other' : undefined;
 };
+
+/**
+ * The turn each main-thread record belongs to, found through its `parentUuid`. Two Claude Code processes resuming the
+ * same session both append to its log, so one writer's reply can land after the other's next prompt, parented on the
+ * record it answers. Following the parent keeps that reply with its own prompt. The transcript and the handoff share
+ * this, so that both call the same prompt and reply the latest. A log is read in order: `goesOn` for each record, and
+ * `start` for one that opens a turn.
+ */
+export class TurnOwners<T> {
+  private readonly owners = new Map<string, T | undefined>();
+  /** The turn opened last: where records whose parent is unknown go. */
+  latest: T | undefined;
+
+  /** The turn of the record with this uuid; the latest one when it is unknown or has none. */
+  of(uuid: unknown): T | undefined {
+    return (typeof uuid === 'string' ? this.owners.get(uuid) : undefined) ?? this.latest;
+  }
+
+  /** Notes that a record belongs to a turn, for the records parented on it. */
+  set(r: any, turn: T | undefined): void {
+    if (typeof r.uuid === 'string') {
+      this.owners.set(r.uuid, turn);
+    }
+  }
+
+  /** The turn a record goes on with: its parent's. */
+  goesOn(r: any): T | undefined {
+    const owner = this.of(r.parentUuid);
+    this.set(r, owner);
+    return owner;
+  }
+
+  /** Opens a turn with a record. */
+  start(r: any, turn: T): void {
+    this.latest = turn;
+    this.set(r, turn);
+  }
+}
+
+/**
+ * Prompts queued mid-turn since the last typed prompt or command, so that a user record repeating one is not taken for
+ * another prompt. That record still starts a turn of its own. Shared by the transcript and the handoff.
+ */
+export class QueuedRepeats<T> {
+  private queued: { text: string; item: T }[] = [];
+
+  add(text: string, item: T): void {
+    this.queued.push({ text, item });
+  }
+
+  /** At a typed prompt (its text) or a command (undefined): the queued prompt it repeats, if any. None waits after it. */
+  next(text: string | undefined): T | undefined {
+    const repeated = this.queued.find((q) => q.text === text)?.item;
+    this.queued = [];
+    return repeated;
+  }
+}
 
 /** One stretch of the conversation a rewind took away: how many prompts it held, and whether anything in it shows. */
 interface RewoundGroup {
@@ -1972,14 +2341,8 @@ function buildTranscript(text: string, options: TranscriptOptions, index?: Rewin
     synthetic?: TranscriptEntry;
   }
   const turns: Turn[] = [];
-  /** The latest prompt's turn: where records whose parent is unknown go. */
-  let turn: Turn | undefined;
-  /**
-   * The turn each record belongs to, by uuid, found through its `parentUuid`. Two Claude Code processes resuming the
-   * same session both append to its log, so one writer's reply can land after the other's next prompt, parented on
-   * the record it answers. Following the parent keeps that reply with its own prompt.
-   */
-  const owners = new Map<string, Turn | undefined>();
+  /** The turn each record belongs to. */
+  const owners = new TurnOwners<Turn>();
   /**
    * The prompt or command that started each main-log record's turn, by uuid (SA-418), found through its chainParent, so
    * a compact boundary inside the turn is crossed. Undefined when something else started it. Apart from `owners`, whose
@@ -1988,8 +2351,8 @@ function buildTranscript(text: string, options: TranscriptOptions, index?: Rewin
   const turnPrompts = new Map<string, string | undefined>();
   /** Rewound-away records at or after a cut prompt: their turn is not shown, so their cost goes to no shown prompt. */
   const cutTurns = new Set<string>();
-  /** Prompts queued mid-turn since the last typed prompt, so a user record repeating one shows once. */
-  let queuedEntries: TranscriptEntry[] = [];
+  /** The entries of prompts queued mid-turn, so a user record repeating one shows once. */
+  const queuedEntries = new QueuedRepeats<TranscriptEntry>();
   /** A slash command's entry, until the next user or assistant record says whether it loaded a skill. */
   let pendingCommand: { entry: TranscriptEntry; text: string } | undefined;
   /**
@@ -1997,7 +2360,7 @@ function buildTranscript(text: string, options: TranscriptOptions, index?: Rewin
    * shown for that turn (before the next prompt), so an answer from the other branch sits under its own question.
    */
   const place = (entry: TranscriptEntry, owner: Turn | undefined) => {
-    if (!owner || owner === turn) {
+    if (!owner || owner === owners.latest) {
       entries.push(entry);
       if (owner) {
         owner.tail = entry;
@@ -2084,6 +2447,8 @@ function buildTranscript(text: string, options: TranscriptOptions, index?: Rewin
   // The plan approved last, until the session's mode after it is logged or the next prompt comes: Claude Code logs no
   // mode with the approval, but its next `permission-mode` record says which mode the session went on in.
   let approvedPlan: LoggedPlan | undefined;
+  /** The record `until` has come: nothing from it on is shown. */
+  let ended = false;
 
   // Byte positions in the log, counted only up to the lines that hold images, so a log without any costs nothing more.
   let bytesTo = { char: 0, byte: 0 };
@@ -2099,6 +2464,10 @@ function buildTranscript(text: string, options: TranscriptOptions, index?: Rewin
       // A caller's hook that throws must not stop the transcript.
     }
     index?.add(r);
+    if (ended || (options.until !== undefined && r?.uuid === options.until)) {
+      ended = true;
+      continue;
+    }
     if (!r || typeof r !== 'object' || (r.isSidechain && !options.sidechain)) {
       continue;
     }
@@ -2115,7 +2484,7 @@ function buildTranscript(text: string, options: TranscriptOptions, index?: Rewin
     const group = rewound && typeof r.uuid === 'string' ? rewound.get(r.uuid) : undefined;
     if (group) {
       const parentUuid = chainParent(r);
-      const parentOwner = (parentUuid ? owners.get(parentUuid) : undefined) ?? turn;
+      const parentOwner = owners.of(parentUuid);
       if (group.visible && !group.shown) {
         group.shown = true;
         place({ role: 'system', timestamp: r.timestamp, parts: [{ kind: 'text', text: rewoundText(group.prompts) }] }, parentOwner);
@@ -2126,7 +2495,7 @@ function buildTranscript(text: string, options: TranscriptOptions, index?: Rewin
       if (kind === 'prompt' || kind === 'command' || (parentUuid && cutTurns.has(parentUuid))) {
         cutTurns.add(r.uuid);
       } else {
-        owners.set(r.uuid, parentOwner);
+        owners.set(r, parentOwner);
         if (r.type === 'assistant' && parentOwner) {
           parentOwner.usage.add(r, false);
           parentOwner.last = parseTime(r.timestamp) ?? parentOwner.last;
@@ -2134,10 +2503,7 @@ function buildTranscript(text: string, options: TranscriptOptions, index?: Rewin
       }
       continue;
     }
-    const owner = (typeof r.parentUuid === 'string' ? owners.get(r.parentUuid) : undefined) ?? turn;
-    if (typeof r.uuid === 'string') {
-      owners.set(r.uuid, owner);
-    }
+    const owner = owners.goesOn(r);
     if (r.type === 'assistant' && owner) {
       owner.usage.add(r, false);
       owner.last = parseTime(r.timestamp) ?? owner.last;
@@ -2205,7 +2571,7 @@ function buildTranscript(text: string, options: TranscriptOptions, index?: Rewin
       // A subagent's reply in between starts a new one, so the conversation reads main AI, subagent, main AI.
       let target: TranscriptEntry | undefined;
       const synthetic = r.message?.model === '<synthetic>';
-      if (!owner || owner === turn) {
+      if (!owner || owner === owners.latest) {
         target = entries[entries.length - 1];
         if (target?.role === 'assistant') {
           // The SessionStart hooks row placed at the prompt (SA-417) holds nothing of Claude's yet: this record is the
@@ -2344,7 +2710,7 @@ function buildTranscript(text: string, options: TranscriptOptions, index?: Rewin
           }
         }
         place(entry, owner);
-        queuedEntries.push(entry);
+        queuedEntries.add(queued.text, entry);
         continue;
       }
     }
@@ -2428,8 +2794,7 @@ function buildTranscript(text: string, options: TranscriptOptions, index?: Rewin
     // The mode logged after a later prompt or command may be one the user picked since, not the plan's.
     approvedPlan = undefined;
     // A prompt already shown where it was queued mid-turn is not shown again, but it still starts the turn it opens.
-    const repeated = c.kind === 'prompt' ? queuedEntries.find((e) => e.parts[0]?.kind === 'text' && e.parts[0].text === c.text) : undefined;
-    queuedEntries = [];
+    const repeated = queuedEntries.next(c.kind === 'prompt' ? c.text : undefined);
     const parts: TranscriptPart[] = [{ kind: 'text', text: c.text }];
     // The images are not drawn: a placeholder says they were there, unless the text already says so.
     if (c.kind === 'prompt' && c.images && c.text !== imagesLabel(c.images) && !marksImages(c.text)) {
@@ -2469,11 +2834,9 @@ function buildTranscript(text: string, options: TranscriptOptions, index?: Rewin
     if (images.length && !entry.images) {
       entry.images = images;
     }
-    turn = { entry, usage: new UsageCollector(), start: parseTime(r.timestamp), tail: entries[entries.length - 1] ?? entry };
+    const turn: Turn = { entry, usage: new UsageCollector(), start: parseTime(r.timestamp), tail: entries[entries.length - 1] ?? entry };
     turns.push(turn);
-    if (typeof r.uuid === 'string') {
-      owners.set(r.uuid, turn);
-    }
+    owners.start(r, turn);
     // The hooks of the start before this prompt open its reply, before Claude's first word is logged, so the row is
     // there as soon as the prompt is: the reply's records are merged into this entry as they come.
     if (startHooks?.hooks.length) {

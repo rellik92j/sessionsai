@@ -87,6 +87,11 @@ test('bundled extension activates, fills the sidebar, and renders a transcript',
       onDidDispose: () => ({ dispose() {} }),
       show() {},
     };
+    // Focus Session Search before the view was ever opened: it is opened, and its page told once it is there.
+    let focused = 0;
+    state.commands['claudeSessions.list.focus'] = () => void focused++;
+    await state.commands['claudeSessions.focusSearch']();
+    assert.equal(focused, 1, 'the view is opened');
     provider.resolveWebviewView(view);
     assert.match(view.webview.html, /sidebar\.js/);
     assert.match(view.webview.html, /codicon\.css/);
@@ -95,6 +100,7 @@ test('bundled extension activates, fills the sidebar, and renders a transcript',
     assert.match(view.webview.html, /src="[^"]*tooltip\.js"><\/script>\s*<script nonce="[^"]*" src="[^"]*viewKeyboard\.js"><\/script>\s*<script nonce="[^"]*" src="[^"]*sidebar\.js"/);
 
     handler({ type: 'ready' });
+    assert.equal(posted.filter((m) => m.type === 'focusSearch').length, 1, 'the search box gets the keyboard once the page is there');
     const msg = await waitForLoadedState(posted);
     assert.ok(msg, 'state posted to sidebar');
     assert.equal(msg.loaded, true);
@@ -146,6 +152,14 @@ test('bundled extension activates, fills the sidebar, and renders a transcript',
     assert.deepEqual(posted.filter((m) => m.type === 'setQuery').pop(), { type: 'setQuery', query: 'toggle.ts' });
     await state.commands['claudeSessions.searchForFile'](vscode.Uri.file(path.join(repo, 'dark mode.md')));
     assert.equal(posted.filter((m) => m.type === 'setQuery').pop().query, '"dark mode.md"');
+
+    // Focus Session Search right after it, with the page not there yet: the file's name is not lost.
+    provider.resolveWebviewView(view);
+    const before = posted.length;
+    await state.commands['claudeSessions.searchForFile'](vscode.Uri.file(path.join(repo, 'toggle.ts')));
+    await state.commands['claudeSessions.focusSearch']();
+    handler({ type: 'ready' });
+    assert.deepEqual(posted.slice(before).filter((m) => m.type === 'setQuery' || m.type === 'focusSearch'), [{ type: 'setQuery', query: 'toggle.ts' }]);
 
     // Opening from a search passes the words on to the transcript page.
     handler({ type: 'run', command: 'openTranscript', id: 'aaaa-1111', highlight: ['const', 42] });
@@ -405,13 +419,28 @@ test('bundled extension activates, fills the sidebar, and renders a transcript',
     const ht = state.terminals.pop();
     assert.deepEqual(ht.shellArgs.slice(0, 2), ['--name', 'Continued: Session bbbb']);
     assert.match(ht.shellArgs[2], /Carry on with my next request:\n\nNext step$/);
-    // VS Code Chat can't take a message into this session, so it gets a handoff, sent at once; and is remembered.
+    // VS Code Chat can't take a message into this session, so it gets a handoff, and is remembered.
     let chatOpen;
     state.commands['workbench.action.chat.newChat'] = () => {};
     state.commands['workbench.action.chat.open'] = (o) => (chatOpen = o);
-    assert.equal(await sendBox({ text: 'Over to chat', target: 'vscode-chat', mode: 'same' }), 'sent');
-    assert.equal(chatOpen.isPartialQuery, false);
-    assert.match(chatOpen.query, /Over to chat$/);
+    // Its folder isn't open in this window, whose folder the chat would work in: the message waits in the chat's box, and stays in this one (SA-719).
+    const other = path.join(path.dirname(repo), 'other-folder');
+    const folders = (...dirs) => (vscode.workspace.workspaceFolders = dirs.map((d) => ({ name: path.basename(d), uri: vscode.Uri.file(d) })));
+    for (const [dirs, sends] of [
+      [[], false],
+      [[other], false],
+      [[other, repo], true],
+      [[path.dirname(repo)], true],
+    ]) {
+      folders(...dirs);
+      state.infos = [];
+      assert.equal(await sendBox({ text: 'Over to chat', target: 'vscode-chat', mode: 'same' }), sends ? 'sent' : 'sendFailed');
+      assert.equal(chatOpen.isPartialQuery, !sends, `folders: ${dirs}`);
+      assert.match(chatOpen.query, /Over to chat$/);
+      assert.deepEqual(state.infos.map((i) => /^Your message was not sent/.test(i)), sends ? [] : [true]);
+    }
+    folders();
+    delete state.infos;
     assert.equal(state.memento['composerTarget.claude'], 'vscode-chat');
     await state.panels[0].onMessage({ command: 'refresh' });
     await waitFor(() => composerData(state.panels[0].webview.html).target !== 'here', 'the transcript to render again');
@@ -1367,7 +1396,8 @@ test('Copy Log Path, Reveal Log and Copy Resume Command, from the sidebar and fr
     assert.match(copied.pop(), /chatSessions[\\/]63869299-99f3-491c-89c4-bb361f7147f7\.jsonl$/);
     assert.deepEqual(warnings, []);
 
-    // The transcript's ⌄ menu: after the tools, a line, then the three entries; a VS Code chat has no resume command.
+    // The transcript's ⌄ menu: after the tools, a line and Fork Session for a Claude Code session (SA-737), then a line
+    // and the three entries; a VS Code chat has no resume command.
     const menuOf = async (key, pickLabel) => {
       await state.commands['claudeSessions.openTranscript']({ sessionKey: key });
       const panel = state.panels.at(-1);
@@ -1380,8 +1410,8 @@ test('Copy Log Path, Reveal Log and Copy Resume Command, from the sidebar and fr
     const sep = items.findIndex((i) => i.kind === vscode.QuickPickItemKind.Separator);
     assert.ok(sep > 0, 'a separator after the tools');
     assert.deepEqual(
-      items.slice(sep + 1).map((i) => i.label),
-      ['$(terminal) Copy resume command', '$(copy) Copy log path', '$(folder-opened) Reveal log in file explorer'],
+      items.slice(sep + 1).map((i) => (i.kind === vscode.QuickPickItemKind.Separator ? '---' : i.label)),
+      ['$(repo-forked) Fork Session', '---', '$(terminal) Copy resume command', '$(copy) Copy log path', '$(folder-opened) Reveal log in file explorer'],
     );
     const resumeLine = copied.pop();
     assert.match(resumeLine, /^cd ".+" && claude --resume copy-0001$/);
@@ -1389,7 +1419,8 @@ test('Copy Log Path, Reveal Log and Copy Resume Command, from the sidebar and fr
     assert.deepEqual(state.terminals, [], 'nothing was continued');
     await menuOf('claude:copy-0001', '$(copy) Copy log path');
     assert.equal(copied.pop(), claudeLog);
-    await menuOf(copilot.id, '$(folder-opened) Reveal log in file explorer');
+    items = await menuOf(copilot.id, '$(folder-opened) Reveal log in file explorer');
+    assert.ok(!items.some((i) => /Fork/.test(i.label)), 'a Copilot CLI session offers no fork');
     assert.match(revealed.pop(), /session-state[\\/].+\.jsonl$/);
     items = await menuOf(chat.id);
     assert.deepEqual(
@@ -1460,7 +1491,7 @@ test('Copilot CLI and VS Code Chat sessions: source chips, filters, search, tran
       terminals: [],
       infos: [],
     };
-    const { posted, send, last } = await activateWithSidebar(state);
+    const { vscode, posted, send, last } = await activateWithSidebar(state);
     let msg = last('state');
     const cards = msg.groups.flatMap((g) => g.sessions);
     const bySource = (src) => cards.filter((c) => c.source === src);
@@ -1589,7 +1620,69 @@ test('Copilot CLI and VS Code Chat sessions: source chips, filters, search, tran
     assert.equal(chatOpens[0], 'new');
     assert.equal(chatOpens[1].mode, 'agent');
     assert.equal(chatOpens[1].isPartialQuery, true);
+    assert.match(state.infos.pop(), /^The handoff is in a new chat's message box\. The session ran in .*site, which isn't open in this window/);
+    assert.match(chatOpens[1].query, /That session ran in .*site, and file names below/);
     assert.match(chatOpens[1].query, /^I'm continuing work from an earlier VS Code Chat session \("Chat session overview"\)/);
+
+    // SA-719: a typed message left unsent keeps its transcript open (closeTranscriptOnResume is on, its default) with
+    // the text: the page keeps it on `sendFailed`. From each tool's session, by each way the message box sends.
+    const sentFrom = async (sessionKey, message) => {
+      await state.commands['claudeSessions.openTranscript']({ sessionKey });
+      const panel = state.panels[0];
+      const close = panel.dispose;
+      let closed = false;
+      panel.dispose = () => (closed = true);
+      state.panelPosts.length = 0;
+      state.infos.length = 0;
+      state.errors.length = 0;
+      chatOpens.length = 0;
+      try {
+        await panel.onMessage(message);
+      } finally {
+        panel.dispose = close;
+      }
+      return { closed, answers: state.panelPosts.map((m) => m.type).filter((x) => x === 'sent' || x === 'sendFailed') };
+    };
+    const keys = [`claude:${shared}`, `copilot-cli:${shared}`, chat.id];
+    const toChat = { command: 'send', text: 'Carry on there', target: 'vscode-chat' };
+    const kept = { closed: false, answers: ['sendFailed'] };
+    for (const key of keys) {
+      for (const how of [{ mode: 'same' }, { mode: 'handoff' }, { mode: 'handoff', pickModel: true }]) {
+        assert.deepEqual(await sentFrom(key, { ...toChat, ...how }), kept, `${key} ${JSON.stringify(how)}`);
+        assert.equal(chatOpens[1].isPartialQuery, true);
+        assert.match(chatOpens[1].query, /Carry on there$/);
+        assert.match(state.infos.join('\n'), /^Your message was not sent\. It is in a new chat's message box, and still in the transcript's too\. /);
+      }
+      // A handoff with no typed message: the tab closes, as before.
+      if (key === chat.id) {
+        assert.deepEqual(await sentFrom(key, { command: 'continueInNewSession' }), { closed: true, answers: [] });
+        assert.match(state.infos.join('\n'), /^The handoff is in a new chat's message box\. The session ran/);
+      }
+    }
+    // With its folder open here, the message is sent and the tab closes.
+    vscode.workspace.workspaceFolders = [{ name: 'site', uri: vscode.Uri.file(site) }];
+    assert.deepEqual(await sentFrom(chat.id, { ...toChat, mode: 'handoff' }), { closed: true, answers: [] });
+    assert.equal(chatOpens[1].isPartialQuery, false);
+    assert.deepEqual(state.infos, []);
+    // A chat command that fails, whether the message was to be sent or not: an error, no notice, and the tab stays.
+    for (const command of ['newChat', 'open']) {
+      const id = `workbench.action.chat.${command}`;
+      const works = state.commands[id];
+      state.commands[id] = async () => {
+        throw new Error('no chat here');
+      };
+      for (const folder of [site, repo]) {
+        vscode.workspace.workspaceFolders = [{ name: 'open', uri: vscode.Uri.file(folder) }];
+        assert.deepEqual(await sentFrom(chat.id, { ...toChat, mode: 'handoff' }), kept, `${command} in ${folder}`);
+        assert.deepEqual(state.errors.splice(0), ['Could not open a VS Code chat: no chat here']);
+        assert.deepEqual(state.infos, []);
+      }
+      assert.deepEqual(await sentFrom(chat.id, { command: 'continueInNewSession' }), { closed: false, answers: [] });
+      assert.deepEqual(state.errors.splice(0), ['Could not open a VS Code chat: no chat here']);
+      state.commands[id] = works;
+    }
+    vscode.workspace.workspaceFolders = undefined;
+    chatOpens.length = 0;
 
     // Into another tool: pick Claude Code for the Copilot session; the earlier replies are Copilot's, not "yours".
     state.pick = (items) => items.find((i) => i.value === 'claude') ?? items[0];
@@ -1644,6 +1737,38 @@ test('Copilot CLI and VS Code Chat sessions: source chips, filters, search, tran
     assert.deepEqual(overviewState().shownSources, ['claude', 'vscode-chat']);
     overview.onMessage({ type: 'setFilters', range: 0, scope: 'all', sources: ['claude', 'copilot-cli'] });
     assert.deepEqual(overviewState().shownSources, ['claude', 'copilot-cli'], 'a source turned off is not counted');
+
+    // A picked project with nothing from the sources shown stays picked, and shows again with its source (SA-776).
+    const every = ['claude', 'copilot-cli', 'vscode-chat'];
+    overview.onMessage({ type: 'setFilters', range: 0, scope: 'all', sources: every });
+    const twoPicks = [keyOf(/^repo$/), keyOf(/^site$/)];
+    const pickedKeys = () => overviewState().picked.map((p) => p.key);
+    overview.onMessage({ type: 'setFilters', range: 0, scope: 'pick', projects: twoPicks, sources: ['claude'] });
+    assert.deepEqual(pickedKeys(), twoPicks);
+    assert.deepEqual(overviewState().picked.map((p) => p.name), ['repo', 'site'], 'named for its pill, though the sources shown have no such project');
+    assert.deepEqual(overviewState().overview.filter, [twoPicks[0]]);
+    // With nothing at all to show, the page is empty rather than showing projects nobody picked.
+    overview.onMessage({ type: 'setFilters', range: 0, scope: 'pick', projects: twoPicks, sources: ['copilot-cli'] });
+    assert.equal(overviewState().scope, 'pick');
+    assert.deepEqual(pickedKeys(), twoPicks);
+    assert.equal(overviewState().overview.totals.sessions, 0);
+    overview.onMessage({ type: 'setFilters', range: 0, scope: 'pick', projects: twoPicks, sources: every });
+    assert.deepEqual(overviewState().overview.filter, twoPicks);
+
+    // Only one source is left and it is turned off: its chip still shows, or nothing could turn it on again. The
+    // project that went with its source is no longer picked.
+    overview.onMessage({ type: 'setFilters', range: 0, scope: 'pick', projects: twoPicks, sources: ['copilot-cli'] });
+    fs.rmSync(copilotDir, { recursive: true, force: true });
+    fs.rmSync(userDir, { recursive: true, force: true });
+    await state.commands['claudeSessions.refresh']();
+    assert.deepEqual(overviewState().sources.map((x) => [x.id, x.on]), [['claude', false]]);
+    assert.deepEqual(pickedKeys(), [twoPicks[0]]);
+    assert.equal(overviewState().overview.totals.sessions, 0);
+    overview.onMessage({ type: 'setFilters', range: 0, scope: 'pick', projects: twoPicks, sources: every });
+    assert.deepEqual(overviewState().sources, [], 'one source, shown: no choice to offer');
+    assert.equal(overviewState().overview.totals.sessions, 1);
+    overview.onMessage({ type: 'setFilters', range: 0, scope: 'pick', projects: [twoPicks[1]], sources: every });
+    assert.equal(overviewState().scope, 'all', 'every picked project is gone');
     assert.deepEqual(state.errors, []);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });

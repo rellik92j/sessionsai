@@ -5,7 +5,8 @@
 // It also reports the `claudeSessions.*` user settings as VS Code sees them: a `settings` line when it starts and
 // another each time they change, with each setting's user (global) value. A scenario that edits settings.json waits
 // for that line rather than for a fixed time, since the extensions read the same configuration. A change to
-// `workbench.editorAssociations` is reported the same way, as an `editor-associations` line.
+// `workbench.editorAssociations` is reported the same way, as an `editor-associations` line, and the terminal's
+// environment setting (`terminal.integrated.env.<os>`), at the start and on each change, as a `terminal-env` line.
 
 const { appendFileSync } = require('node:fs');
 const vscode = require('vscode');
@@ -37,6 +38,18 @@ function userSettings() {
   return values;
 }
 
+/** Each `terminal.integrated.env.<os>` the user settings set, by its whole name. */
+function terminalEnv() {
+  const values = {};
+  for (const name of ['windows', 'osx', 'linux'].map((os) => `terminal.integrated.env.${os}`)) {
+    const value = vscode.workspace.getConfiguration().inspect(name)?.globalValue;
+    if (value !== undefined) {
+      values[name] = value;
+    }
+  }
+  return values;
+}
+
 function activate(context) {
   context.subscriptions.push(
     vscode.commands.registerCommand('claude-vscode.editor.open', (sessionId, prompt) => {
@@ -50,9 +63,13 @@ function activate(context) {
       if (e.affectsConfiguration('workbench.editorAssociations')) {
         record({ event: 'editor-associations', values: vscode.workspace.getConfiguration('workbench').inspect('editorAssociations')?.globalValue ?? {} });
       }
+      if (e.affectsConfiguration('terminal.integrated.env')) {
+        record({ event: 'terminal-env', values: terminalEnv() });
+      }
     }),
   );
   record({ event: 'settings', values: userSettings() });
+  record({ event: 'terminal-env', values: terminalEnv() });
 }
 
 module.exports = { activate };

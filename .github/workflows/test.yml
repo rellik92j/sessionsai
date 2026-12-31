@@ -40,8 +40,9 @@ jobs:
       - run: npm ci
 
       # `npm test` with coverage on, so the suite runs once: compiles, bundles dist/extension.js, then runs
-      # test/*.test.js (including activation*.test.js against the bundle). realData.test.js skips itself here: the
-      # runner has no ~/.claude/projects. It fails exactly when a test fails; there is no coverage threshold.
+      # test/*.test.js (including activation*.test.js against the bundle). realData.test.js is skipped: it reads the
+      # user's own logs, and only runs with `npm run test:real-logs`. The step fails exactly when a test fails; there is
+      # no coverage threshold.
       # The figures go to coverage/ (settings in scripts/coverage.config.js).
       - name: Run the tests with coverage
         id: tests

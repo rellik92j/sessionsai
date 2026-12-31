@@ -10,10 +10,10 @@
 // cleanup, and the stand-in's events, in .e2e-out/.
 // E2E_KEEP=1 keeps the sandbox folder (logs, settings, events) and prints where it is.
 
-import { existsSync, readdirSync, writeFileSync } from 'node:fs';
+import { existsSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { OUT, events, failureReporter, hideSandbox, killApp, launch, makeSandbox, realProfileCheck, recordToasts, removeSandbox, resetOut, resetWorkbench, seededFiles, sessionIdFor, within } from './harness.mjs';
+import { OUT, closeApp, events, failureReporter, hideSandbox, launch, makeSandbox, realProfileCheck, recordToasts, removeSandbox, resetOut, resetWorkbench, seededFiles, sessionIdFor, versionRefusal, within } from './harness.mjs';
 
 const SCENARIO_TIMEOUT_MS = 90_000;
 const RESET_TIMEOUT_MS = 20_000;
@@ -62,6 +62,8 @@ async function loadAreas() {
 }
 
 const args = parseArgs(process.argv.slice(2));
+const refusal = versionRefusal(process.env.E2E_VSCODE_VERSION || 'stable');
+if (refusal) fail(refusal);
 const allAreas = await loadAreas();
 const known = allAreas.map((a) => a.name);
 const unknown = args.area.filter((a) => !known.includes(a));
@@ -137,9 +139,7 @@ async function openWindow() {
 
 /** Closes a window, by force when it has not closed in 20 s, and checks what it left on the user's real profile. */
 async function closeWindow({ app, checkRealProfile }) {
-  const closed = app.close().catch(() => undefined);
-  const timedOut = await Promise.race([closed.then(() => false), new Promise((r) => setTimeout(() => r(true), 20_000))]);
-  if (timedOut) killApp(app);
+  await closeApp(app);
   const { error, note } = checkRealProfile();
   profileChecks.push(error);
   if (note) console.log(`     note: ${note}`);
@@ -171,6 +171,8 @@ try {
       await within(SCENARIO_TIMEOUT_MS, 'scenario', async () => {
         // Each scenario starts on an empty editor area, whatever the one before left open (see resetWorkbench).
         await within(RESET_TIMEOUT_MS, 'the reset before the scenario', () => resetWorkbench(page));
+        // Nor does it find text the one before typed in a vault item and left there (SA-794).
+        rmSync(path.join(s.userData, 'User', 'globalStorage', 'rellik92j.sessionsai', 'vault-unsent-text'), { recursive: true, force: true, maxRetries: 5 });
         await sc.run(ctx);
       });
       results.push({ area: sc.area, name: sc.name, ok: true, ms: Date.now() - started });

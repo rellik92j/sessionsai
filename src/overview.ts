@@ -3,6 +3,7 @@
 
 import * as path from 'path';
 import { hueFor, normalizePath } from './format';
+import { countedOnce } from './repeatedRequests';
 import { SessionInfo } from './sessionParser';
 import { NO_FOLDER, sessionFolder, sessionKey } from './sources';
 import { dayKey } from './usage';
@@ -97,6 +98,28 @@ function choiceFor(p: string, lastTime: number): ProjectChoice {
   return { key: normalizePath(p), name: p ? path.basename(p) || p : NO_FOLDER, path: p, hue: hueFor(p), lastTime };
 }
 
+/** Every project of `sessions` by key, named after the folder of its most recently active session. */
+function projectChoices(sessions: readonly SessionInfo[]): Map<string, ProjectChoice> {
+  const choices = new Map<string, ProjectChoice>();
+  for (const s of sessions) {
+    const c = choiceFor(sessionPath(s), sessionTime(s));
+    const prev = choices.get(c.key);
+    if (!prev || prev.lastTime < c.lastTime) {
+      choices.set(c.key, c);
+    }
+  }
+  return choices;
+}
+
+/**
+ * The picked projects (`keys`) that still have a session in `sessions`, in the order picked. Give it every session, not
+ * only those of the sources shown: a project that has none from those is still picked, and shows again with its source.
+ */
+export function pickedProjects(sessions: readonly SessionInfo[], keys: readonly string[]): ProjectChoice[] {
+  const choices = projectChoices(sessions);
+  return keys.flatMap((k) => choices.get(k) ?? []);
+}
+
 /** Days a session did anything: days it made API requests, and the day of its last message. */
 function activeDays(s: SessionInfo): Set<string> {
   const days = new Set(Object.keys(s.usage?.daily ?? {}));
@@ -140,18 +163,23 @@ function daysBetween(from: string, to: string): string[] {
 /** Normalized folder path of a session's project, as in `ProjectChoice.key`. */
 export const projectKey = (s: SessionInfo) => normalizePath(sessionPath(s));
 
-/** `filter` holds the keys of the projects to include (possibly none); undefined includes all. */
-export function buildOverview(sessions: SessionInfo[], range: OverviewRange, now = Date.now(), filter?: string[]): Overview {
-  const choices = new Map<string, ProjectChoice>();
-  for (const s of sessions) {
-    const c = choiceFor(sessionPath(s), sessionTime(s));
-    const prev = choices.get(c.key);
-    if (!prev || prev.lastTime < c.lastTime) {
-      choices.set(c.key, c);
-    }
-  }
+/**
+ * `filter` holds the keys of the projects to include (possibly none); undefined includes all.
+ *
+ * A request that a fork's log repeats is counted once, in the original (repeatedRequests.ts), whether or not the filter
+ * lets the original through: so the projects' figures always add up to those of all of them. Only cost is shared out so.
+ * A fork is still a session with its prompts, active on the days its log has requests.
+ *
+ * `once` is `countedOnce` of a list that holds all of `sessions`. The page passes that of every session, which is kept
+ * from call to call. The figures are the same: it leaves out only other sources, which never share a request with these,
+ * and empty sessions, which have none.
+ */
+export function buildOverview(sessions: SessionInfo[], range: OverviewRange, now = Date.now(), filter?: string[], once = countedOnce(sessions)): Overview {
+  const dailyOf = (s: SessionInfo) => (once.get(s) ?? s.usage)?.daily ?? {};
+
+  const choices = projectChoices(sessions);
   if (filter) {
-    // Projects picked earlier that have since gone drop out.
+    // Projects with no session here drop out: gone, or without one from the sources shown.
     filter = filter.filter((k) => choices.has(k));
     const keep = new Set(filter);
     sessions = sessions.filter((s) => keep.has(projectKey(s)));
@@ -160,7 +188,7 @@ export function buildOverview(sessions: SessionInfo[], range: OverviewRange, now
   const allTime = { model: new Map<string, number>(), project: new Map<string, number>() };
   for (const s of sessions) {
     const key = projectKey(s);
-    for (const perModel of Object.values(s.usage?.daily ?? {})) {
+    for (const perModel of Object.values(dailyOf(s))) {
       for (const [model, c] of Object.entries(perModel)) {
         allTime.model.set(model, (allTime.model.get(model) ?? 0) + c);
         allTime.project.set(key, (allTime.project.get(key) ?? 0) + c);
@@ -209,12 +237,13 @@ export function buildOverview(sessions: SessionInfo[], range: OverviewRange, now
     sessionCount++;
     prompts += s.promptCount;
     let sCost = 0;
+    const daily = dailyOf(s);
     const key = projectKey(s);
     for (const d of inRange) {
       allDays.add(d);
       const b = buckets[bucketOf.get(d)!];
       b.ids.add(sessionKey(s));
-      for (const [model, c] of Object.entries(s.usage?.daily[d] ?? {})) {
+      for (const [model, c] of Object.entries(daily[d] ?? {})) {
         b.cost += c;
         b.byModel[model] = (b.byModel[model] ?? 0) + c;
         b.byProject[key] = (b.byProject[key] ?? 0) + c;

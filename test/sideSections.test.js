@@ -344,3 +344,47 @@ test('To-dos: two TaskCreates made at once keep distinct keys whichever result l
     assert.deepEqual(held, [expected[i].find(([k]) => k === 'task:toolu_a')[1], expected[i].find(([k]) => k === 'task:toolu_b')[1]], `held through stage ${i}`);
   }
 });
+
+// ---------- By subagents (SA-773) ----------
+
+const bySubagentsOf = (html) => /<details class="side-section" data-section="bySubagents"[\s\S]*?<\/details>/.exec(html)?.[0] ?? '';
+const cwd = path.resolve('/repo');
+const inRepo = (...p) => path.join(cwd, ...p);
+
+test('By subagents: closed, with a count of the files and commits, each under its own heading', () => {
+  const files = Array.from({ length: 300 }, (_, i) => ({ path: inRepo('src', `f${i}.ts`), logged: [inRepo('.claude', 'worktrees', 'w', 'src', `f${i}.ts`)] }));
+  const bySubagents = { files, commits: [{ hash: '1a2b3c4', branch: 'fix', subject: 'Mend <it>' }], unresolvedCommits: ['Quiet one'] };
+  const html = renderSideSections(insights({ bySubagents }), cwd);
+  const section = bySubagentsOf(html);
+  assert.match(section, /^<details class="side-section" data-section="bySubagents">/, 'closed');
+  assert.match(section, /<span>By subagents<\/span><span class="side-count">302<\/span>/);
+  assert.match(section, /id="side-bySubagents-files">Files changed<span>300<\/span>/);
+  assert.match(section, /id="side-bySubagents-commits">Commits<span>2<\/span>/);
+  assert.match(section, />Show 292 more</);
+  assert.equal((section.match(/<li hidden data-extra/g) ?? []).length, 292);
+  assert.match(section, /<span class="side-main">f0\.ts<\/span><span class="side-sub">src<\/span>/);
+  assert.match(section, /changed in a worktree/);
+  assert.match(section, /data-cmd="showCommit" data-arg="1a2b3c4"[^>]*><span class="side-main">Mend &lt;it&gt;<\/span>/);
+  assert.match(section, /Quiet one<\/span><span class="side-sub">hash not recorded/);
+  // The main thread's own lists stay without them.
+  assert.doesNotMatch(html, /data-section="(changed|commits)"/);
+});
+
+test('By subagents: nothing when there is nothing, and one group when there are only files', () => {
+  assert.equal(bySubagentsOf(renderSideSections(insights({}), cwd)), '');
+  const files = [{ path: inRepo('src', 'a.ts'), logged: [inRepo('src', 'a.ts')] }];
+  // A session that ran in a worktree itself shows the file from the project too.
+  for (const folder of [cwd, inRepo('.claude', 'worktrees', 'w')]) {
+    const section = bySubagentsOf(renderSideSections(insights({ bySubagents: { files, commits: [], unresolvedCommits: [] } }), folder));
+    assert.match(section, /<span class="side-sub">src<\/span>/, folder);
+    assert.doesNotMatch(section, />Commits<|worktree|Show \d+ more/);
+  }
+});
+
+test('MCP servers: a name a log gives is drawn as plain text, whatever is in it', () => {
+  const name = `<img src=x onerror="go()"> & 'co'`;
+  const html = renderSideSections(insights({ mcpServers: [{ name, count: 2 }] }), '');
+  const section = /<details class="side-section" data-section="mcp"[\s\S]*?<\/details>/.exec(html)?.[0] ?? '';
+  assert.match(section, /<span class="side-main">&lt;img src=x onerror=&quot;go\(\)&quot;&gt; &amp; &#39;co&#39;<\/span><span class="side-badge">×2<\/span>/);
+  assert.doesNotMatch(section, /<img/);
+});
