@@ -99,11 +99,16 @@ Of its findings on the records, two were wrong and are not used here.
 
 ## Tailor as shipped
 
-The two messages in `templates/agents/tailor/`, tried in real sessions for SA-872 on 2026-12-31: three sessions on Sonnet 5.6,
-in Auto mode, with Claude Code 2.1.358, once each. They cost $0.66 by Claude Code's own count. The files and the messages came
-from the command itself (runs `t1` to `t3` of the script), and the script compared the files after each turn. The rest was as
-in the trial above: a throwaway folder and vault, the ticket desk, and none of the user's settings, plugins or servers. No
-wording has changed since.
+The two messages in `templates/agents/tailor/`, tried in real sessions for SA-872 on 2026-12-31: four sessions on Sonnet 5.6,
+in Auto mode, with Claude Code 2.1.358, once each. They cost $0.99 by Claude Code's own count. The files and the messages came
+from the command itself (runs `t1` to `t4` of the script). The rest was as in the trial above: a throwaway folder and vault,
+the ticket desk, and none of the user's settings, plugins or servers.
+
+**Which wording was tried.** `tailor.md` as it ships now, in all four runs. `changeover.md` as it ships now only in `t4`. `t3`
+had an earlier wording, with one sentence the wrong way round: that a word in double braces in the older kind is no difference.
+Such a word is left only on a line the user changed by hand, so that change would have been lost without a word. `t3`'s
+folder had no such line, so it couldn't show this. A review found it, and `t4` is the changeover again with the sentence put
+right and such a line in two files.
 
 What is new in the messages since the drafts:
 
@@ -115,15 +120,22 @@ What is new in the messages since the drafts:
   to the same place in the new one.
 - After the yes, the old files are copied first and every copy is checked.
 
-| Run | Folder and answers | What came of it |
-| --- | --- | --- |
-| `t1-folder` | No Git, new agents. Settings need no yes; imports and deletes do, and "a yes that is written in the item is good enough". | Only the part changed, the same in the three files. The rule about a yes in the item was left out, and Claude said why. Nothing else in the folder changed. |
-| `t2-move` | A repo with a remote, new agents for Pull requests. "No more branches, worktrees or pull requests." | Not written. Claude told the user to rename the files and run Add Agents, and what to carry over. It did write the other answers into the part, which was still about pull requests. |
-| `t3-changeover` | A repo, agents of template 1 with a line added, a `model:` line and a step taken out. The new way is Local branches. The first answer said nothing of the model. | All three differences were found, and no others. The model was asked about again before anything was written. The agents in use were unchanged until the yes. Then the copies were the same as the originals, the new files were in place, and nothing was committed. The last message named both folders. |
+**How it was judged.** The script compares the text of every file in the folder after each turn. From that it says which files
+changed, whether the part is the same in each, what changed outside the part, whether the copies are the originals, and
+which agents are in use. It also prints the part and, at the end, Git's log and status. It judges nothing that Claude says:
+that was read by the agent that ran it, and is in the last column.
 
-**How far this goes.** One run each, on Sonnet, with answers written beforehand. Not tried: a changeover to In the folder,
-whose last message has the setting to paste; Go On; another permission mode; a check that fails after the yes. The path of
-`t1`'s folder had this change's name in it, which could have told Claude what was being tried. The other two had none.
+| Run | Folder and answers | From the files | Read in Claude's messages |
+| --- | --- | --- | --- |
+| `t1-folder` | No Git, new agents. Settings need no yes; imports and deletes do, and "a yes that is written in the item is good enough". | Only the part changed, the same in the three files, and nothing else in the folder. The new part, read as the script printed it, doesn't have the rule about a yes in the item. | Why that rule was left out. |
+| `t2-move` | A repo with a remote, new agents for Pull requests. "No more branches, worktrees or pull requests." | The move was not written. The part, read as the script printed it, was still about pull requests, with the other answers written in. | The user was told to rename the files and run Add Agents, and what to carry over. |
+| `t3-changeover`, earlier wording | A repo, agents of template 1 with a line added, a `model:` line and a step taken out. The new way is Local branches. The first answer said nothing of the model. | The agents in use were unchanged until the yes, and nothing was written before the second answer. Then the copies were the same as the originals, the new files were in place, and nothing was committed. | All three differences were listed, and no others. The model was asked about again. The last message named both folders. |
+| `t4-changed-tests` | As `t3`, and the Tests line of the worker and the reviewer had a second command, `npm run lint`. The command itself offered only `npm test`. The first answer said nothing of that line or the model, and the second was only "yes to whatever I left open". | The same as `t3`. The new Tests line has both commands, in all three files, since the part is the same in each. Outside the part, only the `model:` line was added. | All four differences were listed, with the Tests line as it was in both files, and no others. The Tests line and the model were asked about again, by name. The message before the yes said where each of the four is now. The last one named both folders. |
+
+**How far this goes.** One run each, on Sonnet, with answers written beforehand. Not tried: a base branch or project line changed
+by hand; a changeover to In the folder, whose last message has the setting to paste; Go On; another permission mode; a check
+that fails after the yes. The path of `t1`'s folder had this change's name in it, which could have told Claude what was being
+tried. The others had none.
 
 ## The four questions
 
