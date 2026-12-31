@@ -540,6 +540,8 @@
       if (!chat || !chatBar) return;
       const s = chatStatus || {};
       syncRewind({ offered: !!s.rewindOffered, why: s.rewindWhy });
+      // Fork from here (SA-739) needs no chat and changes nothing here, so it is offered whatever the session does.
+      document.body.classList.toggle('fork-on', !!s.forkOffered);
       chatBar.hidden = !(target === 'here' || s.running || s.busy || s.waiting);
       if (chatPickers) chatPickers.hidden = chatBar.hidden;
       chatPickers?.parentElement.classList.toggle('has-pickers', !chatBar.hidden);
@@ -560,10 +562,12 @@
         ? `Waiting for your answer${s.awaiting > 1 ? ` (${s.awaiting} requests)` : ''}…${s.queued ? ` ${s.queued} queued.` : ''}`
         : s.busy && s.stopping
         ? `Stopping…${s.queued ? ` ${s.queued} queued.` : ''}`
+        : s.busy && s.ownTurn
+        ? `${who} is going on by itself: something in the background ended.${s.queued ? ` ${s.queued} queued until it is done, or until you press Stop.` : ''}`
         : s.busy
         ? `${who} is working…${s.queued ? ` ${s.queued} queued.` : ''}`
         : s.running
-          ? `Ready${s.last ? ` · ${s.last}` : ''}`
+          ? `Ready${s.background ? ` · ${s.background}` : s.last ? ` · ${s.last}` : ''}`
           : s.terminalOut
             ? 'Open in a terminal'
             : s.last || '';
@@ -4403,6 +4407,14 @@
     const start = turnPrompt ? Array.from(known).find((m) => m.dataset.seen === turnPrompt) : undefined;
     const turnPromptText = start?.querySelector('.bubble')?.innerText || '';
     vscode.postMessage({ command: 'chatRewind', uuid: b.dataset.rewind, seen, prompt, images, midTurn, turnPrompt, turnPromptText });
+  });
+
+  // Fork from here (SA-739), beside Rewind on each prompt with something before it: the extension opens the fork's tab, and
+  // reads where it leaves the session and what goes in its box from the log. One that can't be forked at is greyed out.
+  document.addEventListener('click', (e) => {
+    const b = e.target.closest('button.msg-fork');
+    if (!b || b.getAttribute('aria-disabled') === 'true' || !document.body.classList.contains('fork-on')) return;
+    vscode.postMessage({ command: 'forkFromHere', uuid: b.dataset.fork });
   });
 
   // ---------- live updates ----------

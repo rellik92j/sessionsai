@@ -37,6 +37,12 @@
 //   "run a command"  --headless only (SA-390): asks to run COMMAND (nothing is run); then the slow reply
 //   "leave the sandbox"  --headless only (SA-743): asks to run COMMAND detached (nothing is run), which with the session's
 //                  sandbox on is a request to leave it; then the slow reply
+//   "start a build", "start a server"  --headless only: a command that goes on in the background, attached to Copilot CLI
+//                  or detached from it, with a small real process behind it, noted as `background` with its pid; then the
+//                  slow reply. It ends when <COPILOT_HOME>/e2e-finish-<session id> exists; the runtime then goes on by
+//                  itself as 1.0.123 does (a system.notification and a turn nobody typed, noted as `own-turn`), and that
+//                  turn's reply holds like an "until released" one when the file says "hold"
+//   "start a subagent"  --headless only: a background subagent that asks to run COMMAND once the reply has ended
 //   anything else  a slow reply: REPLY_LINES lines, one every LINE_MS
 //   "quick reply" as well makes the slow reply of any script send a line every QUICK_LINE_MS (SA-799)
 //
@@ -50,6 +56,7 @@
 
 import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
+import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 
 const REPLY_LINES = 12;
@@ -65,6 +72,11 @@ const RELEASE_MAX_MS = 90_000;
 const MODEL = 'copilot-stand-in';
 /** What the "run a command" script asks to run. */
 const COMMAND = 'echo "stand-in <command>" --the-end';
+/** What the "start a build" and "start a server" scripts say they run. */
+const BUILD = 'npm run e2e-build';
+const SERVER = 'npm run e2e-server';
+/** A background command's process ends by itself after this long, so a failed scenario leaves none. */
+const BACKGROUND_MAX_MS = 120_000;
 /** The "change notes" script's file, before and after. */
 const NOTES_BEFORE = 'alpha\nhelo world\nomega\n';
 const NOTES_AFTER = 'alpha\nhello world\nomega\n';
@@ -549,14 +561,20 @@ async function runtimeMain() {
   const sandbox = sessionSandbox(home);
   let aborted = false;
   let turn = null;
+  const begin = (running) => {
+    const mine = running.finally(() => {
+      if (turn === mine) turn = null;
+    });
+    turn = mine;
+  };
   const answers = new Map();
   const write = (msg) => {
     const body = JSON.stringify(msg);
     process.stdout.write(`Content-Length: ${Buffer.byteLength(body)}\r\n\r\n${body}`);
   };
-  const event = (type, data, { ephemeral = false } = {}) => {
+  const event = (type, data, { ephemeral = false, agentId } = {}) => {
     const id = randomUUID();
-    const rec = { type, data, ...(ephemeral ? { ephemeral: true } : {}), id, timestamp: new Date().toISOString(), parentId: last };
+    const rec = { type, data, ...(ephemeral ? { ephemeral: true } : {}), ...(agentId ? { agentId } : {}), id, timestamp: new Date().toISOString(), parentId: last };
     if (!ephemeral && file) {
       appendFileSync(file, JSON.stringify(rec) + '\n');
       last = id;
@@ -594,17 +612,105 @@ async function runtimeMain() {
     }
   };
   process.on('exit', letGo);
-  const ask = (kind, extra) =>
+  const ask = (kind, extra, agentId) =>
     new Promise((resolve) => {
       const requestId = randomUUID();
       answers.set(requestId, resolve);
-      note('permission-asked', { kind, requestId, session: sid });
-      event('permission.requested', { requestId, permissionRequest: { kind, ...extra } });
+      note('permission-asked', { kind, requestId, session: sid, ...(agentId ? { agentId } : {}) });
+      event('permission.requested', { requestId, permissionRequest: { kind, ...extra } }, { agentId });
     }).then((answer) => {
       const { kind: said, feedback } = answer;
-      event('permission.completed', { requestId: answer.requestId, toolCallId: extra.toolCallId, result: { kind: COMPLETED[said] ?? said, ...(feedback ? { feedback } : {}) } });
+      event('permission.completed', { requestId: answer.requestId, toolCallId: extra.toolCallId, result: { kind: COMPLETED[said] ?? said, ...(feedback ? { feedback } : {}) } }, { agentId });
       return answer;
     });
+  /** What runs or ran in the background, as `session.tasks.list` gives it, and how each is ended. */
+  const tasks = [];
+  const enders = new Map();
+  const running = () => tasks.filter((t) => t.status === 'running');
+  const tasksChanged = () => event('session.background_tasks_changed', {}, { ephemeral: true });
+  const endTask = (task, status) => {
+    if (task.status !== 'running') return false;
+    task.status = status;
+    task.completedAt = new Date().toISOString();
+    enders.get(task.id)?.(status);
+    tasksChanged();
+    return true;
+  };
+  /** An abort ends the subagents, and during a reply the attached commands as well, which then leave the list. */
+  const abortTasks = (inReply) => {
+    for (const t of running()) {
+      if (t.type === 'agent' || (inReply && t.attachmentMode === 'attached')) {
+        endTask(t, 'cancelled');
+        if (t.type === 'shell') tasks.splice(tasks.indexOf(t), 1);
+      }
+    }
+  };
+  const startCommand = (interactionId, command, detached) => {
+    const child = spawn(process.execPath, ['-e', `setTimeout(() => {}, ${BACKGROUND_MAX_MS})`], { detached, stdio: 'ignore', windowsHide: true });
+    child.unref();
+    const task = { type: 'shell', id: String(tasks.length), description: 'Runs in the background', command, status: 'running', attachmentMode: detached ? 'detached' : 'attached', executionMode: 'background', pid: child.pid, startedAt: new Date().toISOString() };
+    tasks.push(task);
+    enders.set(task.id, () => child.kill());
+    note('background', { id: task.id, pid: child.pid, command, detached, session: sid });
+    const toolCallId = `custom_call_${randomUUID().slice(0, 8)}`;
+    const args = { command, description: task.description, mode: 'async', ...(detached ? { detach: true } : {}) };
+    event('assistant.message', { messageId: randomUUID(), model: MODEL, content: '', toolRequests: [{ toolCallId, name: 'powershell', arguments: args, type: 'function' }], interactionId, turnId: '0' });
+    event('tool.execution_start', { toolCallId, toolName: 'powershell', arguments: args, turnId: '0' });
+    tasksChanged();
+    event('tool.execution_complete', { toolCallId, success: true, result: { content: `<command started in background with shellId: ${task.id}>` } });
+    const finish = path.join(home, `e2e-finish-${sid}`);
+    const timer = setInterval(() => {
+      if (task.status !== 'running') {
+        clearInterval(timer);
+      } else if (existsSync(finish)) {
+        clearInterval(timer);
+        const hold = readFileSync(finish, 'utf8').includes('hold');
+        rmSync(finish, { force: true });
+        endTask(task, 'completed');
+        if (!turn) begin(ownTurn(task, hold));
+      }
+    }, 100);
+  };
+  /** The subagent only asks once the reply has ended, so its card is one of its own. */
+  const startSubagent = (interactionId) => {
+    const id = randomUUID();
+    const toolCallId = `custom_call_${randomUUID().slice(0, 8)}`;
+    const args = { name: 'e2e-review', agent_type: 'general-purpose', description: 'Review the e2e docs', prompt: 'Review them.', mode: 'background' };
+    const task = { type: 'agent', id, toolCallId, displayName: 'General', description: args.description, status: 'running', agentType: args.agent_type, prompt: args.prompt, executionMode: 'background' };
+    tasks.push(task);
+    event('assistant.message', { messageId: randomUUID(), model: MODEL, content: '', toolRequests: [{ toolCallId, name: 'task', arguments: args, type: 'function' }], interactionId, turnId: '0' });
+    event('tool.execution_start', { toolCallId, toolName: 'task', arguments: args, turnId: '0' });
+    event('subagent.started', { toolCallId, agentName: args.agent_type, agentDisplayName: task.displayName, agentDescription: args.description, executionMode: 'background' }, { agentId: id });
+    tasksChanged();
+    event('tool.execution_complete', { toolCallId, success: true, result: { content: 'Agent started in background.' } });
+    let open;
+    enders.set(id, (status) => {
+      // As 1.0.123 closes the question of a subagent it stops: an answer that comes later finds nothing.
+      if (open && answers.delete(open.requestId)) event('permission.completed', { requestId: open.requestId, result: { kind: 'cancelled', reason: 'subagent_cancelled' } }, { agentId: id });
+      event('subagent.completed', { toolCallId, agentName: args.agent_type, ...(status === 'cancelled' ? { cancelled: true } : {}) }, { agentId: id });
+    });
+    void (async () => {
+      while (turn) await pause(50);
+      if (task.status !== 'running') return;
+      // Its brief, which is not a message of the user's.
+      event('user.message', { content: args.prompt, source: `agent-${sid}` }, { agentId: id });
+      const request = { fullCommandText: COMMAND, intention: 'Print a line', commands: [{ identifier: 'echo', readOnly: true }], possiblePaths: [], possibleUrls: [], hasWriteFileRedirection: false, canOfferSessionApproval: true, toolCallId: `sub_call_${randomUUID().slice(0, 8)}` };
+      const asked = ask('shell', request, id);
+      open = { requestId: [...answers.keys()].at(-1) };
+      const answer = await asked;
+      note('tool', { name: 'powershell', agentId: id, allowed: answer.kind === 'approve-once', answer: answer.kind, session: sid });
+      endTask(task, 'completed');
+      if (!turn && !running().length) event('session.idle', { mode: 'interactive' }, { ephemeral: true });
+    })();
+  };
+  process.on('exit', () => {
+    for (const t of running()) if (t.attachmentMode === 'attached') enders.get(t.id)?.();
+  });
+  /** The main agent is done; `session.idle` waits for what runs in the background. */
+  const goIdle = (data = {}) => {
+    event('assistant.idle', data, { ephemeral: true });
+    if (!running().length) event('session.idle', { ...data, mode: 'interactive' }, { ephemeral: true });
+  };
   /** What permission.completed says of each answer. */
   const COMPLETED = { 'approve-once': 'approved', reject: 'denied-interactively-by-user', 'user-not-available': 'denied-no-approval-rule-and-could-not-request-from-user' };
   /**
@@ -659,9 +765,38 @@ async function runtimeMain() {
   };
   const endAborted = (taken) => {
     event('abort', { reason: 'user_initiated' });
-    event('session.idle', { aborted: true, mode: 'interactive' }, { ephemeral: true });
+    // Before the message is taken no reply runs yet, so the commands go on.
+    abortTasks(taken);
+    goIdle({ aborted: true });
     note('aborted', { taken, session: sid });
   };
+
+  /** What 1.0.123 does by itself once a background command has ended while the main agent was idle. */
+  async function ownTurn(task, hold) {
+    aborted = false;
+    note('own-turn', { task: task.id, session: sid });
+    const interactionId = randomUUID();
+    event('system.notification', { content: `<system_notification>\nShell command "${task.description}" (shellId: ${task.id}) has completed successfully.\n</system_notification>`, kind: { type: 'shell_completed', shellId: task.id, exitCode: 0, description: task.description } });
+    const toolCallId = `custom_call_${randomUUID().slice(0, 8)}`;
+    event('assistant.message', { messageId: randomUUID(), content: '', toolRequests: [{ toolCallId, name: 'read_powershell', arguments: { shellId: task.id, delay: 0 }, type: 'function' }], interactionId });
+    event('tool.execution_start', { toolCallId, toolName: 'read_powershell', arguments: { shellId: task.id, delay: 0 } });
+    event('tool.execution_complete', { toolCallId, success: true, result: { content: 'done' } });
+    event('assistant.turn_start', { turnId: '0', interactionId, agentMode: 'interactive' });
+    const messageId = randomUUID();
+    event('assistant.message_start', { messageId, phase: 'final_answer' }, { ephemeral: true });
+    const text = `Stand-in: ${task.command} has ended.`;
+    event('assistant.message_delta', { messageId, deltaContent: text }, { ephemeral: true });
+    if (hold) await holdUntilReleased();
+    await pause(LINE_MS);
+    if (aborted) {
+      endAborted(true);
+      return;
+    }
+    event('assistant.message', { messageId, model: MODEL, content: text, toolRequests: [], interactionId, turnId: '0', phase: 'final_answer' });
+    event('assistant.turn_end', { turnId: '0' });
+    goIdle();
+    note('own-turn-end', { session: sid });
+  }
 
   async function runTurn(prompt) {
     const model = current?.model ?? modelOfLog();
@@ -676,7 +811,7 @@ async function runtimeMain() {
     if (REFUSED_MODELS.includes(model)) {
       event('session.error', { errorType: 'query', message: `Execution failed: Model "${model}" is not available.` });
       note('model-refused', { model, passed: flags.some((a) => a.startsWith('--model=')), session: sid });
-      event('session.idle', { mode: 'interactive' }, { ephemeral: true });
+      goIdle();
       return;
     }
     if (/\bhold\b/i.test(prompt)) {
@@ -751,6 +886,15 @@ async function runtimeMain() {
         return;
       }
     }
+    if (/\bstart a build\b/i.test(prompt)) {
+      startCommand(interactionId, BUILD, false);
+    }
+    if (/\bstart a server\b/i.test(prompt)) {
+      startCommand(interactionId, SERVER, true);
+    }
+    if (/\bstart a subagent\b/i.test(prompt)) {
+      startSubagent(interactionId);
+    }
     if (/\btodos\b/i.test(prompt)) {
       await todosScript(event, path.dirname(file), interactionId, sid);
     }
@@ -772,8 +916,7 @@ async function runtimeMain() {
     }
     event('assistant.message', { messageId: replyId, model: MODEL, providerId: 'copilot', content: text, toolRequests: [], interactionId, turnId: '0', phase: 'final_answer' });
     event('assistant.turn_end', { turnId: '0' });
-    event('assistant.idle', {}, { ephemeral: true });
-    event('session.idle', { mode: 'interactive' }, { ephemeral: true });
+    goIdle();
     note('turn-end', { how: 'completed', session: sid });
   }
 
@@ -826,20 +969,33 @@ async function runtimeMain() {
         return reply({ status: 'applied', modelId: p.modelId, modelState: { modelId: p.modelId, ...(effort ? { reasoningEffort: effort } : {}) } });
       }
       case 'session.send':
-        if (turn) {
-          return fail('A turn is already running.');
-        }
         reply({ messageId: randomUUID() });
-        turn = runTurn(String(p.prompt ?? '')).finally(() => (turn = null));
+        // One that comes during a turn waits for it, as in 1.0.123.
+        begin(Promise.resolve(turn).then(() => runTurn(String(p.prompt ?? ''))));
         return undefined;
       case 'session.abort':
+        if (!turn) {
+          event('abort', { reason: 'user_initiated' });
+          abortTasks(false);
+          goIdle({ aborted: true });
+          return reply({ success: true });
+        }
         aborted = true;
+        abortTasks(false);
         // A request still waiting ends with the turn.
         for (const [requestId, resolve] of answers) {
           answers.delete(requestId);
           resolve({ kind: 'reject', requestId });
         }
         return reply({ success: true });
+      case 'session.tasks.list':
+        return reply({ tasks });
+      case 'session.tasks.cancel': {
+        const task = tasks.find((t) => t.id === p.id);
+        const cancelled = !!task && endTask(task, 'cancelled');
+        note('task-cancelled', { id: p.id, cancelled, session: sid });
+        return reply({ cancelled });
+      }
       case 'session.permissions.handlePendingPermissionRequest': {
         const resolve = answers.get(p.requestId);
         answers.delete(p.requestId);

@@ -102,6 +102,18 @@ test('copilot usage: per-prompt cost covers the main agent only, from the prompt
   assert.equal(prompts.length, 2);
 });
 
+test('copilot usage: what Copilot CLI does by itself after a background command ends costs the prompt, but its time stops at the reply', () => {
+  const log = fs.readFileSync(path.join(__dirname, 'fixtures', 'copilot-cli-own-turn', 'events.jsonl'), 'utf8');
+  const [first, second] = parseCopilotTranscript(log).filter((e) => e.role === 'user').map((e) => e.turn);
+  close(first.cost, 180000000 / NANO_AIU_PER_USD);
+  assert.equal(first.requests, 3);
+  // From 10:00:01 to the reply's end at 10:00:09, not to the end of Copilot's own turn three minutes later.
+  assert.equal(first.durationMs, 8000);
+  // A command that ends while the reply runs is part of it: 10:05:00 to 10:05:24.
+  assert.equal(second.requests, 2);
+  assert.equal(second.durationMs, 24000);
+});
+
 test('copilot usage: a record logged twice counts once, by its accounting sequence, usage id or record id', () => {
   const rec = (id, accounting, nano) => ({
     type: 'session.usage_record',

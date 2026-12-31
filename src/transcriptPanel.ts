@@ -87,16 +87,17 @@ import {
   unsafeCopilotModel,
   unsafeShellPath,
 } from './copilotChat';
+import { COPILOT_STOP_TIP, taskNames } from './copilotBackground';
 import { COPILOT_MODELS_MAX_BYTES, COPILOT_MODELS_TIMEOUT_MS, CopilotModelCatalog, type CopilotModelList } from './copilotModels';
 import { shortModelName } from './modelNames';
-import { killedWithTree, killTurnTree, turnSpawnOptions } from './copilotProcess';
+import { killCommandTrees, killedWithTree, killTurnTree, turnSpawnOptions } from './copilotProcess';
 import { CommandsProber } from './commandProbe';
 import { AppliedDefaults, DefaultsProber, ManagedSettings } from './defaultsProbe';
 import { lastUsedEffort, lastUsedMode, lastUsedModel } from './lastUsed';
 import { e2eEnv, e2eRecord } from './e2eEnv';
 import { listMentionFiles } from './fileMentions';
 import { forkLabel, ForkLinks, forkLinks, forkOrigin, originalsOf } from './forks';
-import { findForkLog, FORK_CLEAR_NOTICE, FORK_REWIND_NOTICE, type ForkDraft, forkExtent, forkName, forkNotice, type ForkSource, forkSource, newFork, originalNow, readForkTail } from './forkStart';
+import { findForkLog, FORK_CLEAR_NOTICE, FORK_KEPT_REASON, FORK_REWIND_NOTICE, type ForkDraft, forkExtent, forkName, forkNotice, forkPick, type ForkPoint, type ForkSource, forkSource, newFork, originalNow, readForkTail } from './forkStart';
 import { escapeHtml, formatDateTime, formatTokens, formatUsd } from './format';
 import {
   renderRunMessage,
@@ -282,6 +283,8 @@ interface TranscriptTab {
    * the box if the request is dropped (none for the button).
    */
   remoteStarting?: { text?: string };
+  /** A Fork from here pressed in this tab is opening its fork (SA-739): a second press meanwhile opens no second one. */
+  forking?: boolean;
   /** A rewind is under way from this tab (SA-324): from the press until its requests are answered or it is cancelled. */
   rewinding?: boolean;
   /** The permission mode the chat runs (or will run) in: a PermissionMode for Claude Code, a CopilotMode for Copilot CLI. */
@@ -432,6 +435,10 @@ interface ForkTab {
   from: SessionInfo;
   fork: ForkDraft;
   source: ForkSource;
+  /** The message the fork starts before (SA-739), for the tab's box: held until its page has loaded, and given once. */
+  message?: ChatMessage;
+  /** How many of that message's images could not be put back. */
+  missing?: number;
   /** What the tab says of the fork, by the original as it was last read. */
   notice?: string;
   /** The original is not read again before this, however often it changes: a long log takes half a second to judge. */
@@ -553,6 +560,7 @@ const SESSION_ACTIONS = new Set([
   'chatToTerminal',
   'backToChat',
   'chatRewind',
+  'forkFromHere',
 ]);
 
 /** What a new session's tab ignores until its session has started (TranscriptTab.draft). */
@@ -573,6 +581,7 @@ const DRAFT_IGNORED = new Set([
   'chatToTerminal',
   'backToChat',
   'chatRewind',
+  'forkFromHere',
 ]);
 
 /** `/rc` while messages wait for an ended chat: Remote Control is per process, and the new one has not started yet. */
@@ -606,6 +615,8 @@ const continueNewButton = (): NoticeButton => ({
 
 /** The continueInNewSessionTarget setting: where the one-click Continue in New Session goes. */
 const continueTargetSetting = (): unknown => vscode.workspace.getConfiguration('claudeSessions').get('continueInNewSessionTarget');
+/** The Fork button on a prompt (SA-739). */
+const FORK_HERE_TITLE = 'Fork from here: go on from before this message in a new session';
 /** The title of a new session's tab until its first prompt gives it one. */
 export const NEW_SESSION_TITLE = 'New session';
 
@@ -2793,12 +2804,15 @@ export class TranscriptPanels {
    * new session's tab (openNew), nothing runs and no log is written until the first message; that starts the fork, and
    * the tab takes it (adopt). Until then the tab follows the original, as Claude Code copies what is there at that
    * moment. A session with nothing to fork yet opens no tab, and says why.
+   * `pick` (Fork from here, SA-739): the fork leaves the original at that point instead, and `message`, what was sent there,
+   * goes in the tab's box, but for `missing` of its images. Such a tab shows what comes before the point, and only its
+   * pickers follow the original.
    */
-  async openFork(session: SessionInfo): Promise<void> {
+  async openFork(session: SessionInfo, pick?: { point: ForkPoint; message: ChatMessage; missing: number }): Promise<void> {
     await this.hooks.live?.refresh();
     const key = sessionKey(session);
     const from = this.model.find(key) ?? session;
-    const fork = newFork(from.id);
+    const fork = newFork(from.id, pick?.point);
     const extent = forkExtent(fork, originalNow(from.filePath, this.atWork(from)));
     if ('refused' in extent) {
       vscode.window.showInformationMessage(extent.refused);
@@ -2811,6 +2825,7 @@ export class TranscriptPanels {
       from,
       fork,
       source: forkSource(fork, (id) => findForkLog(id, forkTab.from.filePath), () => originalNow(forkTab.from.filePath, this.atWork(forkTab.from))),
+      ...(pick ? { message: pick.message, missing: pick.missing } : {}),
     };
     tab.draft = { cwd, name, fork: forkTab };
     applyStartMode(tab, from, this.managedTier(), this.modeRecord(tab));
@@ -2825,6 +2840,34 @@ export class TranscriptPanels {
     tab.chatModel = open?.chatModel;
     tab.chatEffort = open?.chatEffort;
     await this.render(tab);
+  }
+
+  /**
+   * Fork from here (SA-739) on the message the page knows as `uuid`: a fork's tab with the conversation before it, and the
+   * message in its box. The log is read again for it, so the point, the text and the images are what is there now.
+   */
+  private async forkFromHere(tab: TranscriptTab, uuid: string): Promise<void> {
+    if (tab.forking) {
+      return;
+    }
+    tab.forking = true;
+    const session = tab.session;
+    try {
+      const raw = await fs.readFile(session.filePath);
+      const entries = parseTranscript(raw.toString('utf8'), { sessionId: session.id });
+      fixImageRanges(raw, entries);
+      const pick = forkPick(entries, uuid);
+      if ('refused' in pick) {
+        vscode.window.showInformationMessage(pick.refused);
+        return;
+      }
+      const { images, missing } = await rewoundImages(session.filePath, new Map(pick.images.map((im) => [imageId(im), im])), pick.images.map(imageId));
+      await this.openFork(session, { point: pick.point, message: { text: pick.text, ...(images.length ? { images } : {}) }, missing });
+    } catch (err) {
+      vscode.window.showErrorMessage(`The fork was not started: the session's log could not be read. ${(err as Error).message}`);
+    } finally {
+      tab.forking = false;
+    }
   }
 
   /** Whether something works on a turn of the session now: a chat in this window, or a process that doesn't say it is idle. */
@@ -3111,6 +3154,12 @@ export class TranscriptPanels {
         // once, by its number.
         for (const back of tab.run ? tab.runUnsent ?? [] : []) {
           panelPost(tab, { type: 'runMessageUnsent', ...back });
+        }
+        // The message a fork was asked for at (SA-739). The page keeps what is in its box from then on.
+        const forkTab = tab.draft?.fork;
+        if (forkTab?.message) {
+          panelPost(tab, { ...restoreMessages([forkTab.message]), focus: true });
+          forkTab.message = undefined;
         }
         // The message box's editor context chip (SA-345): a page drawn anew starts without it.
         this.postEditorContext(tab);
@@ -3469,6 +3518,12 @@ export class TranscriptPanels {
             const turnPrompt = typeof msg.turnPrompt === 'string' && msg.turnPrompt ? msg.turnPrompt : undefined;
             const midTurn = msg.midTurn === true ? { uuid: turnPrompt, text: typeof msg.turnPromptText === 'string' ? msg.turnPromptText : '' } : undefined;
             await this.chatRewind(tab, msg.uuid, typeof msg.seen === 'string' && msg.seen ? msg.seen : undefined, typeof msg.prompt === 'string' ? msg.prompt : '', msg.images, midTurn);
+          }
+          break;
+        case 'forkFromHere':
+          // Fork from here on a prompt (SA-739), by the id its Rewind button names.
+          if (isClaude(tab.session) && typeof msg.uuid === 'string' && msg.uuid) {
+            await this.forkFromHere(tab, msg.uuid);
           }
           break;
         case 'checkLimits':
@@ -3892,6 +3947,8 @@ export class TranscriptPanels {
               },
               launch: () => copilotLaunch(tab.session),
               spawn: spawnCopilot,
+              killTrees: (pids) => killCommandTrees(pids),
+              onLeftRunning: (text) => this.leftRunning(tab.session, text),
               // SA-395: one long-lived runtime process for the tab, or a process per message where it cannot be used.
               runtime: true,
             })
@@ -4478,6 +4535,8 @@ export class TranscriptPanels {
       rewindOffered: rewind.offered,
       rewindWhy: rewind.why,
       rewinding: !!tab.rewinding,
+      // Fork from here (SA-739): the original is only read, so nothing it does greys it out.
+      forkOffered: !tab.run && !tab.draft && isClaude(tab.session),
     };
   }
 
@@ -4779,6 +4838,23 @@ export class TranscriptPanels {
       }
     }
     return done;
+  }
+
+  /**
+   * A Copilot CLI chat that has ended may have left something running: the session's tabs say so, and a message does too,
+   * since the tab may be closed, or go on to the terminal (Continue in terminal), whose own notice replaces it.
+   */
+  private leftRunning(session: SessionInfo, text: string): void {
+    if (this.windowClosing) {
+      return;
+    }
+    for (const t of this.tabs()) {
+      if (!t.run && !t.disposed && sessionKey(t.session) === sessionKey(session)) {
+        t.notice = text;
+        this.postChat(t);
+      }
+    }
+    void vscode.window.showWarningMessage(`The chat with "${session.title}" has ended. ${text}`);
   }
 
   /**
@@ -5191,6 +5267,12 @@ export class TranscriptPanels {
       panelPost(run, { type: 'runMessageUnsent', ...unsent });
     }
     dropped.forEach(logChat);
+  }
+
+  /** What the session's chat has running in the background, by name; empty when nothing does (Copilot CLI only). */
+  chatBackground(session: SessionInfo): string {
+    const key = sessionKey(session);
+    return taskNames(this.tabs().flatMap((t) => (!t.run && sessionKey(t.session) === key && t.chat?.status.background) || []));
   }
 
   /** Whether a chat with the session is in the middle of a reply: a tab's, or one ended and finishing its last turn. */
@@ -5708,7 +5790,9 @@ export class TranscriptPanels {
         const began = Date.now();
         const text = raw.toString('utf8');
         const extent = fork && forkExtent(fork.fork, { text, working });
-        const read = parseTranscriptAndTasks(from, text, shownRuns?.runs, extent && 'point' in extent ? extent.point?.before : undefined);
+        // A point that was picked cuts here also when it can't be forked at any more, or the tab would show all of the original.
+        const until = fork?.fork.point?.before ?? (extent && 'point' in extent ? extent.point?.before : undefined);
+        const read = parseTranscriptAndTasks(from, text, shownRuns?.runs, until);
         entries = read.entries;
         pullRequests = read.pullRequests;
         tab.copilotRuns = read.copilotRuns;
@@ -5718,7 +5802,19 @@ export class TranscriptPanels {
           // The original's runs and shells stay with it, so none is this tab's. Nor may its text take the first message
           // out of the chat's pending part (forget).
           tab.tasks = undefined;
-          fork.notice = 'refused' in extent ? extent.refused : forkNotice({ leavesOut: extent.leavesOut, background: liveTasks(this.sessionLive(from), tasks ?? []).length > 0, loop: extent.state.loop, goal: extent.state.goal });
+          fork.notice =
+            'refused' in extent
+              ? extent.refused
+              : forkNotice({
+                  leavesOut: extent.leavesOut,
+                  background: liveTasks(this.sessionLive(from), tasks ?? []).length > 0,
+                  loop: extent.state.loop,
+                  goal: extent.state.goal,
+                  picked: !!fork.fork.point,
+                  half: extent.state.point?.half,
+                  compacted: extent.state.point?.compacted,
+                  missing: fork.missing,
+                });
           fork.readAfter = Date.now() + Math.max(FORK_READ_PAUSE_MS, FORK_READ_PAUSE_TIMES * (Date.now() - began));
         } else {
           // Not of a fork that has not started, nor of the runs a fork copied: their files and commits are the original's.
@@ -7454,11 +7550,18 @@ function renderEntry(
     // file checkpoint Code Only restores (SA-418).
     const midTurn = e.midTurn ? ` data-mid-turn="1"${e.turnPrompt ? ` data-turn-prompt="${escapeHtml(e.turnPrompt)}"` : ''}` : '';
     const rewind = e.uuid && !speakers ? `<button type="button" class="msg-rewind" data-rewind="${escapeHtml(e.uuid)}"${midTurn} title="${REWIND_TITLE}" aria-label="${REWIND_TITLE}"><i class="codicon codicon-discard"></i></button>` : '';
+    // Fork from here (SA-739), where there is something before the prompt to fork. Shown only in a session's own tab.
+    const kept = e.forkAt?.compacted;
+    const forkTitle = escapeHtml(kept ? `Fork from here: not at this message. ${FORK_KEPT_REASON}.` : FORK_HERE_TITLE);
+    const fork =
+      e.uuid && e.forkAt && !speakers
+        ? `<button type="button" class="msg-fork" data-fork="${escapeHtml(e.uuid)}"${kept ? ' aria-disabled="true"' : ''} title="${forkTitle}" aria-label="${forkTitle}"><i class="codicon codicon-repo-forked"></i></button>`
+        : '';
     // What Claude Code knows this entry by as the latest prompt seen, which a rewind names (SA-332): a command has no
     // Rewind button but still counts.
     const seen = e.seen && !speakers ? ` data-seen="${escapeHtml(e.seen)}"` : '';
     return body
-      ? `<div class="msg user" id="msg-${index}"${seen}><div class="msg-meta">${rewind}${turnChip(e.turn)}${queued}${escapeHtml(speakers?.user ?? 'You')} ${time(e.timestamp)}</div><div class="bubble">${body}</div></div>`
+      ? `<div class="msg user" id="msg-${index}"${seen}><div class="msg-meta">${rewind}${fork}${turnChip(e.turn)}${queued}${escapeHtml(speakers?.user ?? 'You')} ${time(e.timestamp)}</div><div class="bubble">${body}</div></div>`
       : '';
   }
   if (e.role === 'peer') {
@@ -7623,9 +7726,9 @@ function renderComposer(session: SessionInfo, o: HtmlOptions): string {
   const chatBar = o.chat
     ? `${todos}<div class="chat-bar" id="chat-bar" hidden>
     <span class="chat-state" id="chat-state" aria-live="polite"></span>
-    <button class="btn" id="chat-stop" title="${copilot ? 'Stop the running turn: ends its Copilot CLI process' : 'Stop the running turn'}" hidden><i class="codicon codicon-debug-stop" aria-hidden="true"></i><span>Stop</span></button>
+    <button class="btn" id="chat-stop" title="${copilot ? COPILOT_STOP_TIP : 'Stop the running turn'}" hidden><i class="codicon codicon-debug-stop" aria-hidden="true"></i><span>Stop</span></button>
     ${copilot || o.draft ? '' : '<button class="btn chat-icon-btn" id="chat-remote" aria-label="Remote Control" aria-pressed="false" hidden><i class="codicon codicon-remote" aria-hidden="true"></i></button>'}
-    <button class="btn chat-icon-btn" id="chat-end" aria-label="End chat" title="End chat: closes the ${tool} process behind it" hidden><i class="codicon codicon-close" aria-hidden="true"></i></button>
+    <button class="btn chat-icon-btn" id="chat-end" aria-label="End chat" title="End chat: closes the ${tool} process behind it${copilot ? ' and stops everything it has running in the background' : ''}" hidden><i class="codicon codicon-close" aria-hidden="true"></i></button>
   </div>${copilot ? '' : '\n  <div class="chat-remote" id="chat-remote-info" role="status" hidden></div>'}`
     : '';
   // The pickers' toolbar along the bottom of the box, left of Send; hidden with the status row, when another target is picked.

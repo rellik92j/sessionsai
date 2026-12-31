@@ -7,6 +7,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const {
+  chatBackgroundRenameMessage,
   chatReplyingRenameMessage,
   chatStepBeforeRename,
   CopilotSessionOpenError,
@@ -245,8 +246,18 @@ test('a Chat here tab: an idle chat is ended before the rename, a replying one r
   assert.equal(chatStepBeforeRename({ holds: false, replying: false }), 'none');
   assert.equal(chatStepBeforeRename({ holds: true, replying: false }), 'end');
   assert.equal(chatStepBeforeRename({ holds: true, replying: true }), 'refuse');
+  // One with something in the background is asked about, but not while it replies.
+  assert.equal(chatStepBeforeRename({ holds: true, replying: false, background: '"npm run dev"' }), 'ask');
+  assert.equal(chatStepBeforeRename({ holds: true, replying: true, background: '"npm run dev"' }), 'refuse');
+  assert.equal(chatStepBeforeRename({ holds: true, replying: false, background: '' }), 'end');
   // An ended chat still finishing its reply holds no tab but still replies.
   assert.equal(chatStepBeforeRename({ holds: false, replying: true }), 'refuse');
+});
+
+test('the question before a rename that stops background work names it', () => {
+  const text = chatBackgroundRenameMessage('Fix the parser', '"npm run dev"');
+  assert.match(text, /Renaming "Fix the parser" ends the chat/);
+  assert.match(text, /also stops what Copilot has running in the background: "npm run dev"\./);
 });
 
 test("the mid-reply refusal names the Chat here tab and the session, not Copilot CLI's /rename", () => {

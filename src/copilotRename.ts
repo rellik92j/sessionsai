@@ -4,6 +4,7 @@
 
 import { promises as fs } from 'fs';
 import * as path from 'path';
+import { endsBackgroundText } from './copilotBackground';
 
 /** Thrown when Copilot CLI has the session open: it keeps its own copy of the name and would write it back. */
 export class CopilotSessionOpenError extends Error {
@@ -17,15 +18,20 @@ export class CopilotSessionOpenError extends Error {
  * What Rename Session does about a Copilot CLI session's Chat here tab (SA-407). The tab's runtime holds the session
  * (its `inuse.<pid>.lock`) from the first message until the chat ends, so renaming it with the chat up would be refused
  * as open. An idle chat is ended first (`end`), as Continue in terminal does: the tab stays, and its next message starts
- * the chat again. A chat in the middle of a reply is left alone and the rename refused (`refuse`). `none`: no chat holds
- * the session.
+ * the chat again. One with something running in the background is asked about, since ending it stops that too (`ask`). A
+ * chat in the middle of a reply is left alone and the rename refused (`refuse`). `none`: no chat holds the session.
+ * `background`: what runs, by name.
  */
-export function chatStepBeforeRename(chat: { holds: boolean; replying: boolean }): 'none' | 'end' | 'refuse' {
+export function chatStepBeforeRename(chat: { holds: boolean; replying: boolean; background?: string }): 'none' | 'end' | 'ask' | 'refuse' {
   if (chat.replying) {
     return 'refuse';
   }
-  return chat.holds ? 'end' : 'none';
+  return chat.holds ? (chat.background ? 'ask' : 'end') : 'none';
 }
+
+/** What Rename Session asks before it ends a chat with something running in the background. */
+export const chatBackgroundRenameMessage = (title: string, background: string): string =>
+  `Renaming "${title}" ends the chat in its Chat here tab.${endsBackgroundText(background)}`;
 
 /** Why Rename Session refuses while Copilot replies in the session's Chat here tab. */
 export const chatReplyingRenameMessage = (title: string): string =>
