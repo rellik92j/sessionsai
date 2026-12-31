@@ -54,6 +54,7 @@ async function rows(ctx, title) {
 }
 const WAY = 'how work is done';
 const LIVE = 'changes outside the folder';
+const COMMANDS = 'commands to ask about';
 /** Checks that `first` is the first row of the picker titled `title`, and takes it with Enter. */
 async function takeFirst(ctx, title, first) {
   const all = await rows(ctx, title);
@@ -213,6 +214,7 @@ export default {
           await pickFolder(ctx, repo);
           await takeFirst(ctx, WAY, 'Local branches');
           await takeFirst(ctx, LIVE, 'Ask before each change');
+          await (await box(ctx, COMMANDS)).press('Enter');
           await (await box(ctx, 'base branch')).press('Enter');
           await (await box(ctx, 'test command')).press('Enter');
           const ask = await modal(ctx, 'Add agents for DEMO to');
@@ -222,10 +224,10 @@ export default {
           }
           assert(!agentFiles(repo).length, 'something was written before Add');
           await button(ask, 'Add').click();
-          // Nothing to merge on GitHub without a remote.
-          const offer = await modal(ctx, 'Also have Claude Code ask before a release or publish?');
+          // Nothing to merge on GitHub without a remote: the merge is Git's.
+          const offer = await rulesOffer(ctx);
           const rules = await offer.innerText();
-          assert(!rules.includes('gh pr merge') && rules.includes('Bash(npm publish *)'), `the offer is ${rules}`);
+          assert(!rules.includes('gh pr merge') && rules.includes('Bash(git merge *)') && rules.includes('Bash(npm publish *)') && !rules.includes('(*'), `the offer is ${rules}`);
           await button(offer, 'Not Now').click();
           await waitFor('the files to be told', async () => (await toastText(ctx)).includes('Added worker.md, reviewer.md and orchestrator.md'), 10_000);
           assert(JSON.stringify(agentFiles(repo)) === JSON.stringify(FILES), `the repo has ${agentFiles(repo)}`);
@@ -234,6 +236,73 @@ export default {
             assert(role.includes('**Local branches.**') && role.includes("**A change waits for the user's yes.**"), `${f} has another text`);
           }
         });
+      },
+    },
+    {
+      name: 'vault-agents-live-rules',
+      prompt: 'E2E vault agents live rules',
+      async run(ctx) {
+        await withRepo(
+          ctx,
+          async ({ repo }) => {
+            const asks = () => JSON.stringify(JSON.parse(readFileSync(settingsFile(repo), 'utf8')).permissions.ask);
+            const both = (...patterns) => patterns.flatMap((p) => [`Bash(${p})`, `PowerShell(${p})`]);
+            const start = async (live) => {
+              await runCommand(ctx, COMMAND);
+              await pickFolder(ctx, repo);
+              await takeFirst(ctx, WAY, 'In the folder');
+              await take(ctx, LIVE, live);
+            };
+            await start('Ask before each change');
+            // What can't be a rule keeps the box open and says why.
+            const commands = await box(ctx, COMMANDS);
+            const said = widget(ctx).locator('.quick-input-message');
+            assert((await said.innerText()).includes('psql alone asks before every read as well'), `the box says ${await said.innerText()}`);
+            await commands.fill('demodesk set, git');
+            await waitFor('it to refuse git alone', async () => (await said.innerText()).includes('git alone would ask about almost everything'), 5_000);
+            await commands.press('Enter');
+            await new Promise((r) => setTimeout(r, 500));
+            assert((await widget(ctx).locator('.quick-input-title').first().innerText()).includes(COMMANDS), 'it went on with a command that was refused');
+            await commands.fill('demodesk set, demosql');
+            await waitFor('the refusal to go', async () => !(await said.innerText()).includes('git alone'), 5_000);
+            await commands.press('Enter');
+            await (await box(ctx, 'checks')).press('Enter');
+            await button(await modal(ctx, 'Add agents for DEMO to'), 'Add').click();
+            const offer = await modal(ctx, 'Also have Claude Code ask before a command you named?');
+            const text = await offer.innerText();
+            const rules = both('*demodesk* set *', '*demodesk* set', '*demosql*');
+            for (const part of [...rules, 'You named demosql without the part that makes a change', "No rule sees what a command doesn't say"]) assert(text.includes(part), `the offer has no "${part}": ${text}`);
+            assert(!existsSync(settingsFile(repo)), 'the rules were written before Add Rules');
+            await button(offer, 'Add Rules').click();
+            await waitFor('the rules to be told', async () => (await toastText(ctx)).includes('Added 6 rules to'), 10_000);
+            assert(asks() === JSON.stringify(rules), `the settings file asks for ${asks()}`);
+
+            // With the agents there, another command can be named. Only its rules are new.
+            await runCommand(ctx, COMMAND);
+            await pickFolder(ctx, repo);
+            const more = await box(ctx, COMMANDS);
+            await more.fill('demodesk purge');
+            await more.press('Enter');
+            const again = await modal(ctx, 'Nothing was added: the agents are there already.');
+            assert(!(await again.innerText()).includes('demosql'), await again.innerText());
+            await button(again, 'Add Rules').click();
+            rules.push(...both('*demodesk* purge *', '*demodesk* purge'));
+            await waitFor('the new rules', () => asks() === JSON.stringify(rules), 10_000);
+
+            // The other choice has no box, the first time or with the agents there, and no rules.
+            for (const part of ['agents', 'settings.json']) rmSync(path.join(repo, '.claude', part), { recursive: true });
+            await start("Leave it to Claude Code's permission mode");
+            await (await box(ctx, 'checks')).press('Enter');
+            await button(await modal(ctx, 'Add agents for DEMO to'), 'Add').click();
+            await waitFor('the files', () => agentFiles(repo).length === 3, 10_000);
+            await runCommand(ctx, COMMAND);
+            await pickFolder(ctx, repo);
+            await waitFor('it to say that all three are there', async () => (await toastText(ctx)).includes('so nothing was added'), 10_000);
+            assert(!(await widget(ctx).isVisible()) && !(await ctx.page.locator('.monaco-dialog-box').count()), 'it asked for commands, or offered rules');
+            assert(!existsSync(settingsFile(repo)), 'rules were written for the other choice');
+          },
+          { plain: true },
+        );
       },
     },
     {
@@ -252,6 +321,7 @@ export default {
             await button(refused, 'Choose Another Way').click();
             await takeFirst(ctx, WAY, 'In the folder');
             await takeFirst(ctx, LIVE, 'Ask before each change');
+            await (await box(ctx, COMMANDS)).press('Enter');
             await (await box(ctx, 'checks')).press('Enter');
             const ask = await modal(ctx, 'Add agents for DEMO to');
             const text = await ask.innerText();
@@ -345,6 +415,14 @@ export default {
           await takeFirst(ctx, WAY, 'Local branches');
           await (await box(ctx, LIVE)).press('Escape');
           await nothing('the live systems');
+          await runCommand(ctx, COMMAND);
+          await pickFolder(ctx, repo);
+          await takeFirst(ctx, WAY, 'Local branches');
+          await takeFirst(ctx, LIVE, 'Ask before each change');
+          const commands = await box(ctx, COMMANDS);
+          await commands.fill('psql');
+          await commands.press('Escape');
+          await nothing('the commands');
           await runCommand(ctx, COMMAND);
           await pickFolder(ctx, repo);
           await take(ctx, WAY, 'Pull requests');

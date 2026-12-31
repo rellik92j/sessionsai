@@ -7,7 +7,8 @@ const fs = require('node:fs');
 const fsp = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
-const { addRules, githubCommands, publishCommands, ruleOffer, rulesFor, rulesJson, withRules } = require('../out/vaultAgentRules');
+const { addRules, commandsProblem, githubCommands, namedRules, publishCommands, ruleOffer, rulesFor, rulesJson, typedCommands, withRules } = require('../out/vaultAgentRules');
+const { carriedSettings } = require('../out/workerSettings');
 
 const TEMP = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'sessionsai-vault-agent-rules-')));
 process.env.GIT_CONFIG_NOSYSTEM = '1';
@@ -92,6 +93,67 @@ test('a rule that is there in either settings file, also written with :*, is not
   assert.deepEqual(await missing(undefined, ask(...BASE)), []);
   // An allow rule is no ask rule, and a file that isn't JSON has none.
   assert.deepEqual(await missing(JSON.stringify({ permissions: { allow: BASE } }), '// a comment'), BASE);
+});
+
+test('a merge with Git is asked about only for Local branches, with a remote or without one', async () => {
+  const repo = repoWith();
+  const offer = (way, place) => ruleOffer({ ...at(repo), ...place }, saved, { way });
+  const merge = rulesFor('git merge');
+  assert.deepEqual(merge, ['Bash(git merge *)', 'PowerShell(git merge *)']);
+  for (const [remote, rest] of [[true, BASE], [false, BASE.slice(2)]]) {
+    const local = await offer('local-branches', { remote });
+    assert.deepEqual([local.missing, local.merges], [[...merge, ...rest], true]);
+    for (const way of ['pull-requests', 'in-the-folder', undefined]) {
+      const other = await offer(way, { remote });
+      assert.deepEqual([other.missing, other.merges], [rest, remote], way);
+    }
+  }
+});
+
+// ------------------------------------------------------------------ the commands the user names (SA-866)
+
+test('what was typed as commands, and their rules: the name anywhere, and the subcommand as a word of its own', () => {
+  assert.deepEqual(typedCommands('  kubectl   apply ,psql,, aws s3 rm,psql , '), ['kubectl apply', 'psql', 'aws s3 rm']);
+  assert.deepEqual(typedCommands('  , '), []);
+  assert.deepEqual(namedRules('psql'), ['Bash(*psql*)', 'PowerShell(*psql*)']);
+  assert.deepEqual(namedRules('kubectl apply'), ['Bash(*kubectl* apply *)', 'PowerShell(*kubectl* apply *)', 'Bash(*kubectl* apply)', 'PowerShell(*kubectl* apply)']);
+  assert.deepEqual(namedRules('aws s3 rm').slice(0, 1), ['Bash(*aws* s3 rm *)']);
+});
+
+test('what can not be a rule, or would ask about almost everything, is refused, naming it', () => {
+  for (const fine of ['', ' , ', 'psql', 'kubectl apply, psql', 'npm run db:migrate', 'git push', 'node tools/desk.mjs', 'az vm delete', 'Remove-ADUser', 'terraform apply -auto-approve', 'bash -c', 'wörk set']) assert.equal(commandsProblem(fine), undefined, fine);
+  for (const [typed, why] of [
+    ...['(', ')', '*', '"', "'", '`', '|', '&', ';', '$', '<', '\\', '=', '@', '\u0000'].map((c) => [`psql, desk de${c}lete`, `Leave out the ${c} in desk de${c}lete.`]),
+    ['./desk delete', 'Give ./desk without its folder.'],
+    ['C:/tools/desk delete', 'Give C:/tools/desk without its folder.'],
+    ['-n prod', "-n prod doesn't start with a command's name."],
+    ...['node', 'Python', 'bash', 'git', 'npm', 'cmd.exe'].map((c) => [`kubectl apply, ${c}`, `${c} alone would ask about almost everything.`]),
+    ['gh', 'gh alone is inside many other words'],
+  ]) {
+    assert.ok(commandsProblem(typed)?.startsWith(why), `${typed}: ${commandsProblem(typed)}`);
+  }
+});
+
+test('the rules for named commands: after the others, only what is missing, nothing else in the file changed, and a worker gets them', async () => {
+  const text = '{\r\n    "model": "opus",\r\n    "permissions": {\r\n        "allow": ["Read"],\r\n        "ask": [\r\n            "Bash(*psql*)"\r\n        ]\r\n    }\r\n}\r\n';
+  const repo = repoWith(undefined, { [SETTINGS]: text, '.claude/settings.local.json': JSON.stringify({ permissions: { ask: BASE } }) });
+  const named = ['kubectl apply', 'psql'];
+  const wanted = [...namedRules('kubectl apply'), 'PowerShell(*psql*)'];
+  const offer = await ruleOffer(at(repo), saved, { named });
+  assert.deepEqual([offer.missing, offer.named, offer.wanted], [wanted, named, BASE.length + 6]);
+  assert.deepEqual(await addRules(offer.file, offer.missing, saved), { added: wanted });
+  const after = fs.readFileSync(offer.file, 'utf8');
+  assert.equal(after, text.replace('"Bash(*psql*)"', ['Bash(*psql*)', ...wanted].map((r) => JSON.stringify(r)).join(',\r\n            ')));
+  assert.deepEqual((await ruleOffer(at(repo), saved, { named })).missing, []);
+  // A worker in a worktree is given them, trusted or not (docs/dev/vault-ask-rules.md says that they then ask).
+  const passed = carriedSettings({ shared: JSON.parse(after), trusted: false, localIsOwn: false, terminal: false, home: TEMP, worktree: [] });
+  assert.deepEqual(passed.settings.permissions.ask, ['Bash(*psql*)', ...wanted]);
+
+  // Without Git and with nothing that publishes, they are all there is.
+  const plain = path.join(TEMP, `r${++made}`);
+  fs.mkdirSync(plain);
+  const only = await ruleOffer({ repo: plain, git: 'none', remote: false }, saved, { way: 'in-the-folder', named: ['psql'] });
+  assert.deepEqual([only.missing, only.publishes, only.merges], [namedRules('psql'), false, false]);
 });
 
 // ------------------------------------------------------------------ the edit

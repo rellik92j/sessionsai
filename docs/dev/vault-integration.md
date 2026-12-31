@@ -593,18 +593,21 @@ writes three files into a repo's `.claude/agents/`, put together from the texts 
 - **Nothing in the roles enforces "never merge without the user's yes".** The guide says so, and the command then offers the rules below.
 - **Claude Code only** (user, in chat, 2026-12-24). Copilot CLI's agents are other files, with other tool names.
 
-**Rules that ask before a merge, release or publish** are offered next (SA-600, `src/vaultAgentRules.ts`), and also when the
-agents were all there already. They go in the repo's `.claude/settings.json` (user, in chat, 2026-12-24).
+**Rules that ask before a merge, release or publish**, and before the commands the user names (SA-866), are offered next
+(SA-600, `src/vaultAgentRules.ts`), and also when the agents were all there already. They go in the repo's `.claude/settings.json` (user, in chat, 2026-12-24).
 
-- **Which commands:** merging with `gh` where there is a remote, releasing with it where there is Git, and publishing by what is at the repo's root, so that a repo gets
-  the few rules it can use and not all 28. `git push` is left out, since a worker has to push its branch.
+- **Which commands:** merging with `gh` where there is a remote, releasing with it where there is Git, `git merge` for Local branches (SA-866), and publishing by what is at the repo's root, so that a repo gets
+  the few rules it can use and not all 30. `git push` is left out, since a worker has to push its branch.
+- **The user's own commands** are asked for in a box of Add Agents' own, not in `askHow`, which Tailor's changeover asks too and
+  which offers no rules. It comes only after the ask-first choice, or when the three files that are there still have that
+  text (`howWorkIn`). Why the rules start with `*`, and what they miss, is in [`vault-ask-rules.md`](vault-ask-rules.md).
 - **The file is edited as text, by insertion only,** and the result is parsed and compared before it is written. Claude Code
   2.1.357 drops a settings file with a comment, a comma too many or nothing in it whole (`get_settings`, 2026-12-24), so such a file is
   refused, not repaired. One with a byte order mark or CRLF line ends it reads.
 - **An `ask` rule beats an `allow` rule and asks in every mode;** in `dontAsk`, and in `claude -p` with nobody to ask, it
   refuses. Run in Auto mode, `dontAsk` and `claude -p` (SA-866); in bypass mode it is from Claude Code's docs (permissions and
   permission-modes, read 2026-12-24). What gets past a rule, such as an option before the subcommand, is in
-  [`vault-ask-rules.md`](vault-ask-rules.md), with a trial of rules for the user's own commands.
+  [`vault-ask-rules.md`](vault-ask-rules.md).
 - **A worker in a worktree gets them from the main checkout's file,** committed or not, through `mergeSettings` and
   `--settings`, also when its session is continued later (SA-604).
 

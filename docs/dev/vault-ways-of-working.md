@@ -10,7 +10,8 @@ drafts here, which stay as they were tried. [`vault-integration.md`](vault-integ
 together. The questions in Add Agents are built too (SA-864), and so is the way Start a Worker starts (SA-865), with one
 more sentence for a worker with no agent. Tailor is built for agents that have the part (SA-867), and changes older ones
 over first (SA-872). Both messages have changed from the drafts here. [Tailor as shipped](#tailor-as-shipped) says how, and
-what came of trying them. The rules for live systems (SA-866) are not built yet.
+what came of trying them. The rules for live systems are built from a trial of their own (SA-866,
+[`vault-ask-rules.md`](vault-ask-rules.md)).
 
 *Add Agents* and *Start a Worker* are SessionsAI's commands of those names. *Tailor* is Tailor Agents with Claude…: a Claude Code
 session that fits the part to a folder by asking the user a few questions. The *protocol* is the vault's `PROTOCOL.md`,

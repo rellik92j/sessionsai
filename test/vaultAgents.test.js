@@ -11,9 +11,10 @@ const Module = require('module');
 require('./helpers/gitAnswers');
 const { connect } = require('./helpers/mcpClient');
 const { listAgents, parseAgentFrontmatter } = require('../out/agents');
-const { AGENT_TEMPLATES_PATH, baseProblem, checkRepo, fillIn, LIVE_CHOICES, repoDefaults, repoState, ROLES, roleTexts, WAYS, waysFor, writeRoles } = require('../out/vaultAgents');
+const { AGENT_TEMPLATES_PATH, baseProblem, checkRepo, fillIn, howWorkIn, LIVE_CHOICES, repoDefaults, repoState, ROLES, roleTexts, WAYS, waysFor, writeRoles } = require('../out/vaultAgents');
 const { AgentVaultHost, BUNDLED_HOST_PATH, BUNDLED_RULES_PATH } = require('../out/vaultHost');
 const { agentVaultEntry, SERVER_MAIN_PATH } = require('../out/vaultServer');
+const { namedRules } = require('../out/vaultAgentRules');
 const { defaultAgent } = require('../out/vaultWorker');
 
 const EXT = path.join(__dirname, '..');
@@ -604,10 +605,12 @@ test.after(() => Promise.all(hosts.map((h) => h.dispose())));
  * or undefined to leave), `ui.folders` the folder dialog, `ui.inputs` the boxes (undefined leaves one, KEEP takes what is
  * in it) and `ui.answers` the messages with buttons. `ui.rules` answers the box about the rules (SA-600), which Escape
  * leaves when it is not set. `ui.way` and `ui.live` are what the two questions about how work is done get: Pull requests
- * when not set, the first choice of the second, and null leaves one. `ui.asked` is every step, in order.
+ * when not set, the first choice of the second, and null leaves one. `ui.commands` is typed in the box about the user's own
+ * commands (SA-866), nothing when not set, and null leaves it. `ui.asked` is every step, in order.
  */
 const KEEP = Symbol('keep');
-const aboutRules = /Also have Claude Code ask before|publish can't be added\.$/;
+const COMMANDS_BOX = 'Add Agents to a Repo: commands to ask about';
+const aboutRules = /Also have Claude Code ask before|(publish|command you named) can't be added\.$/;
 function adder(ui, { vault, settings = {}, candidates = [], gh = async () => 'gh version', userAgents = NO_USER } = {}) {
   Object.assign(ui, { asked: [], tailored: [], updates: [], logs: [], copied: [], unsaved: [], settings: { 'agentVault.folder': vault, 'agentVault.giveToSessions': true, ...settings }, ...ui });
   const next = (list) => {
@@ -646,7 +649,7 @@ function adder(ui, { vault, settings = {}, candidates = [], gh = async () => 'gh
       },
       showInputBox: async (o) => {
         ui.asked.push({ box: o.title, value: o.value });
-        const v = await next(ui.inputs);
+        const v = o.title === COMMANDS_BOX ? (ui.commands === null ? undefined : (ui.commands ?? '')) : await next(ui.inputs);
         const text = v === KEEP ? o.value : v;
         if (text !== undefined) assert.equal(o.validateInput?.(text), undefined);
         return text;
@@ -769,6 +772,7 @@ test('leaving any step writes nothing and sets nothing', async () => {
     'the way of working': { picks: [theFirst, theFirst], way: null },
     'the live systems': { picks: [theFirst, theFirst], way: 'Local branches', live: null },
     'the live systems, in the folder': { picks: [theFirst, theFirst], way: 'In the folder', live: null },
+    'the commands to ask about': { picks: [theFirst, theFirst], way: 'Local branches', commands: null },
     'the checks': { picks: [theFirst, theFirst], way: 'In the folder' },
     'the base branch': { picks: [theFirst, theFirst] },
     'the test command': { picks: [theFirst, theFirst], inputs: [KEEP] },
@@ -958,7 +962,7 @@ test('the command run again while it asks something does nothing', async () => {
 
 const settingsFile = (repo) => path.join(repo, '.claude', 'settings.json');
 const offered = (ui) => ui.asked.find((a) => /Also have Claude Code ask before/.test(a.text ?? ''));
-const refusal = (ui) => ui.asked.find((a) => /publish can't be added\.$/.test(a.text ?? ''));
+const refusal = (ui) => ui.asked.find((a) => /can't be added\.$/.test(a.text ?? ''));
 const ORIGIN = ['remote', 'add', 'origin', 'https://example.com/none.git'];
 const NPM_RULES = ['gh pr merge', 'gh release create', 'npm publish'].flatMap((c) => [`Bash(${c} *)`, `PowerShell(${c} *)`]);
 /** Adds the agents to `repo`, with a remote so that every rule fits, or finds them there, up to the last message. */
@@ -1114,7 +1118,7 @@ test('each way can be chosen, with either text about live systems, asks only wha
     const gh = [];
     const files = await addIn(repo, ui, vault, { gh: async (args) => void gh.push(args) });
     assert.deepEqual(files, await roleTexts(EXT, { ...BLANKS, base: inFolder ? '' : 'main' }, how), JSON.stringify(how));
-    assert.deepEqual(steps(ui), ['folder', 'how work is done', ...(how.live ? ['changes outside the folder'] : []), ...(inFolder ? ['checks'] : ['base branch', 'test command'])]);
+    assert.deepEqual(steps(ui), ['folder', 'how work is done', ...(how.live ? ['changes outside the folder'] : []), ...(how.live === 'ask' ? ['commands to ask about'] : []), ...(inFolder ? ['checks'] : ['base branch', 'test command'])]);
     assert.deepEqual(gh, [], 'gh was asked for where no pull request can be made');
     const { detail } = confirmed(ui);
     const means = {
@@ -1126,9 +1130,11 @@ test('each way can be chosen, with either text about live systems, asks only wha
     assert.ok(detail.includes(`project APP, and ${inFolder ? 'check' : 'test'} with npm test.`), detail);
     assert.deepEqual([ASK.test(detail), AUTO.test(detail)], [how.live === 'ask', how.live === 'auto'], detail);
     if (how.way !== 'pull-requests') assert.doesNotMatch(detail, /no remote|pull request|GitHub/);
-    // Without a remote there is no pull request to merge.
-    assert.equal(offered(ui).text, 'The agents are added. Also have Claude Code ask before a release or publish?');
-    assert.doesNotMatch(offered(ui).detail, /gh pr merge/);
+    // Without a remote there is no pull request to merge. Local branches merges with Git (SA-866).
+    const local = how.way === 'local-branches';
+    assert.equal(offered(ui).text, `The agents are added. Also have Claude Code ask before a ${local ? 'merge, ' : ''}release or publish?`);
+    assert.doesNotMatch(offered(ui).detail, /gh pr merge|\(\*|\* in front/);
+    assert.deepEqual([/Bash\(git merge \*\) and PowerShell\(git merge \*\)/.test(offered(ui).detail), /git -C <folder> merge/.test(offered(ui).detail)], [local, local]);
     assert.match(offered(ui).detail, /gh release create/);
   }
   const { asked } = await (async (ui) => (await addIn(repoWith(), ui, vault), ui))({ way: 'Local branches' });
@@ -1155,6 +1161,101 @@ test('each way can be chosen, with either text about live systems, asks only wha
   assert.equal(local.asked.find((a) => /base branch/.test(a.box ?? '')).value, 'my-work');
 });
 
+test('what the agents in a folder say of how work is done: each way and choice as written, and nothing when they differ or have other words', async () => {
+  for (const how of HOWS) {
+    const dir = folder();
+    await writeRoles(dir, ROLES, await roleTexts(EXT, { ...BLANKS, base: how.way === 'in-the-folder' ? '' : 'main' }, how));
+    assert.deepEqual(await howWorkIn(dir), { way: how.way, live: how.live }, JSON.stringify(how));
+    // Tailor may wrap the lines in another way, and Git may give them CRLF.
+    const file = path.join(dir, 'worker.md');
+    const text = fs.readFileSync(file, 'utf8');
+    fs.writeFileSync(file, text.replace("for the user's yes.**", "for the\nuser's yes.**").replace(/\n/g, '\r\n'));
+    assert.deepEqual(await howWorkIn(dir), { way: how.way, live: how.live }, JSON.stringify(how));
+    fs.writeFileSync(file, agentFile('worker'));
+    assert.deepEqual(await howWorkIn(dir), { way: undefined, live: undefined });
+    fs.rmSync(file);
+    assert.deepEqual(await howWorkIn(dir), { way: undefined, live: undefined });
+  }
+  const mixed = folder();
+  const [ask, auto] = await Promise.all(['ask', 'auto'].map((live) => roleTexts(EXT, BLANKS, { way: 'local-branches', live })));
+  await writeRoles(mixed, ROLES, { ...ask, orchestrator: auto.orchestrator });
+  assert.deepEqual(await howWorkIn(mixed), { way: 'local-branches', live: undefined });
+});
+
+test('commands the user names (SA-866): asked for with ask first only, and their rules are in the same offer, written only by Add Rules', async () => {
+  const vault = await makeVault();
+  const repo = repoWith({ 'package.json': '{}' });
+  const ui = { way: 'Local branches', commands: 'kubectl  apply, psql', rules: 'Add Rules' };
+  await addIn(repo, ui, vault);
+  assert.deepEqual(steps(ui), ['folder', 'how work is done', 'changes outside the folder', 'commands to ask about', 'base branch', 'test command']);
+  const { text, detail } = offered(ui);
+  assert.equal(text, 'The agents are added. Also have Claude Code ask before a merge, release, publish or command you named?');
+  for (const part of [
+    '• Bash(git merge *) and PowerShell(git merge *)\n• Bash(gh release create *)',
+    '• Bash(*kubectl* apply *) and PowerShell(*kubectl* apply *)\n• Bash(*kubectl* apply) and PowerShell(*kubectl* apply)\n• Bash(*psql*) and PowerShell(*psql*)\n',
+    "a command that one of these matches in this repo, in every permission mode and in your own sessions too. Where it can't ask, it refuses.",
+    'only mentioned, as in a commit message. You named psql without the part that makes a change, so it asks before every command with that name in it: also one that only reads',
+    'gets past the rules with no * in front: inside sh -c "…", as git -C <folder> merge,',
+    "No rule sees what a command doesn't say: a change made by a script file, by npm run or by another program.",
+  ]) assert.ok(detail.includes(part), `the offer doesn't say ${part}: ${detail}`);
+  assert.doesNotMatch(detail, /guarantee/);
+  const rules = [...['git merge', 'gh release create', 'npm publish'].flatMap((c) => [`Bash(${c} *)`, `PowerShell(${c} *)`]), ...namedRules('kubectl apply'), ...namedRules('psql')];
+  assert.deepEqual(JSON.parse(fs.readFileSync(settingsFile(repo), 'utf8')), { permissions: { ask: rules } });
+  assert.match(told(ui), / Added 12 rules to .+settings\.json\. Start APP's/);
+
+  // The agents are there, and say to ask first: another command can be named, and only its rules are new.
+  const run = async (more) => {
+    const again = { picks: [theFirst], ...more };
+    await adder(again, { vault, candidates: [repo] }).run();
+    return again;
+  };
+  const another = await run({ commands: 'psql, desk set', rules: 'Add Rules' });
+  await said(another, /so nothing was added/);
+  assert.deepEqual(steps(another), ['folder', 'commands to ask about']);
+  assert.match(offered(another).text, /^Nothing was added: the agents are there already\. .+ or command you named\?$/);
+  assert.doesNotMatch(offered(another).detail, /You named|no \* in front|git merge|may not have every way/, 'it tells of rules that are there already');
+  rules.push(...namedRules('desk set'));
+  assert.deepEqual(JSON.parse(fs.readFileSync(settingsFile(repo), 'utf8')), { permissions: { ask: rules } });
+  const all = everything(repo);
+  const there = await run({ commands: 'psql' });
+  await said(there, /so nothing was added/);
+  assert.equal(offered(there), undefined);
+  assert.match(told(there), / The repo's settings have the rules that ask before a merge, release, publish or command you named\.$/);
+  const left = await run({ commands: null });
+  await settle(); // Leaving the box ends it, with no message.
+  assert.equal(last(left).box, COMMANDS_BOX);
+  assert.deepEqual(everything(repo), all);
+
+  // With the other choice nothing is asked for, now or when the agents are there. Nor for Pull requests.
+  for (const more of [{ way: 'Local branches', live: "Leave it to Claude Code's permission mode" }, { way: 'In the folder', live: "Leave it to Claude Code's permission mode" }, {}]) {
+    const other = repoWith();
+    const first = { ...more, commands: 'psql', rules: 'Add Rules' };
+    await addIn(other, first, vault);
+    const second = { picks: [theFirst], commands: 'psql' };
+    await adder(second, { vault, candidates: [other] }).run();
+    await said(second, /so nothing was added/);
+    for (const u of [first, second]) assert.ok(!steps(u).includes('commands to ask about'), JSON.stringify(more));
+    assert.doesNotMatch(fs.readFileSync(settingsFile(other), 'utf8'), /psql/);
+  }
+});
+
+test('commands the user names, in a folder where no other rule fits, and in a settings file that can not be changed', async () => {
+  const vault = await makeVault();
+  const dir = folder({ 'notes.md': 'v1' });
+  const ui = { way: 'In the folder', commands: 'desk set', inputs: [''], rules: 'Add Rules' };
+  await addIn(dir, ui, vault);
+  assert.equal(offered(ui).text, 'The agents are added. Also have Claude Code ask before a command you named?');
+  assert.doesNotMatch(offered(ui).detail, /publish|\bgh\b|\brepo\b|sh -c|You named/);
+  assert.deepEqual(JSON.parse(fs.readFileSync(settingsFile(dir), 'utf8')).permissions.ask, namedRules('desk set'));
+
+  const broken = folder({ '.claude/settings.json': '{ // mine\n}' });
+  const refused = { way: 'In the folder', commands: 'desk set', inputs: [''], rules: 'Copy Rules' };
+  await addIn(broken, refused, vault);
+  assert.equal(refusal(refused).text, "The agents are added. The rules that ask before a command you named can't be added.");
+  assert.deepEqual(JSON.parse(refused.copied[0]), { permissions: { ask: namedRules('desk set') } });
+  assert.equal(fs.readFileSync(settingsFile(broken), 'utf8'), '{ // mine\n}');
+});
+
 test('a folder without Git gets agents for work in it: the other ways are refused with the reason, nothing asks Git, no merge rules, and its workers are saved with no worktree', async () => {
   const vault = await makeVault();
   const dir = folder({ 'notes.md': 'v1' });
@@ -1177,7 +1278,8 @@ test('a folder without Git gets agents for work in it: the other ways are refuse
   // Again: they are there, and it doesn't claim rules that aren't.
   const again = { picks: [theFirst] };
   await adder(again, { vault, candidates: [dir] }).run();
-  assert.equal(again.asked.length, 2);
+  assert.deepEqual(steps(again), ['folder', 'commands to ask about']);
+  assert.equal(again.asked.length, 3);
   assert.match(told(again), /so nothing was added\. .+ again\.$/);
 
   // One that publishes is offered that rule, with nothing about Git. Leaving a refusal ends it.
