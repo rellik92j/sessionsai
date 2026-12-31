@@ -51,6 +51,8 @@
 // A permission request the --headless runtime sends is noted as `permission-asked`, and its answer on the `tool` note.
 // A `reject` with feedback is told as the user's and the turn goes on; one without ends the turn, as Copilot CLI
 // 1.0.123's did. A question is noted as `question-asked`, and what came back as `question-answered` (`action`, `content`).
+// Both answers' notes have `by`, who the chat says gave it (its `decisionContext`), when it says so. With the session in
+// Assisted (SA-880), a request carries a judge's yes, or its no when the message has the word "risky".
 //
 // With "until released" in the message as well, a Chat here turn's reply (the --headless runtime) holds after
 // HELD_LINES lines until <COPILOT_HOME>/e2e-release-<session id> exists or the turn is aborted, noting `reply-held` and
@@ -105,6 +107,10 @@ function formResult(action, content = {}) {
   const values = keys.map((k) => `${k}=${[content[k]].flat().join(', ')}`);
   return { content: `User responded: ${keys.length > 1 ? values.join(', ') : [content[keys[0]]].flat().join(', ')}`, detailedContent: `User responded:\n${lines.join('\n')}` };
 }
+/** What the judge says of a request in a "risky" message. */
+const JUDGE_SAYS = 'It could change <files> outside the project.';
+/** Each permission mode as the log names it. */
+const LOGGED_MODES = { manual: 'off', assisted: 'auto', 'allow-all': 'on' };
 /** What `help config` lists under `model`. */
 const HELP_MODELS = ['e2e-model-one', 'e2e-model-two', 'e2e-refused'];
 /**
@@ -473,23 +479,47 @@ process.stdin.on('end', async () => {
 });
 
 /**
- * A session's permission mode, as 1.0.123 keeps it (docs/dev/copilot-chat.md, "The session's permission mode"): a resume
+ * A session's permission mode, as 1.0.129 keeps it (docs/dev/copilot-chat.md, "The session's permission mode"): a resume
  * brings back the log's last one, and `clearResumeEscalation` puts the open session in `manual`, noted as
  * `permission-mode-cleared`, with no record in the log. While COPILOT_HOME/e2e-mode-stays.txt exists it doesn't have
- * that call.
+ * that call. `setMode` (SA-880) is noted as `permission-mode-set` and writes a change to the log; while
+ * COPILOT_HOME/e2e-assisted-refused.txt exists it refuses `assisted`, as it does for a policy.
  */
 function permissionMode(home) {
   let mode = 'manual';
   return {
     asks: () => mode !== 'allow-all',
+    /**
+     * What a request carries of the judge, for the message `text`: in `assisted` it says yes, but no when the message has
+     * the word "risky", and it doesn't look at a request to leave the sandbox. As in 1.0.129, `hostAutoApprovalAllowed`
+     * is true whatever it says.
+     */
+    judged(request, text) {
+      const verdict = (assistedApprovalAssessment, canAcceptAssistedApproval = false) => ({ assistedApprovalAssessment, approvalPolicy: { hostAutoApprovalAllowed: true, canAcceptAssistedApproval } });
+      if (mode !== 'assisted') return verdict({ status: 'not-run', reason: 'inactive' });
+      if (request.requestSandboxBypass) return verdict({ status: 'excluded', reason: 'sandbox-bypass' });
+      if (/\brisky\b/i.test(text)) return verdict({ status: 'completed', recommendation: 'requireApproval', rationale: JUDGE_SAYS });
+      return verdict({ status: 'completed', recommendation: 'approve' }, true);
+    },
     opened(log) {
       const last = log.split('\n').findLast((l) => l.includes('"type":"session.permissions_changed"'));
       const logged = last && JSON.parse(last).data.allowAllPermissionMode;
       mode = { on: 'allow-all', auto: 'assisted' }[logged] ?? 'manual';
     },
-    /** The result of a request about the mode, undefined for any other. */
-    answer(method) {
+    /** The result of a request about the mode, undefined for any other; `record` writes to the log. */
+    answer(method, p, record) {
       if (method === 'session.permissions.getMode') return { mode };
+      if (method === 'session.permissions.configure') return { success: true };
+      if (method === 'session.permissions.setMode') {
+        const refused = p.mode === 'assisted' && existsSync(path.join(home, 'e2e-assisted-refused.txt'));
+        note('permission-mode-set', { from: mode, to: p.mode, refused });
+        if (refused) return { success: false, mode };
+        if (p.mode !== mode) {
+          record('session.permissions_changed', { previousAllowAllPermissions: mode === 'allow-all', allowAllPermissions: p.mode === 'allow-all', previousAllowAllPermissionMode: LOGGED_MODES[mode], allowAllPermissionMode: LOGGED_MODES[p.mode] });
+          mode = p.mode;
+        }
+        return { success: true, mode };
+      }
       if (method !== 'session.permissions.clearResumeEscalation' || existsSync(path.join(home, 'e2e-mode-stays.txt'))) return undefined;
       note('permission-mode-cleared', { from: mode });
       mode = 'manual';
@@ -583,6 +613,8 @@ async function runtimeMain() {
   const trustedList = path.join(home, 'e2e-trusted-folders.txt');
   const listed = () => (existsSync(trustedList) ? readFileSync(trustedList, 'utf8').split('\n') : []);
   const permissions = permissionMode(home);
+  /** The message of the turn that runs, which decides what the judge says. */
+  let message = '';
   const sandbox = sessionSandbox(home);
   let aborted = false;
   let turn = null;
@@ -645,7 +677,7 @@ async function runtimeMain() {
       const requestId = randomUUID();
       answers.set(requestId, resolve);
       note('permission-asked', { kind, requestId, session: sid, ...(agentId ? { agentId } : {}) });
-      event('permission.requested', { requestId, permissionRequest: { kind, ...extra } }, { agentId });
+      event('permission.requested', { requestId, permissionRequest: { kind, ...extra }, ...permissions.judged(extra, message) }, { agentId });
     }).then((answer) => {
       const { kind: said, feedback } = answer;
       event('permission.completed', { requestId: answer.requestId, toolCallId: extra.toolCallId, result: { kind: COMPLETED[said] ?? said, ...(feedback ? { feedback } : {}) } }, { agentId });
@@ -726,7 +758,7 @@ async function runtimeMain() {
       const asked = ask('shell', request, id);
       open = { requestId: [...answers.keys()].at(-1) };
       const answer = await asked;
-      note('tool', { name: 'powershell', agentId: id, allowed: answer.kind === 'approve-once', answer: answer.kind, session: sid });
+      note('tool', { name: 'powershell', agentId: id, allowed: answer.kind === 'approve-once', answer: answer.kind, by: answer.by, session: sid });
       endTask(task, 'completed');
       if (!turn && !running().length) event('session.idle', { mode: 'interactive' }, { ephemeral: true });
     })();
@@ -761,7 +793,7 @@ async function runtimeMain() {
     } else {
       complete({ success: false, error: { message: 'Permission denied and could not request permission from user.', code: 'denied' } });
     }
-    note('tool', { name, allowed, answer: answer.kind, feedback: answer.feedback, interactive: answer.approvedInteractively, session: sid });
+    note('tool', { name, allowed, answer: answer.kind, feedback: answer.feedback, interactive: answer.approvedInteractively, by: answer.by, session: sid });
     if (aborted || (answer.kind === 'reject' && !answer.feedback)) {
       endAborted(true);
       return false;
@@ -780,13 +812,13 @@ async function runtimeMain() {
     const answered = new Promise((resolve) => forms.set(requestId, resolve));
     note('question-asked', { requestId, session: sid });
     event('elicitation.requested', { requestId, ...FORM, toolCallId }, { ephemeral: true });
-    const { action, content, byAbort } = await answered;
+    const { action, content, byAbort, by } = await answered;
     event('elicitation.completed', { requestId, action, ...(content ? { content } : {}) }, { ephemeral: true });
     if (byAbort) {
       endAborted(true);
       return false;
     }
-    note('question-answered', { action, content, session: sid });
+    note('question-answered', { action, content, by, session: sid });
     event('tool.execution_complete', { toolCallId, success: true, interactionId, turnId: '0', result: formResult(action, content) });
     return true;
   };
@@ -849,6 +881,7 @@ async function runtimeMain() {
   }
 
   async function runTurn(prompt) {
+    message = prompt;
     const model = current?.model ?? modelOfLog();
     const flags = [...pending.filter((a) => a.startsWith('--resume=')), '--output-format', 'json', '--stream', 'on', ...pending.filter((a) => !a.startsWith('--resume='))];
     note('start', { args: flags, runtime: true, model, options, sandbox: sandbox.on(), session: sid, ...mcpNote, ...(pending.newSession ? { newSession: true } : {}) });
@@ -1058,13 +1091,13 @@ async function runtimeMain() {
       case 'session.permissions.handlePendingPermissionRequest': {
         const resolve = answers.get(p.requestId);
         answers.delete(p.requestId);
-        resolve?.({ ...p.result, requestId: p.requestId });
+        resolve?.({ ...p.result, requestId: p.requestId, by: p.decisionContext?.source });
         return reply({ success: !!resolve });
       }
       case 'session.ui.handlePendingElicitation': {
         const resolve = forms.get(p.requestId);
         forms.delete(p.requestId);
-        resolve?.(p.result);
+        resolve?.({ ...p.result, by: p.decisionContext?.source });
         return reply({ success: !!resolve });
       }
       case 'session.permissions.folderTrust.isTrusted':
@@ -1093,7 +1126,7 @@ async function runtimeMain() {
         setTimeout(() => process.exit(0), 50);
         return undefined;
       default: {
-        const answer = permissions.answer(msg.method) ?? sandbox.answer(msg.method);
+        const answer = permissions.answer(msg.method, p, event) ?? sandbox.answer(msg.method);
         return answer ? reply(answer) : fail(`Unhandled method ${msg.method}`, -32601);
       }
     }

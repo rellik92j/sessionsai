@@ -134,6 +134,8 @@ const METHOD_NOT_FOUND = -32601;
 export interface RuntimeHandlers {
   /** A `session.event` notification: one session record, as events.jsonl holds it, or an ephemeral one. */
   onEvent: (sessionId: string | undefined, event: unknown) => void;
+  /** The result of a request the runtime makes of the client; undefined for one that is not offered. */
+  onRequest?: (method: string, params: unknown) => unknown;
   log: (line: string) => void;
 }
 
@@ -144,8 +146,8 @@ function obj(v: unknown): Record<string, unknown> | undefined {
 /**
  * One runtime process and the JSON-RPC conversation with it. Requests resolve with their `result` and reject with a
  * RuntimeError (the runtime's own error message, or that the process went away). Requests the runtime makes of the
- * client are answered "method not found": Chat here offers no client-side tools, file system or prompts. Every
- * `session.event` goes to onEvent; other notifications are skipped.
+ * client are answered by onRequest, or "method not found": Chat here offers no client-side tools, file system or prompts.
+ * Every `session.event` goes to onEvent; other notifications are skipped.
  */
 export class CopilotRuntime {
   private readonly reader: FrameReader;
@@ -275,6 +277,11 @@ export class CopilotRuntime {
       return;
     }
     if (method !== undefined && msg.id !== undefined && msg.id !== null) {
+      const result = this.handlers.onRequest?.(method, msg.params);
+      if (result !== undefined) {
+        this.write({ jsonrpc: '2.0', id: msg.id, result });
+        return;
+      }
       this.handlers.log(`runtime asked for ${method}; not offered`);
       this.write({ jsonrpc: '2.0', id: msg.id, error: { code: METHOD_NOT_FOUND, message: `Unhandled method ${method}` } });
       return;
@@ -337,6 +344,21 @@ export function wireAnswer(kind: unknown, answer: PermissionAnswer): Record<stri
   return { ...answer };
 }
 
+/**
+ * Who gave an answer, as Copilot CLI's `decisionContext`. It shows its judge the earlier answers, and counts one labelled
+ * as a person's as the user's own word. So `person` is only for what the user did on a card, never for an answer the chat
+ * gave by itself: those go without a label, or with the judge's when its yes was used.
+ *
+ * An Allow goes without one too: in Assisted, 1.0.129 takes a person's yes to a file edit for the same edit later as well,
+ * and runs that without asking, also when its judge says no. The user allowed it once.
+ */
+export type AnsweredBy = 'person' | 'judge';
+
+export const DECISION_CONTEXT: Record<AnsweredBy, Readonly<Record<string, string>>> = {
+  person: { source: 'human_response', outcome: 'prompted_user', surface: 'sdk', responseCapability: 'interactive' },
+  judge: { source: 'assisted_approval', outcome: 'auto_approved', surface: 'sdk' },
+};
+
 /** The files a write request changes, as far as it says. */
 export interface WriteTargets {
   /** Every path it names, `fileName` first. */
@@ -383,30 +405,62 @@ export function writeTargets(ask: PermissionAsk): WriteTargets {
 
 const isPathIn = (inFolder: (p: string) => boolean) => (p: unknown) => typeof p === 'string' && p.trim() !== '' && inFolder(p);
 
+/** Policy, or leaving the sandbox, wants a person to answer: no mode does it, nor the judge. */
+const needsPerson = (ask: PermissionAsk): boolean => ask.managedApprovalRequired === true || asksToLeave(ask);
+
+/** Whether `mode` shows a card for what it doesn't answer itself. */
+export const asksOnCard = (mode: string): boolean => mode === 'ask' || mode === 'assisted';
+
+/**
+ * Whether the yes of Copilot CLI's judge may be used for a `permission.requested`'s `data`. Only on its own word that it
+ * may, `canAcceptAssistedApproval` at exactly `true`: `hostAutoApprovalAllowed`, beside it, is true for a no as well. Never
+ * for a hook's question, where that is true too: whoever wrote the hook wants a person asked.
+ */
+export function judgeAllows(data: unknown): boolean {
+  const d = obj(data);
+  const ask = obj(d?.permissionRequest);
+  return !!ask && obj(d?.approvalPolicy)?.canAcceptAssistedApproval === true && ask.kind !== 'hook' && !needsPerson(ask);
+}
+
+/** The revision of SessionsAI's own rule for the request below; the runtime only takes an answer that names it. */
+export const PRE_CHECK_REVISION = 1;
+
+/**
+ * The answer to `hostPolicy.preCheck`, which the runtime asks before it has its judge look at a request (Assisted). Yes,
+ * so that no review is paid for, only to what Ask me approves without a card; `defer` to anything else.
+ */
+export function preCheckAnswer(params: unknown, inFolder: (p: string) => boolean): { decision: 'approve' | 'defer'; policyRevision: number } {
+  const p = obj(params);
+  const ask = obj(p?.permissionRequest);
+  const answer = ask && p?.policyRevision === PRE_CHECK_REVISION ? permissionAnswer('ask', ask, inFolder) : 'ask';
+  return { decision: answer !== 'ask' && answer.kind === 'approve-once' ? 'approve' : 'defer', policyRevision: PRE_CHECK_REVISION };
+}
+
 /**
  * The answer a mode gives a permission request. The runtime asks about every read too, even in the session's folder,
  * which prompt mode allows by rule. Read only, Allow edits and Allow all tools run tools exactly as the
  * one-process-per-message mode's flags do (copilotModeArgs); prompt mode never reaches outside the folder (no
  * --allow-all-paths), so neither do they.
  *
- *   ask    reads inside the folder; everything else is `ask`, for the user to answer on a card (SA-390)
- *   read   reads inside the folder
- *   edits  reads and file writes inside the folder (--allow-tool=write)
- *   all    those, shell commands whose paths are all inside the folder, MCP and custom tools, memory (--allow-all-tools)
+ *   ask       reads inside the folder; everything else is `ask`, for the user to answer on a card (SA-390)
+ *   assisted  the same: `ask` is then first for Copilot CLI's judge (judgeAllows), and a card when it doesn't approve
+ *   read      reads inside the folder
+ *   edits     reads and file writes inside the folder (--allow-tool=write)
+ *   all       those, shell commands whose paths are all inside the folder, MCP and custom tools, memory (--allow-all-tools)
  *
- * What those three do not allow is declined with `user-not-available`, which Copilot CLI records as
+ * What the last three do not allow is declined with `user-not-available`, which Copilot CLI records as
  * `denied-no-approval-rule-and-could-not-request-from-user` and the model carries on, as in prompt mode. URLs, hooks,
  * extensions and kinds not known here are declined in all three, as is anything policy says a person must answer, and a
  * write that names a file in a way not understood here (writeTargets): it could be one outside the folder. So is every
- * request to leave the sandbox (asksToLeave), whatever it is for and wherever its paths are. In Ask me a person answers
- * those, so they get a card. A request that names no kind is declined in every mode.
+ * request to leave the sandbox (asksToLeave), whatever it is for and wherever its paths are. In Ask me and Assisted a person
+ * answers those, so they get a card. A request that names no kind is declined in every mode.
  */
 export function permissionAnswer(mode: string, ask: PermissionAsk, inFolder: (p: string) => boolean): PermissionAnswer | 'ask' {
   const yes: PermissionAnswer = { kind: 'approve-once' };
   const no: PermissionAnswer = { kind: 'user-not-available' };
   const inside = isPathIn(inFolder);
-  const byPerson = ask.managedApprovalRequired === true || asksToLeave(ask);
-  if (mode === 'ask') {
+  const byPerson = needsPerson(ask);
+  if (asksOnCard(mode)) {
     if (typeof ask.kind !== 'string' || !ask.kind) {
       return no;
     }
@@ -448,12 +502,12 @@ export interface SessionApproval {
 }
 
 /**
- * What "Allow for this session" on an Ask me card covers (SA-390). A later request is approved without a card when it
- * could offer this itself and every one of its keys was allowed. Undefined when the card has no such button: Copilot CLI
- * does not offer it for the request (`canOfferSessionApproval`), or it is a request worth asking about each time. Those
- * are a read, a web address or an unknown kind, anything outside the session's folder, a command that writes a file by
- * redirection, reaches a web address or comes with a warning, a command or a write that does not say every path it
- * touches, and what policy or the sandbox wants a person to answer.
+ * What "Allow for this session" on a card covers (SA-390). A later request is approved without a card when it could offer
+ * this itself and every one of its keys was allowed. Undefined when the card has no such button: Copilot CLI does not
+ * offer it for the request (`canOfferSessionApproval`), or it is a request worth asking about each time. Those are a read, a web
+ * address or an unknown kind, anything outside the session's folder, a command that writes a file by redirection, reaches
+ * a web address or comes with a warning, a command or a write that does not say every path it touches, and what policy or
+ * the sandbox wants a person to answer.
  *
  * The chat keeps these itself rather than answering `approve-for-session`, so that picking another mode, or ending the
  * chat, ends them: the runtime would keep its own until it exits.

@@ -86,6 +86,7 @@ A Copilot CLI session shows the same kind of figures, in the same places: the st
 - The estimate is not your bill. Your plan's included credits aren't taken off, and neither are promotional prices or the discounts GitHub gives when you pick **Auto** or **Fusion**. It's what the requests would cost at the rates the log records.
 - **Cost breakdown** lists input, cache writes, cache reads and output. Logs from older Copilot CLI versions record only totals, so part or all of a session's cost can show as **Not split by type**, and those prompts show no cost of their own.
 - Each prompt's cost covers the main agent's requests. Subagents count in the session's total, as for Claude Code.
+- The checks that [Assisted](chat-here.md#assisted) makes use AI credits too, but Copilot CLI doesn't record them, so no figure here has them.
 - **Prompt cache** counts down Copilot's own cache, usually 30 minutes. Keep warm works only for Claude Code sessions, and the message box never suggests a handoff because a Copilot CLI session's cache has expired.
 
 A session whose log records no usage, such as one from before Copilot CLI wrote these records, shows no figures rather than $0.

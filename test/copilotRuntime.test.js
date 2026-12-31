@@ -1241,7 +1241,7 @@ test('a runtime that exits or never answers during the check sends nothing; the 
 });
 
 test('a request that comes once the turn is being stopped is rejected in every mode', async () => {
-  for (const mode of ['ask', 'read', 'edits', 'all']) {
+  for (const mode of ['ask', 'assisted', 'read', 'edits', 'all']) {
     const child = inMode('manual');
     const { chat } = makeChat(child, { mode });
     chat.send('one');

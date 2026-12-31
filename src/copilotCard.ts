@@ -96,11 +96,66 @@ function detailOf(card: CopilotCard, ask: Record<string, unknown>): string | und
   }
 }
 
-/** The request as its card shows it: by kind, or as JSON; then any warning that comes with it. */
+/** The most a card shows of what the judge, a model, wrote. */
+const MAX_JUDGE_CHARS = 400;
+
+/** Why the judge gave no verdict, by the `reason` of a `failed` assessment. */
+const JUDGE_FAILED: Record<string, string> = {
+  timeout: 'it took too long',
+  model_error: 'its model gave an error',
+  parse_error: 'its answer was unclear',
+  empty_response: 'it gave no answer',
+  context_too_large: 'the request is too long for it',
+};
+
+/** The same for a request it doesn't look at, `excluded`. */
+const JUDGE_EXCLUDED: Record<string, string> = {
+  'sandbox-bypass': 'it never does for a request to leave the sandbox',
+  'managed-approval-required': "your organization's policy wants a person to answer",
+};
+
+/**
+ * What an Assisted card says of Copilot CLI's judge, from the request's `assistedApprovalAssessment`. Copilot CLI's docs say
+ * new states and reasons can come, so one not known here is named as it is, or says only that nothing was approved. `kind`
+ * is the request's: a hook's question is asked whatever the judge says.
+ */
+export function judgeText(assessment: unknown, kind?: unknown): string {
+  const a = (assessment && typeof assessment === 'object' ? assessment : {}) as Record<string, unknown>;
+  const cut = (v: unknown): string | undefined => {
+    const text = str(v)?.replace(/\s+/g, ' ').trim();
+    return text && text.length > MAX_JUDGE_CHARS ? `${text.slice(0, MAX_JUDGE_CHARS).trimEnd()}…` : text || undefined;
+  };
+  const because = (known: Record<string, string>): string => {
+    const reason = cut(a.reason);
+    const words = reason && (Object.hasOwn(known, reason) ? known[reason] : reason);
+    return words ? ` (${words})` : '';
+  };
+  switch (a.status) {
+    case 'completed': {
+      if (a.recommendation === 'approve') {
+        return kind === 'hook' ? "Copilot's check approved this, but a hook's question is always yours to answer." : "Copilot's check approved this, but Copilot CLI doesn't let that count here.";
+      }
+      const why = cut(a.rationale);
+      return `Copilot's check didn't approve this${why ? `: ${why}` : '.'}`;
+    }
+    case 'failed': {
+      const message = cut(a.message);
+      return `Copilot's check couldn't run${because(JUDGE_FAILED)}${message ? `: ${message}` : '.'}`;
+    }
+    case 'excluded':
+      return `Copilot's check didn't look at this${because(JUDGE_EXCLUDED)}.`;
+    case 'not-run':
+      return "Copilot's check didn't look at this.";
+    default:
+      return "Copilot's check didn't approve this.";
+  }
+}
+
+/** The request as its card shows it: by kind, or as JSON; then any warning that comes with it, and what the judge said. */
 export function copilotCardDetail(card: CopilotCard, ask: Record<string, unknown>): string {
   const { toolCallId: _call, intention: _intention, canOfferSessionApproval: _offer, ...rest } = ask;
   const warning = str(ask.warning)?.trim();
   const why = str(ask.requestSandboxBypassReason)?.trim();
   const leaves = asksToLeave(ask) ? warn(`Asks to leave the sandbox. If you allow it, this can run with your full access to the computer.${why ? ` Copilot CLI's reason: ${why}` : ''}`) : '';
-  return (detailOf(card, ask) ?? json(rest)) + (warning ? warn(warning) : '') + leaves;
+  return (detailOf(card, ask) ?? json(rest)) + (warning ? warn(warning) : '') + leaves + (card.judge ? sub(card.judge) : '');
 }

@@ -99,11 +99,13 @@ const IDLE = { type: 'assistant.idle', data: {}, id: 'idle', ephemeral: true };
 
 /** A runtime child that answers every request; `replies` by method, an Error for an error. */
 function fakeRuntime(replies = {}) {
+  let mode = 'manual';
   replies = {
     connect: { ok: true, protocolVersion: 4 },
     'user.settings.get': { settings: { sandbox: { value: { enabled: false }, default: { enabled: false }, isDefault: false } } },
     'session.sandbox.getState': { config: { enabled: false } },
-    'session.permissions.getMode': { mode: 'manual' },
+    'session.permissions.getMode': () => ({ mode }),
+    'session.permissions.setMode': (p) => ((mode = p.mode), { success: true, mode }),
     'session.permissions.folderTrust.isTrusted': { trusted: false },
     'session.create': (p) => ({ sessionId: p.sessionId }),
     'session.resume': {},
@@ -130,7 +132,8 @@ function fakeRuntime(replies = {}) {
   child.kill = () => setImmediate(() => child.emit('exit', null, 'SIGTERM'));
   child.event = (event) => child.stdout.emit('data', Buffer.from(frame({ jsonrpc: '2.0', method: 'session.event', params: { event } })));
   child.of = (method) => child.requests.filter((m) => m.method === method).map((m) => m.params);
-  child.answers = () => child.of(ANSWER).map((p) => [p.requestId, p.result]);
+  /** With the label of who answered, when there is one. */
+  child.answers = () => child.of(ANSWER).map((p) => [p.requestId, p.result, ...(p.decisionContext ? [p.decisionContext] : [])]);
   return child;
 }
 
@@ -170,6 +173,8 @@ async function asking(mode, opts) {
   await settle();
   return made;
 }
+/** What only an answer the user sent on the card is labelled with, as Copilot CLI's judge counts it as their word. */
+const BY_THE_USER = { source: 'human_response', outcome: 'prompted_user', surface: 'sdk', responseCapability: 'interactive' };
 const PICKS = [{ options: [0] }, { options: [0], other: 'my own' }, { options: [1] }, { options: [], other: '3' }, { options: [], skipped: true }];
 const another = (requestId, extra = {}) => ({ type: 'elicitation.requested', id: `ev-${requestId}`, ephemeral: true, data: { ...formOf({ t: { type: 'string', title: 'T' } }), requestId, ...extra } });
 
@@ -208,7 +213,7 @@ test('a session that cannot be opened either way fails with its own error', asyn
 });
 
 test('a question waits on a card in every permission mode, and its answers go to the session', async () => {
-  for (const mode of ['ask', 'read', 'edits', 'all']) {
+  for (const mode of ['ask', 'assisted', 'read', 'edits', 'all']) {
     const { chat, child, card } = await asking(mode);
     assert.equal(chat.status.awaiting, 1, mode);
     assert.deepEqual(child.answers(), []);
@@ -221,7 +226,7 @@ test('a question waits on a card in every permission mode, and its answers go to
     assert.equal(chat.answerQuestions('form-1', PICKS), false, 'once');
     await settle();
     assert.deepEqual(child.of(ANSWER), [
-      { sessionId: 'sess-1', requestId: 'form-1', result: { action: 'accept', content: { storage: 'json', features: ['tags', 'my own'], git: false, count: 3 } } },
+      { sessionId: 'sess-1', requestId: 'form-1', result: { action: 'accept', content: { storage: 'json', features: ['tags', 'my own'], git: false, count: 3 } }, decisionContext: BY_THE_USER },
     ]);
     assert.equal(card().state, 'allowed');
     assert.deepEqual(card().skipped, ['q4']);
@@ -256,7 +261,7 @@ test('another permission mode picked while a question waits leaves it waiting, a
   child.event({ type: 'permission.requested', id: 'p', data: { requestId: 'perm', permissionRequest: { kind: 'shell', toolCallId: 'c', fullCommandText: 'echo', possiblePaths: [] } } });
   await settle();
   assert.equal(chat.status.awaiting, 2);
-  for (const mode of ['read', 'all', 'ask', 'edits']) chat.setMode(mode);
+  for (const mode of ['read', 'all', 'assisted', 'ask', 'edits']) chat.setMode(mode);
   await settle();
   assert.deepEqual(chat.live.pendingPermissions().map((c) => c.requestId), ['form-1']);
   assert.deepEqual(child.answers(), []);
@@ -272,7 +277,7 @@ test('two questions at once wait in order, each with its own answer', async () =
   chat.answer('form-1', false);
   assert.equal(chat.answerQuestions('form-2', [{ options: [], other: 'x' }]), true);
   await settle();
-  assert.deepEqual(child.answers(), [['form-1', { action: 'cancel' }], ['form-2', { action: 'accept', content: { t: 'x' } }]]);
+  assert.deepEqual(child.answers(), [['form-1', { action: 'cancel' }], ['form-2', { action: 'accept', content: { t: 'x' } }, BY_THE_USER]]);
 });
 
 test('Stop sends no answer, as the abort closes the question, and one that comes meanwhile gets no card', async () => {

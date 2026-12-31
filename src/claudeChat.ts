@@ -1193,6 +1193,8 @@ export interface CopilotCard {
   subagent?: boolean;
   /** Answered by the mode the user picked while it waited, not on the card. */
   byMode?: string;
+  /** In Assisted: why Copilot CLI's judge didn't settle it (copilotCard.judgeText). */
+  judge?: string;
 }
 
 // Hook runs as the chat shows them: in loggedHooks.ts, which the transcript shares (SA-417).

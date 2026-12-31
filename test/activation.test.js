@@ -1556,7 +1556,7 @@ test('Copilot CLI and VS Code Chat sessions: source chips, filters, search, tran
     assert.equal(copilotBox.target, 'here');
     assert.deepEqual(copilotBox.targets.map((x) => x.id).slice(0, 2), ['here', 'copilot-cli']);
     assert.equal(copilotBox.chat.mode, 'ask');
-    assert.deepEqual(copilotBox.chat.modes.map((m) => m.id), ['ask', 'read', 'edits', 'all']);
+    assert.deepEqual(copilotBox.chat.modes.map((m) => m.id), ['ask', 'assisted', 'read', 'edits', 'all']);
     // A model picker (SA-334), whose list comes with the chat state, and an effort picker with Copilot CLI's levels (SA-338).
     assert.deepEqual(copilotBox.chat.models, []);
     assert.equal(copilotBox.chat.modelsFor, 'copilot');
