@@ -11,15 +11,15 @@ import * as path from 'path';
 import { onText } from './childOutput';
 import type { ChatChild, Spawner } from './claudeChat';
 import { getSettingsLine, isChatModel } from './claudeChat';
-import { controlReply } from './usageCheck';
+import { CheckProcess, CheckStderr, ControlReply, controlReply, HelperState, obj, SHORT_CHECK_SETTINGS } from './shortCheck';
 
 /**
  * The probe's command line, before `--model`. No `--resume`, so no session is opened, and `--no-session-persistence`,
  * so none is written; no user line is ever sent, so no turn runs and no model is asked. `--setting-sources user` in a
  * new empty folder leaves out every project's settings, while the user's own still apply as they do in a chat: their
  * `env` block (a provider switch, an ANTHROPIC_DEFAULT_<FAMILY>_MODEL) and their `maxEffortLevel`. Managed settings
- * always apply. `--settings` turns every hook off for this process only, and `--strict-mcp-config` with no
- * `--mcp-config` starts no MCP server.
+ * always apply. `--settings` is SHORT_CHECK_SETTINGS (no hook and no cloud sign-in command runs), and
+ * `--strict-mcp-config` with no `--mcp-config` starts no MCP server.
  */
 export const DEFAULTS_PROBE_ARGS: readonly string[] = [
   '-p',
@@ -33,7 +33,7 @@ export const DEFAULTS_PROBE_ARGS: readonly string[] = [
   '--setting-sources',
   'user',
   '--settings',
-  '{"disableAllHooks":true}',
+  JSON.stringify(SHORT_CHECK_SETTINGS),
 ];
 
 /** The probe's arguments for `model` (none: the model Claude Code starts on by itself). */
@@ -52,6 +52,9 @@ export const DEFAULTS_PROBE_FRESH_MS = 30 * 60_000;
 
 /** A model whose probe failed is not probed again for this long. */
 export const DEFAULTS_PROBE_RETRY_MS = 10 * 60_000;
+
+/** A folder that could not be removed when its process had gone is tried again once, this much later. */
+export const DEFAULTS_PROBE_DIR_RETRY_MS = 2_000;
 
 /** Each probe runs in a new folder named this, under the temp folder, removed once the process has gone. */
 export const DEFAULTS_PROBE_DIR_PREFIX = 'sessionsai-defaults-';
@@ -124,6 +127,16 @@ export function managedFromSettings(response: unknown): ManagedSettings | null |
   return settings && typeof settings === 'object' && !Array.isArray(settings) ? (settings as ManagedSettings) : undefined;
 }
 
+/**
+ * Whether an `apiKeyHelper` may still be running, from the reply to get_settings: none when the user's settings set none.
+ * Unknown for a refusal or a reply with no `effective` settings, so then `initialize` is asked, as with one set.
+ * Nothing else of the settings is read.
+ */
+function helperFromSettings(reply: ControlReply): HelperState {
+  const effective = reply.ok ? obj(obj(reply.response)?.effective) : undefined;
+  return effective && !effective.apiKeyHelper ? 'none' : 'maybe';
+}
+
 export interface DefaultsProbeOptions {
   /** The executable, or why there is none. Asked at each probe. */
   launch: () => { exe: string } | { error: string };
@@ -134,6 +147,9 @@ export interface DefaultsProbeOptions {
   tempRoot?: string;
   timeoutMs?: number;
   exitMs?: number;
+  helperMs?: number;
+  helperAskMs?: number;
+  dirRetryMs?: number;
   freshMs?: number;
   retryMs?: number;
   now?: () => number;
@@ -245,40 +261,13 @@ export class DefaultsProber {
   /** Starts the process in a new folder of its own and settles `done` once. */
   private run(model: string | undefined, done: (r: DefaultsProbeResult) => void): void {
     let settled = false;
-    let child: ChatChild | undefined;
-    let exited = false;
-    let released = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
-    let killTimer: ReturnType<typeof setTimeout> | undefined;
-    const stderrTail: string[] = [];
     const settle = (r: DefaultsProbeResult) => {
       if (!settled) {
         settled = true;
         clearTimeout(timer);
         done(r);
       }
-    };
-    const kill = () => {
-      if (child && !exited) {
-        try {
-          child.kill();
-        } catch {
-          // Already gone.
-        }
-      }
-    };
-    /** Closes stdin, so the process exits by itself, and kills it if it has not after exitMs. */
-    const letGo = () => {
-      if (!child || exited || released) {
-        return;
-      }
-      released = true;
-      try {
-        child.stdin?.end();
-      } catch {
-        // A closed pipe: the kill below still ends it.
-      }
-      killTimer = setTimeout(kill, this.opts.exitMs ?? DEFAULTS_PROBE_EXIT_MS);
     };
 
     const where = this.opts.launch();
@@ -294,16 +283,21 @@ export class DefaultsProber {
       return;
     }
     /** Removes the probe's folder, once its process has gone (Windows will not remove a running process's folder). */
-    const removeDir = () => {
+    const removeDir = (again = true) => {
       try {
         fs.rmSync(cwd, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
       } catch (err) {
-        this.opts.log(`Defaults probe: could not remove ${cwd}: ${(err as Error).message}`);
+        this.opts.log(`Defaults probe: could not remove ${cwd}${again ? ' yet' : ''}: ${(err as Error).message}`);
+        if (again) {
+          setTimeout(() => removeDir(false), this.opts.dirRetryMs ?? DEFAULTS_PROBE_DIR_RETRY_MS).unref();
+        }
       }
     };
-    const id = `defaults-probe-${++this.seq}`;
+    const n = ++this.seq;
+    const id = `defaults-probe-${n}`;
     const args = defaultsProbeArgs(model);
     this.opts.log(`Defaults probe: ${where.exe} ${args.join(' ')} (in ${cwd})`);
+    let child: ChatChild;
     try {
       child = this.opts.spawn(where.exe, args, cwd);
     } catch (err) {
@@ -312,21 +306,26 @@ export class DefaultsProber {
       settle({ ok: false, error: `Could not start Claude Code: ${(err as Error).message}` });
       return;
     }
-    const proc = child;
-    this.live.add(kill);
-    /** The process has gone: forget it, stop its kill timer, and remove its folder. Runs once. */
+    const proc = new CheckProcess(child, {
+      label: 'Defaults probe',
+      id: 'defaults-probe',
+      n,
+      log: this.opts.log,
+      exitMs: this.opts.exitMs ?? DEFAULTS_PROBE_EXIT_MS,
+      helperMs: this.opts.helperMs,
+      helperAskMs: this.opts.helperAskMs,
+    });
+    this.live.add(proc.kill);
+    /** The process has gone: forget it, stop its timers, and remove its folder. Runs once. */
     const gone = () => {
-      if (exited) {
-        return;
+      if (proc.gone()) {
+        this.live.delete(proc.kill);
+        removeDir();
       }
-      exited = true;
-      this.live.delete(kill);
-      clearTimeout(killTimer);
-      removeDir();
     };
     let buf = '';
-    proc.stdin?.on('error', (err) => this.opts.log(`Defaults probe stdin: ${err.message}`));
-    onText(proc.stdout, (text) => {
+    child.stdin?.on('error', (err) => this.opts.log(`Defaults probe stdin: ${err.message}`));
+    onText(child.stdout, (text) => {
       buf += text;
       let nl: number;
       while ((nl = buf.indexOf('\n')) >= 0) {
@@ -334,6 +333,9 @@ export class DefaultsProber {
         buf = buf.slice(nl + 1);
         // Hook events, an older CLI's other lines, and lines not JSON are all skipped.
         const reply = line ? controlReply(line) : undefined;
+        if (reply) {
+          proc.reply(reply);
+        }
         if (!reply || reply.requestId !== id) {
           continue;
         }
@@ -348,35 +350,35 @@ export class DefaultsProber {
               : { ok: false, error: 'The get_settings reply says nothing of the model or effort it applies.' },
           );
         }
-        letGo();
+        proc.letGo(helperFromSettings(reply));
       }
     });
-    onText(proc.stderr, (text) => {
-      this.opts.log(`Defaults probe stderr: ${text.trimEnd()}`);
-      stderrTail.push(...text.split(/\r?\n/).filter((l) => l.trim()));
-      stderrTail.splice(0, Math.max(0, stderrTail.length - 3));
-    });
-    proc.on('error', (err) => {
+    const stderr = new CheckStderr(
+      (line) => this.opts.log(`Defaults probe stderr: ${line}`),
+      () => proc.killed,
+    );
+    onText(child.stderr, (text) => stderr.add(text));
+    child.on('error', (err) => {
       // ENOENT and the like arrive here, after spawn() returned.
       gone();
       settle({ ok: false, error: `Could not start Claude Code: ${err.message}` });
     });
-    proc.on('exit', (code, signal) => {
+    child.on('exit', (code, signal) => {
       gone();
+      stderr.end();
       const how = signal ? `was stopped (${signal})` : `exited with code ${code}`;
-      const why = stderrTail[stderrTail.length - 1];
-      settle({ ok: false, error: `Claude Code ${how} before it answered${why ? `: ${why}` : '.'}` });
+      settle({ ok: false, error: `Claude Code ${how} before it answered${stderr.last ? `: ${stderr.last}` : '.'}` });
     });
     const ms = this.opts.timeoutMs ?? DEFAULTS_PROBE_TIMEOUT_MS;
     timer = setTimeout(() => {
       settle({ ok: false, error: `Claude Code did not answer within ${Math.max(1, Math.round(ms / 1000))}s.` });
-      kill();
+      proc.kill();
     }, ms);
     try {
-      proc.stdin?.write(getSettingsLine(id));
+      child.stdin?.write(getSettingsLine(id));
     } catch (err) {
       settle({ ok: false, error: `Could not ask Claude Code: ${(err as Error).message}` });
-      kill();
+      proc.kill();
     }
   }
 }

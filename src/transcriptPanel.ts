@@ -1287,12 +1287,12 @@ export class TranscriptPanels {
   /** "Check now" on the Plan usage line: one short CLI process at a time, started by a click or by autoCheckLimits. */
   private readonly usageChecker = new UsageChecker({ launch: usageCheckLaunch, spawn: spawnCheck, log: (line) => logChat(line) });
   /** The `/` menu's probe: one short CLI process per folder at a time, asked `initialize` (SA-187, SA-193). */
-  private readonly commandsProber = new CommandsProber({ launch: usageCheckLaunch, spawn: spawnChat, log: (line) => logChat(line) });
+  private readonly commandsProber = new CommandsProber({ launch: usageCheckLaunch, spawn: spawnCheck, log: (line) => logChat(line) });
   /**
    * What Claude Code applies where no settings file decides (SA-266): a model's own default effort, and the model a
    * chat with no --model starts on. One short CLI process per model at a time, started as a tab's chips need it.
    */
-  private readonly defaultsProber = new DefaultsProber({ launch: usageCheckLaunch, spawn: spawnChat, log: (line) => logChat(line) });
+  private readonly defaultsProber = new DefaultsProber({ launch: usageCheckLaunch, spawn: spawnCheck, log: (line) => logChat(line) });
   /**
    * SA-334: the models a Copilot CLI tab's model picker offers, from `copilot help config`, read once per window for each
    * copilot executable (a failed read is tried again after 60 s). Every Copilot CLI tab is drawn again once it has an answer.

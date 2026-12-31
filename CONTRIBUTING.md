@@ -70,6 +70,7 @@ Everything the extension runs is bundled into `dist/extension.js` by esbuild, ex
 | `src/subagentProgress.ts` | A subagent's tokens, tool calls and current step, read incrementally from its own log for the Session details rows and the live notice |
 | `src/usageLimits.ts` | The plan's 5-hour and weekly usage limits, from Claude Code's `rate_limit_event` and `get_usage` reply |
 | `src/usageCheck.ts` | **Check now** on the Plan usage line: one short `claude -p` process with no session that asks for the usage limits |
+| `src/shortCheck.ts` | What the short `claude -p` checks share (Check now, the chips' defaults and the `/` menu): their settings, which start no hook and no cloud sign-in command, and how their process is let go |
 | `src/overview.ts`, `src/overviewPanel.ts`, `media/overview.*` | The overview tab: `overview.ts` builds the numbers, the panel picks the projects |
 | `src/tooltips.ts`, `media/tooltip.*` | The tooltips of all three webviews, shown from each element's `title` (see `docs/dev/tooltips.md`) |
 | `src/handoff.ts` | The prompt that starts Continue in New Session |

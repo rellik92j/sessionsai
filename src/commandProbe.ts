@@ -7,15 +7,16 @@
 
 import { onText } from './childOutput';
 import type { ChatChild, Spawner } from './claudeChat';
+import { accountFromInitialize } from './loginBilling';
+import { CheckProcess, CheckStderr, controlReply, helperState, SHORT_CHECK_SETTINGS } from './shortCheck';
 import { initializeLine } from './slashCommands';
-import { controlReply } from './usageCheck';
 
 /**
  * The probe's command line. No `--resume`, so no session is opened, and `--no-session-persistence`, so no log is
  * written; no user line is ever sent, so no turn runs and no model is asked. It runs in the folder itself, since a
  * project's own commands and skills come from there, with the user's settings, so their skills and plugins are listed
- * too. `--settings` turns every hook off for this process only (a SessionStart hook would otherwise run at each
- * probe), and `--strict-mcp-config` with no `--mcp-config` starts no MCP server.
+ * too. `--settings` is SHORT_CHECK_SETTINGS (no hook, such as a SessionStart one, and no cloud sign-in command runs),
+ * and `--strict-mcp-config` with no `--mcp-config` starts no MCP server.
  */
 export const COMMANDS_PROBE_ARGS: readonly string[] = [
   '-p',
@@ -27,7 +28,7 @@ export const COMMANDS_PROBE_ARGS: readonly string[] = [
   '--no-session-persistence',
   '--strict-mcp-config',
   '--settings',
-  '{"disableAllHooks":true}',
+  JSON.stringify(SHORT_CHECK_SETTINGS),
 ];
 
 /** No answer by then and the probe fails. Claude Code answered in about half a second when tried; a cold start takes longer. */
@@ -50,6 +51,8 @@ export interface CommandsProbeOptions {
   log: (line: string) => void;
   timeoutMs?: number;
   exitMs?: number;
+  helperMs?: number;
+  helperAskMs?: number;
   retryMs?: number;
   now?: () => number;
 }
@@ -115,12 +118,7 @@ export class CommandsProber {
   /** Starts the process and settles `done` once. */
   private run(cwd: string, done: (r: CommandsProbeResult) => void): void {
     let settled = false;
-    let child: ChatChild | undefined;
-    let exited = false;
-    let released = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
-    let killTimer: ReturnType<typeof setTimeout> | undefined;
-    const stderrTail: string[] = [];
     const settle = (r: CommandsProbeResult) => {
       if (!settled) {
         settled = true;
@@ -128,36 +126,16 @@ export class CommandsProber {
         done(r);
       }
     };
-    const kill = () => {
-      if (child && !exited) {
-        try {
-          child.kill();
-        } catch {
-          // Already gone.
-        }
-      }
-    };
-    /** Closes stdin, so the process exits by itself, and kills it if it has not after exitMs. */
-    const letGo = () => {
-      if (!child || exited || released) {
-        return;
-      }
-      released = true;
-      try {
-        child.stdin?.end();
-      } catch {
-        // A closed pipe: the kill below still ends it.
-      }
-      killTimer = setTimeout(kill, this.opts.exitMs ?? COMMANDS_PROBE_EXIT_MS);
-    };
 
     const where = this.opts.launch();
     if ('error' in where) {
       settle({ ok: false, error: where.error });
       return;
     }
-    const id = `commands-probe-${++this.seq}`;
+    const n = ++this.seq;
+    const id = `commands-probe-${n}`;
     this.opts.log(`Commands probe: ${where.exe} ${COMMANDS_PROBE_ARGS.join(' ')} (in ${cwd})`);
+    let child: ChatChild;
     try {
       child = this.opts.spawn(where.exe, [...COMMANDS_PROBE_ARGS], cwd);
     } catch (err) {
@@ -165,18 +143,25 @@ export class CommandsProber {
       settle({ ok: false, error: `Could not start Claude Code: ${(err as Error).message}` });
       return;
     }
-    const proc = child;
-    this.live.add(kill);
+    const proc = new CheckProcess(child, {
+      label: 'Commands probe',
+      id: 'commands-probe',
+      n,
+      log: this.opts.log,
+      exitMs: this.opts.exitMs ?? COMMANDS_PROBE_EXIT_MS,
+      helperMs: this.opts.helperMs,
+      helperAskMs: this.opts.helperAskMs,
+    });
+    this.live.add(proc.kill);
+    /** The process has gone: forget it and stop its timers. The folder is the session's own, and stays. Runs once. */
     const gone = () => {
-      if (!exited) {
-        exited = true;
-        this.live.delete(kill);
-        clearTimeout(killTimer);
+      if (proc.gone()) {
+        this.live.delete(proc.kill);
       }
     };
     let buf = '';
-    proc.stdin?.on('error', (err) => this.opts.log(`Commands probe stdin: ${err.message}`));
-    onText(proc.stdout, (text) => {
+    child.stdin?.on('error', (err) => this.opts.log(`Commands probe stdin: ${err.message}`));
+    onText(child.stdout, (text) => {
       buf += text;
       let nl: number;
       while ((nl = buf.indexOf('\n')) >= 0) {
@@ -184,39 +169,42 @@ export class CommandsProber {
         buf = buf.slice(nl + 1);
         // Hook events, an older CLI's other lines, and lines not JSON are all skipped.
         const reply = line ? controlReply(line) : undefined;
+        if (reply) {
+          proc.reply(reply);
+        }
         if (!reply || reply.requestId !== id) {
           continue;
         }
         settle(reply.ok ? { ok: true, response: reply.response } : { ok: false, error: `Claude Code refused initialize: ${reply.error}` });
-        letGo();
+        proc.letGo(helperState(reply.ok ? accountFromInitialize(reply.response) : undefined));
       }
     });
-    onText(proc.stderr, (text) => {
-      this.opts.log(`Commands probe stderr: ${text.trimEnd()}`);
-      stderrTail.push(...text.split(/\r?\n/).filter((l) => l.trim()));
-      stderrTail.splice(0, Math.max(0, stderrTail.length - 3));
-    });
-    proc.on('error', (err) => {
+    const stderr = new CheckStderr(
+      (line) => this.opts.log(`Commands probe stderr: ${line}`),
+      () => proc.killed,
+    );
+    onText(child.stderr, (text) => stderr.add(text));
+    child.on('error', (err) => {
       // ENOENT and the like arrive here, after spawn() returned.
       gone();
       settle({ ok: false, error: `Could not start Claude Code: ${err.message}` });
     });
-    proc.on('exit', (code, signal) => {
+    child.on('exit', (code, signal) => {
       gone();
+      stderr.end();
       const how = signal ? `was stopped (${signal})` : `exited with code ${code}`;
-      const why = stderrTail[stderrTail.length - 1];
-      settle({ ok: false, error: `Claude Code ${how} before it answered${why ? `: ${why}` : '.'}` });
+      settle({ ok: false, error: `Claude Code ${how} before it answered${stderr.last ? `: ${stderr.last}` : '.'}` });
     });
     const ms = this.opts.timeoutMs ?? COMMANDS_PROBE_TIMEOUT_MS;
     timer = setTimeout(() => {
       settle({ ok: false, error: `Claude Code did not answer within ${Math.max(1, Math.round(ms / 1000))}s.` });
-      kill();
+      proc.kill();
     }, ms);
     try {
-      proc.stdin?.write(initializeLine(id));
+      child.stdin?.write(initializeLine(id));
     } catch (err) {
       settle({ ok: false, error: `Could not ask Claude Code: ${(err as Error).message}` });
-      kill();
+      proc.kill();
     }
   }
 }
