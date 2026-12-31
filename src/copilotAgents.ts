@@ -19,6 +19,8 @@ export interface CopilotAgentInfo extends AgentInfo {
   displayName?: string;
   /** `user-invocable: false`: Copilot CLI leaves it out of its own list, but `--agent` still starts it. */
   hidden?: true;
+  /** Its `tools:` has a name only Copilot CLI knows (`namesCopilotTools`). */
+  forCopilot?: true;
 }
 
 /**
@@ -105,6 +107,7 @@ export async function listCopilotAgents(folder: string | undefined, userDir: str
           folder: from,
           ...(meta.name && meta.name !== id ? { displayName: meta.name } : {}),
           ...(meta.hidden ? { hidden: true as const } : {}),
+          ...(namesCopilotTools(meta) ? { forCopilot: true as const } : {}),
         });
       }
     }
@@ -203,7 +206,15 @@ export interface CopilotAgentMeta {
   name?: string;
   description?: string;
   hidden: boolean;
+  /** The names in `tools:`; undefined without that field, which allows every tool. */
+  tools?: string[];
 }
+
+/** Whether an agent's `tools:` names an MCP tool as Copilot CLI does, `server/tool` or `server/*`: Claude Code has `mcp__server__tool`. */
+export const namesCopilotTools = ({ tools }: CopilotAgentMeta): boolean => !!tools?.some((t) => /^[\w.-]+\/(\*|[\w.-]+)$/.test(t));
+
+/** Whether Copilot CLI gives an agent with this `tools:` nothing of the MCP server `server`. */
+export const lacksServer = ({ tools }: CopilotAgentMeta, server: string): boolean => !!tools && !tools.some((t) => t === '*' || t.startsWith(`${server}/`));
 
 /**
  * What a YAML value is. `other` is a list that holds anything but strings. The `value` of a number is NaN unless it is above 0
@@ -214,7 +225,8 @@ type Value =
   | { kind: 'boolean'; value: boolean }
   | { kind: 'number'; value: number }
   | { kind: 'map'; values: Map<string, Value> }
-  | { kind: 'texts' | 'null' | 'other' };
+  | { kind: 'texts'; texts: string[] }
+  | { kind: 'null' | 'other' };
 
 /** What Copilot CLI takes for the fields it reads. A field that is there with anything else keeps it from loading the file. */
 const FIELD_KINDS = new Map<string, readonly Value['kind'][]>([
@@ -261,10 +273,13 @@ export function parseCopilotAgent(text: string): CopilotAgentMeta | undefined {
   }
   const name = fields.get('name');
   const invocable = fields.get('user-invocable');
+  const tools = fields.get('tools');
+  const named = tools?.kind === 'text' ? tools.text.split(',') : tools?.kind === 'texts' ? tools.texts : undefined;
   return {
     name: (name?.kind === 'text' && oneLine(name.text)) || undefined,
     description: oneLine(description.text) || undefined,
     hidden: invocable?.kind === 'boolean' && !invocable.value,
+    ...(named ? { tools: named.map((t) => t.trim()).filter(Boolean) } : {}),
   };
 }
 
@@ -340,7 +355,7 @@ function readList(lines: readonly string[], depth: number): Value | undefined {
     return undefined;
   }
   const indent = indentOf(lines[0]);
-  let texts = true;
+  const values: Value[] = [];
   for (let i = 0; i < lines.length; ) {
     const m = indentOf(lines[i]) === indent && isItem(lines[i]) ? /^-(\s*)(.*)$/.exec(lines[i].trim()) : null;
     if (!m) {
@@ -354,10 +369,16 @@ function readList(lines: readonly string[], depth: number): Value | undefined {
     if (!value) {
       return undefined;
     }
-    texts &&= value.kind === 'text';
+    values.push(value);
     i += 1 + under.length;
   }
-  return { kind: texts ? 'texts' : 'other' };
+  return listOf(values);
+}
+
+/** A list of `values`. */
+function listOf(values: readonly Value[]): Value {
+  const texts = values.flatMap((v) => (v.kind === 'text' ? [v.text] : []));
+  return texts.length === values.length ? { kind: 'texts', texts } : { kind: 'other' };
 }
 
 function linesUnder(lines: readonly string[], at: number, belongs: (line: string) => boolean): string[] {
@@ -495,15 +516,15 @@ function readFlow(text: string, depth: number): Value | undefined {
     }
     return { kind: 'map', values };
   }
-  let texts = true;
+  const values: Value[] = [];
   for (const i of items) {
     const value = i ? readScalar(i, depth + 1) : undefined;
     if (!value) {
       return undefined;
     }
-    texts &&= value.kind === 'text';
+    values.push(value);
   }
-  return { kind: texts ? 'texts' : 'other' };
+  return listOf(values);
 }
 
 function orUndefined(read: () => Value): Value | undefined {

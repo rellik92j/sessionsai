@@ -35,7 +35,7 @@ If Git itself started VS Code, such as to write a commit message, SessionsAI may
 
 ## Adding agents to a repo
 
-With a vault, you still need agents that know how to work from it. **SessionsAI: Add Agents to a Repo…** writes three [Claude Code agents](https://code.claude.com/docs/en/sub-agents) into the `.claude/agents/` folder of a repo, or of a folder without Git:
+With a vault, you still need agents that know how to work from it. **SessionsAI: Add Agents to a Repo…** writes three agents, for Claude Code and GitHub Copilot CLI, into the `.claude/agents/` folder of a repo, or of a folder without Git:
 
 | Agent | What it does |
 |---|---|
@@ -43,7 +43,7 @@ With a vault, you still need agents that know how to work from it. **SessionsAI:
 | `worker` | Claims one item, does it, and stops where you decide: at an open pull request, a finished branch, or finished work in the folder. |
 | `reviewer` | Checks a finished item's result, and writes a verdict on the item. It changes nothing. |
 
-They are for Claude Code only. Run the command from the Command Palette or the Agent Vault view's **…** menu, both once a vault folder is set, or click **Add Agents…** in the message after you create a vault.
+They work in both tools from the same files: see [the agents in GitHub Copilot CLI](#the-agents-in-github-copilot-cli) for what is different there. Run the command from the Command Palette or the Agent Vault view's **…** menu, both once a vault folder is set, or click **Add Agents…** in the message after you create a vault.
 
 1. **Pick the folder.** The folders open in this window come first, starting with those no project uses. Then come the folders saved for the vault's projects, and folders where sessions worked on their items. Each row says whose the folder is. **Choose a folder…** takes any other. A folder inside a repo, or a worktree of it, stands for the repo's main checkout.
 2. **Choose whose agents they are.** This is asked only if the folder doesn't say. A folder that is saved for a project, or that has a project's agents, is that project's. For any other, pick a project, or **New project for this folder…**, which asks for a name and a key as in [Adding another project](#adding-another-project) and then goes on here. A project that works in another folder can be picked too, for a second clone of its repo, say. Its workers go on starting in its own folder. Right after you create a vault, its first project is taken without this question.
@@ -92,11 +92,27 @@ Some work changes more than files: a server, a database, the settings of somethi
 | Choice | What it means |
 |---|---|
 | **Ask before each change** | The agent only reads there. It writes the exact command, a check and a way back on the item, and the change is made after your yes. |
-| **Leave it to Claude Code's permission mode** | The agent makes the changes its item asks for by itself. **You may not be asked at all**: in **Auto**, Claude Code's own check decides, and it can let a change through, even a permanent delete. The agent notes each change on the item first, with a way back. A change it can make no way back for waits for your yes, and with local branches so does one that needs the merged work. |
+| **Leave it to Claude Code's permission mode** | The agent makes the changes its item asks for by itself. **You may not be asked at all**: in **Auto**, Claude Code's own check decides, and it can let a change through, even a permanent delete. In GitHub Copilot CLI, the mode you started that in decides. The agent notes each change on the item first, with a way back. A change it can make no way back for waits for your yes, and with local branches so does one that needs the merged work. |
 
 Both are instructions to the agents, and nothing enforces them. With the first one, SessionsAI can add rules that have Claude Code ask before the commands you name, which catches many slips but not every way to make a change: see [Rules for your own commands](#rules-for-your-own-commands). If a wrong change would do real harm, choose the first one, and give the agents a login that can only read.
 
 To choose differently later, [ask Claude to change it](#tailoring-the-agents-with-claude). Or delete the three files and run Add Agents again. First copy anything you changed in them. If you had rules added for your own commands and now leave changes to the permission mode, take those rules out of `.claude/settings.json` yourself: they ask in every mode.
+
+### The agents in GitHub Copilot CLI
+
+GitHub Copilot CLI finds the agents in `.claude/agents/` too, and each file names its tools for both. In a terminal, start `copilot --agent orchestrator` or `copilot --agent worker` in the repo. Or pick the agent when you [continue a session in Copilot CLI](continuing-sessions.md#for-github-copilot-cli). The agents need the vault's server: SessionsAI [gives it](#turning-it-on) to the sessions it starts, and one you start yourself needs an `agent-vault` server in your own Copilot CLI config. [Start a Worker](#starting-a-worker-on-an-item) starts Claude Code only.
+
+They do the same work by the same rules. What is different:
+
+- **The worktree is an instruction there, and nothing enforces it.** Claude Code gives a worker or reviewer that the orchestrator starts a worktree of its own. Copilot CLI doesn't, so the agents are told to make one under `.claude/worktrees/`, such as `worker-app-12`, and to work only in there. A weaker model can miss that and change files, or switch the branch, in your own checkout. Don't use Claude Haiku 4.5 for workers: it did so when we tried it. To be sure, make a worktree yourself and start the worker in it. Git has to have the agents then, since Copilot CLI looks for them in the worktree only.
+- **You remove the worker's worktree**, with `git worktree remove <folder>`, once its item is done. SessionsAI only removes the ones it made.
+- **The [rules that ask](#the-rules-that-ask) don't work there.** Copilot CLI doesn't follow `permissions.ask` in `.claude/settings.json`, so with all tools allowed it can merge, release or publish without a question. The agents are still told to wait for your yes. To be asked, start Copilot CLI without `--allow-all-tools` or `--yolo`.
+- **The orchestrator starts workers and reviewers by itself** when you say so. Only its instructions keep it to those two kinds of agent. A worker that it started can't ask you anything, so it stops when its item is In review.
+- **The reviewer has no tool that edits files**, but it has a terminal, for the tests, and a command there can change a file. In Claude Code it is the same.
+- **A notice at the start** says that some fields, such as `isolation` and `effort`, are ignored. Those are Claude Code's, and you can leave them.
+- **The model** is the one your session runs on, for all three.
+
+**Agents you added with SessionsAI 0.6.106 or earlier** can't use the vault in Copilot CLI, because their tools have Claude Code's names only. Add Agents says so if all three files are there. To get new ones, see [changing them over](#changing-over-agents-from-06103-to-06106).
 
 ### Tailoring the agents with Claude
 
@@ -157,7 +173,7 @@ The worker and the reviewer are told never to merge, release or publish. The orc
 
 #### The rules that ask
 
-After it adds the agents, **Add Agents to a Repo…** shows the rules it would add to the folder's `.claude/settings.json`, and whether Git tracks that file. **Add Rules** adds them. **Not Now** leaves the file alone, and the agents stay added. To get the offer again, run the command again.
+After it adds the agents, **Add Agents to a Repo…** shows the rules it would add to the folder's `.claude/settings.json`, and whether Git tracks that file. They are for Claude Code: [GitHub Copilot CLI](#the-agents-in-github-copilot-cli) doesn't follow them. **Add Rules** adds them. **Not Now** leaves the file alone, and the agents stay added. To get the offer again, run the command again.
 
 Each of these commands gets a rule for Claude Code's Bash tool and one for its PowerShell tool. Merging on GitHub (`gh pr merge`) is in the list if the repo has a remote, and releasing (`gh release create`) if the folder has Git. For [local branches](#how-work-is-done-in-the-folder), `git merge` is in it too, since that is how the orchestrator merges. Claude Code then also asks when a worker takes the base branch into its own, at `git merge --abort`, and when you have it merge something in a session of your own there. If nothing fits, as in a folder of notes without Git, and you named no command, no rules are offered. The publish commands depend on what is at the folder's root:
 

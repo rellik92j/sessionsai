@@ -190,14 +190,14 @@ export default {
           await tests.press('Enter');
           const ask = await modal(ctx, 'Add agents for DEMO to');
           const text = await ask.innerText();
-          for (const part of [...FILES.map((f) => `${path.join('.claude', 'agents', f)} (new)`), 'project DEMO, and test with npm test', 'Pull requests. Each item gets a branch from main and a pull request into it.', 'Git will show the new files']) {
+          for (const part of [...FILES.map((f) => `${path.join('.claude', 'agents', f)} (new)`), 'project DEMO, and test with npm test', 'Pull requests. Each item gets a branch from main and a pull request into it.', 'Git will show the new files', 'The new files are for Claude Code and GitHub Copilot CLI.']) {
             assert(text.includes(part), `the confirmation has no "${part}": ${text}`);
           }
           assert(!agentFiles(repo).length, 'something was written before Add');
           await button(ask, 'Add').click();
           const offer = await rulesOffer(ctx);
           const rules = await offer.innerText();
-          for (const part of ['The agents are added.', `${path.join('demo-repo', '.claude', 'settings.json')} (new file)`, ...RULES, 'Git will show it as a new file', 'written another way gets past them']) {
+          for (const part of ['The agents are added.', `${path.join('demo-repo', '.claude', 'settings.json')} (new file)`, ...RULES, 'Git will show it as a new file', "GitHub Copilot CLI doesn't follow these rules", 'written another way gets past them']) {
             assert(rules.includes(part), `the offer has no "${part}": ${rules}`);
           }
           assert(JSON.stringify(agentFiles(repo)) === JSON.stringify(FILES), `the repo has ${agentFiles(repo)}`);

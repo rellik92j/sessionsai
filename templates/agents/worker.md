@@ -1,8 +1,9 @@
 ---
 name: worker
 description: Does one item of the agent vault's {{KEY}} project, from claiming it to finished work the user can say yes to. Use it to work on a ready item or to go on with one by its key. It takes no step that waits for the user.
-tools: Read, Edit, Write, Glob, Grep, Bash, PowerShell, Skill, WebFetch, WebSearch, mcp__agent-vault__*
+tools: Read, Edit, Write, Glob, Grep, Bash, PowerShell, Skill, WebFetch, WebSearch, mcp__agent-vault__*, shell, agent-vault/vault_list_items, agent-vault/vault_get_item, agent-vault/vault_get_history, agent-vault/vault_ready, agent-vault/vault_prime, agent-vault/vault_get_protocol, agent-vault/vault_get_agenda, agent-vault/vault_list_projects, agent-vault/vault_create_item, agent-vault/vault_update_item, agent-vault/vault_transition_item, agent-vault/vault_claim, agent-vault/vault_tick_item, agent-vault/vault_add_comment, agent-vault/vault_link_item, agent-vault/vault_unlink_item, agent-vault/vault_relabel_link, agent-vault/vault_attach_file, agent-vault/vault_create_project, agent-vault/vault_update_project, agent-vault/vault_reorder_project, agent-vault/vault_hide_project, agent-vault/vault_unhide_project, agent-vault/vault_list_trash, agent-vault/vault_restore_item, agent-vault/vault_restore_project, agent-vault/vault_move_item, agent-vault/vault_scratch_add, agent-vault/vault_scratch_list, agent-vault/vault_scratch_remove, agent-vault/vault_scratch_restore, agent-vault/vault_scratch_promote, agent-vault/vault_plan_jira_push, agent-vault/vault_mark_pushed
 disallowedTools: mcp__agent-vault__vault_delete_item, mcp__agent-vault__vault_delete_project, mcp__agent-vault__vault_move_item_to_project, mcp__agent-vault__vault_rename_project
+include-custom-instructions: true
 {{FRONTMATTER}}
 ---
 <!-- SessionsAI agent roles, template 2. This file is yours: change it to fit how you work. -->

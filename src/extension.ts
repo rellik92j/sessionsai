@@ -2783,9 +2783,9 @@ function claudeAgentStep(agents: AgentInfo[]): AgentStep {
 
 /**
  * The same for Copilot CLI, whose agents may be files written for Claude Code: a row says where its file is, and what that
- * means for one in .claude/agents. Hidden agents, and names a shell could act on (isCopilotAgent), are not offered. Unlike
- * Claude Code, Copilot CLI goes on without a role when it doesn't know the name, so the box says so for one not found here;
- * a plugin's or an organization's is not, and still works. `resumes`: a session keeps the agent it has when none is passed,
+ * means for one in .claude/agents, unless it names a tool as Copilot CLI does (SA-881). Hidden agents, and names a shell
+ * could act on (isCopilotAgent), are not offered. Unlike Claude Code, Copilot CLI goes on without a role when it doesn't
+ * know the name, so the box says so for one not found here; a plugin's or an organization's is not, and still works. `resumes`: a session keeps the agent it has when none is passed,
  * and no argument takes it off, so the first row keeps it. Without `personal` the terminal's COPILOT_HOME, or its
  * home folder, could not be told, so `agents` has none of the user's own, and the step says so.
  */
@@ -2798,7 +2798,7 @@ function copilotAgentStep(agents: CopilotAgentInfo[], other: boolean, resumes: b
     agents: offered.map((a) => ({
       label: `$(${a.scope === 'project' ? 'folder' : 'account'}) ${a.name}`,
       description:
-        a.folder === 'personal' ? 'personal agent' : a.folder === '.claude/agents' ? '.claude/agents · written for Claude Code, some tools may not work' : a.folder,
+        a.folder === 'personal' ? 'personal agent' : a.folder === '.claude/agents' && !a.forCopilot ? '.claude/agents · written for Claude Code, some tools may not work' : a.folder,
       detail: shortDetail([a.displayName, a.description].filter(Boolean).join(' · ')) || undefined,
       value: a.name,
     })),
