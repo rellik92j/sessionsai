@@ -426,6 +426,7 @@ export class SessionStore {
       if (stat.birthtimeMs) {
         info.fileCreated = stat.birthtimeMs;
       }
+      info.logSize = stat.size;
       this.cache.set(f.filePath, { mtimeMs: stat.mtimeMs, size: stat.size, extra, info, unread });
       return info;
     } catch (err) {

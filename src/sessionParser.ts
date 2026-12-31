@@ -107,6 +107,10 @@ export interface SessionInfo {
    * a log with neither (Claude Code before 2.1.219 was not checked). Chat here's pickers start on it (SA-312).
    */
   permissionMode?: string;
+  /** Claude Code only: how many records of the log named a mode. It only grows, so a higher one is a newer reading. */
+  modeNotes?: number;
+  /** The log's size in bytes when it was read. */
+  logSize?: number;
   /** Claude Code only: with `permissionMode` `plan`, the last other mode logged before it, if any. */
   modeBeforePlan?: string;
   /** Prompts, peer messages and Claude's replies (no tool I/O or thinking), for full-text search. */
@@ -1099,6 +1103,7 @@ export function parseSession(
   const noteMode = (mode: unknown) => {
     if (typeof mode === 'string' && mode) {
       info.permissionMode = mode;
+      info.modeNotes = (info.modeNotes ?? 0) + 1;
       if (mode !== 'plan') {
         lastNonPlan = mode;
       }

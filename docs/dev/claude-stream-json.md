@@ -868,11 +868,24 @@ this session**. It sends every `addRules` (allow), `addDirectories` and `setMode
 rewritten to `"session"`, so nothing is ever written to a settings file, and the card says what it grants. Unknown
 types (and `setMode` to a mode the picker does not know) are left out. The grants last as long as the chat's process:
 until the tab closes, End chat, or a change of permission mode restarts it. The picker follows the CLI's mode: at
-once when a `setMode` grant or a plan approval is sent, and from every `init` after that. That mode is the process's,
-not the tab's: when the process ends (End chat, a restart, an exit), the picker goes back to the mode the user last
-picked, and the next process starts in it. This holds for an approved plan too, so a tab set to Plan plans again in
-its next process. A plan is approved once, for one plan, and going back to the more restrictive mode the user chose
-never grants something they did not pick.
+once when a `setMode` grant or a plan approval is sent, and from every `init` after that.
+
+**Which mode the next process starts in (SA-829):** the newest one, whatever changed it: a pick, Claude entering Plan by
+itself, a plan approved into a mode, or a turn in a terminal. It is always the one the picker shows.
+- A pick no process has run in yet is kept, but only by its tab: closing the tab drops it. One that has been used gives
+  way to a newer change. From then on the session's mode is always passed, also when the settings files give the same.
+- A grant's `setMode` is the exception. When its process exits by itself, the picker goes back to the mode before the
+  grant. After End chat the log's last mode counts (SA-312), the grant's included, unless a picked mode has been used in
+  the session: then the mode before the grant stands there too.
+- With no mode picked or recorded, no `--permission-mode` is passed. If the settings files give another mode by the
+  next start than the picker shows, the stricter of the two is passed, and the picker shows it before the process
+  starts. One the picker has no entry for counts as Ask me.
+- The log's mode records have no time, so the chat counts them (`SessionInfo.modeNotes`): more of them than when the
+  chat's process ended means a newer change. For one of only the mode, made elsewhere while that process still ran, the
+  order can't be told, and the stricter mode is used (Plan, Ask me, Accept edits, Auto; `dontAsk` counts as Ask me). A
+  fork made while it still runs goes by the same rule. A turn has a time, so one after the chat's last turn and pick is
+  newer.
+- `test/activationModeOrders.test.js` has this rule written out, and checks it over random orders of these changes.
 
 ### Approving a plan into a mode (SA-186)
 
@@ -912,9 +925,8 @@ Not tested: a CLI or account without `auto` answering a `setMode` `auto` grant. 
 Plan was picked (kept per tab), else Ask me. Auto is left out once Claude Code has refused it in that chat: a process
 started with `--permission-mode auto` whose `init` reported another mode, or a plan approved into Auto after which the
 process reported another. The picker follows the approved mode at once, then every `status` event's `permissionMode`
-and every `init`; a report other than the approved mode adds a notice. As with any grant, the mode is the process's:
-the next process starts in the mode the user picked (Plan). The answered card says "Plan approved: Claude goes on in
-<mode>".
+and every `init`; a report other than the approved mode adds a notice. The next process starts in the approved mode too
+(SA-829, above). The answered card says "Plan approved: Claude goes on in <mode>".
 
 ### How a plan is logged (SA-228)
 
