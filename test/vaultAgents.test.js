@@ -154,7 +154,11 @@ test('every way of working, with each choice for live systems, gives three agent
         for (const [h, name, from] of [['Starting an item', 'worker', '<start>'], ['Reviewing', 'reviewer', '<commit>']]) {
           const step = under(text, h);
           if (how.way === 'in-the-folder') assert.doesNotMatch(step, /Copilot|worktree add/, at);
-          else assert.match(step, new RegExp(`^### ${h} (?:If the handoff .+as below\\. )?1\\. \\*\\*In Copilot CLI, get a worktree first.+first message names one.+\`git rev-parse --path-format=absolute --git-dir --git-common-dir\`.+\`git worktree add --detach \\.claude/worktrees/${name}-<item key in lower case> ${from}\`.+\`cd <full path of your worktree>\`.+ 2\\. Work only in the folder you were started in`), at);
+          else {
+            assert.match(step, new RegExp(`^### ${h} (?:If the handoff .+as below\\. )?1\\. \\*\\*In Copilot CLI, get a worktree first.+first message names one.+\`git rev-parse --path-format=absolute --git-dir --git-common-dir\`.+\`git rev-parse --show-toplevel\`.+\`git worktree add --detach "<top folder>/\\.claude/worktrees/${name}-<item key in lower case>" ${from}\`.+If that folder is there already, end its name in \`-2\`\\..+\`cd <full path of your worktree>\`.+ 2\\. Work only in the folder you were started in`), at);
+            // A relative path would put the worktree under the subfolder a session was started in (SA-891).
+            assert.doesNotMatch(step, /worktree add --detach "?\.claude/, at);
+          }
         }
         if (how.way === 'in-the-folder') assert.doesNotMatch(text, /`main`|isolation: /, at);
         else assert.match(text, /\*\*Base branch:\*\* `main`/, at);

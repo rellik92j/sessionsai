@@ -11,12 +11,13 @@
 
 1. **In Copilot CLI, get a worktree first.** It makes none for you. If your first message names one, use that. If not, run
    `git rev-parse --path-format=absolute --git-dir --git-common-dir`. If both lines are the same, you are in the main
-   folder, which the user works in: change nothing there and switch no branch. Run `git fetch` if there is a remote, and
-   then `git worktree add --detach .claude/worktrees/worker-<item key in lower case> <start>`. For `<start>`, take the
-   latest {{BASE}}: the remote's, such as `origin/<branch>`, if there is one. If that folder is there already, end its
-   name in `-2`. Do all of the work in that folder, and read "the folder you were started in" below as that one. Every
-   command starts in the main folder again, so begin each with `cd <full path of your worktree>`, and give each file by
-   its full path in there.
+   folder, which the user works in: change nothing there and switch no branch. Run `git fetch` if there is a remote. Run
+   `git rev-parse --show-toplevel`, which gives the repo's top folder, also from a subfolder. Then run
+   `git worktree add --detach "<top folder>/.claude/worktrees/worker-<item key in lower case>" <start>`. For `<start>`,
+   take the latest {{BASE}}: the remote's, such as `origin/<branch>`, if there is one. If that folder is there already,
+   end its name in `-2`. Do all of the work in that folder, and read "the folder you were started in" below as that one.
+   Every command starts in the main folder again, so begin each with `cd <full path of your worktree>`, and give each
+   file by its full path in there.
 2. Work only in the folder you were started in. Never switch another checkout to a different branch.
 3. Make a branch from the latest {{BASE}}: the remote's, after `git fetch`, if there is a remote. Name it after the
    outcome, such as `search-finds-closed-items`.
@@ -49,11 +50,12 @@ Add or change tests for what now behaves differently, and run the tests again wh
 
 1. **In Copilot CLI, get a worktree first,** unless your first message names one. If
    `git rev-parse --path-format=absolute --git-dir --git-common-dir` gives the same line twice, you are in the main
-   folder, which the user works in: switch nothing there. Run `git fetch` if there is a remote, and then run
-   `git worktree add --detach .claude/worktrees/reviewer-<item key in lower case> <commit>`, and read "the folder you were
-   started in" below as that one. Begin each command with `cd <full path of your worktree>`, and give each file by its
-   full path in there. Once your verdict is written, remove the worktree from the main folder:
-   `git worktree remove --force <full path of your worktree>`.
+   folder, which the user works in: switch nothing there. Run `git fetch` if there is a remote. Run
+   `git rev-parse --show-toplevel`, which gives the repo's top folder, also from a subfolder. Then run
+   `git worktree add --detach "<top folder>/.claude/worktrees/reviewer-<item key in lower case>" <commit>`. If that
+   folder is there already, end its name in `-2`. Read "the folder you were started in" below as that one. Begin each
+   command with `cd <full path of your worktree>`, and give each file by its full path in there. Once your verdict is
+   written, remove the worktree from the main folder: `git worktree remove --force <full path of your worktree>`.
 2. Work only in the folder you were started in. Check out the commit without its branch
    (`git switch --detach <commit>`), after `git fetch` if there is a remote. The worker may still have the branch open.
 3. Install the dependencies and run the tests yourself. They have to pass, and would fail without the change.
