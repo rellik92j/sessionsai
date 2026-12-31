@@ -292,6 +292,8 @@ test('the prompt: about the new files, with the old ones, the older kind and the
     'The agents in `.claude/agents/` are of an older kind, with how work is done mixed in all through: `worker.md` and `orchestrator.md`.',
     'are in `.claude/agents-new/`. In `.claude/agents-new/template-1/` is the older kind',
     'A word in double braces there marks a line I changed by hand: what mine says on that line is a difference too, like the others.',
+    // A blank can be on lines the user didn't change, but one of those can also have another change of the user's.
+    'Where the same word is on several lines of a file, list them as one difference, but anything else I changed on such a line is a difference of its own.',
     'Copy `worker.md` and `orchestrator.md` from `.claude/agents-new/` over mine',
     // tailor.md's sentence that these are the exceptions to.
     'Step 5 says to change only the part, and no other file.** Here that has two exceptions',

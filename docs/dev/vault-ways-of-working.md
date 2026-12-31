@@ -104,11 +104,16 @@ in Auto mode, with Claude Code 2.1.358, once each. They cost $0.99 by Claude Cod
 from the command itself (runs `t1` to `t4` of the script). The rest was as in the trial above: a throwaway folder and vault,
 the ticket desk, and none of the user's settings, plugins or servers.
 
-**Which wording was tried.** `tailor.md` as it ships now, in all four runs. `changeover.md` as it ships now only in `t4`. `t3`
-had an earlier wording, with one sentence the wrong way round: that a word in double braces in the older kind is no difference.
-Such a word is left only on a line the user changed by hand, so that change would have been lost without a word. `t3`'s
-folder had no such line, so it couldn't show this. A review found it, and `t4` is the changeover again with the sentence put
-right and such a line in two files.
+**Which wording was tried.** `tailor.md` as it ships now, in all four runs. `changeover.md` as it ships now in none: `t4`
+had all of it but half a sentence. `t3` had an earlier wording, with one sentence the wrong way round: that a word in double
+braces in the older kind is no difference. Such a word is left only where the user changed a line by hand, so that change would
+have been lost without a word. `t3`'s folder had no such line, so it couldn't show this. A review found it, and `t4` is the
+changeover again with the sentence put right and such a line in two files.
+
+**Not tried: the half sentence added after `t4`.** Where the same word is on several lines of a file, `t4`'s wording had them
+listed as one difference, and no more. That could hide a rule the user had added on one of those lines. The text now adds that
+anything else changed on such a line is a difference of its own. `t4`'s folder had no word on several lines, so it says nothing
+about either wording.
 
 What is new in the messages since the drafts:
 
