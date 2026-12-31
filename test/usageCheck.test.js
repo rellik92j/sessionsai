@@ -337,7 +337,7 @@ test("the check's process is killed with what it started (SA-775)", async (t) =>
   // unless they are detached, which Claude Code does not: detached there, a plain kill leaves it. Elsewhere detached
   // would take it out of the process group that the check ends.
   const script =
-    "const c = require('child_process').spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore', windowsHide: true, detached: process.platform === 'win32' }); console.log(c.pid); setInterval(() => {}, 1000);";
+    "const c = require('child_process').spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore', windowsHide: true, detached: process.platform === 'win32' }); console.log(String(c.pid)); setInterval(() => {}, 1000);";
   const proc = spawnUsageCheck(process.execPath, ['-e', script], ROOT);
   const exited = new Promise((r) => proc.on('exit', r));
   const pid = Number(await new Promise((r) => proc.stdout.on('data', (d) => r(String(d)))));
