@@ -7,7 +7,8 @@ const { emitCut, halves } = require('./helpers/splitOutput');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { UsageChecker, spawnUsageCheck, USAGE_CHECK_ARGS, USAGE_CHECK_DIR_OLD_MS, USAGE_AUTO_CHECK_MS, autoCheckDue, shortReason } = require('../out/usageCheck');
+const { UsageChecker, spawnUsageCheck, USAGE_CHECK_ARGS, USAGE_AUTO_CHECK_MS, autoCheckDue, shortReason } = require('../out/usageCheck');
+const { SHORT_CHECK_DIR_OLD_MS } = require('../out/shortCheck');
 
 /** Every check folder these tests make goes under this one, removed at the end. */
 const ROOT = fs.mkdtempSync(path.join(os.tmpdir(), 'usage-check-test-'));
@@ -36,7 +37,8 @@ const BILLING = Object.fromEntries(
     .map((l) => [l.response.request_id, l]),
 );
 
-function fakeSpawner({ exitOnEnd = true } = {}) {
+/** `settings`: what a get_settings request is answered with at once (no key helper set by default); null for no answer. */
+function fakeSpawner({ exitOnEnd = true, settings = { effective: {} } } = {}) {
   const spawns = [];
   const spawn = (exe, args, cwd, ...rest) => {
     // Only the chat process gets an env to add (file checkpoints, SA-322): this spawn inherits the environment unchanged.
@@ -46,7 +48,11 @@ function fakeSpawner({ exitOnEnd = true } = {}) {
     child.ended = false;
     child.killed = false;
     child.stdin = Object.assign(new EventEmitter(), {
-      write: (s) => child.written.push(s),
+      write: (s) => {
+        child.written.push(s);
+        const { request, request_id } = JSON.parse(s);
+        if (settings && request.subtype === 'get_settings') child.say({ type: 'control_response', response: { subtype: 'success', request_id, response: settings } });
+      },
       end: () => {
         child.ended = true;
         if (exitOnEnd) setImmediate(() => child.emit('exit', 0, null));
@@ -240,8 +246,6 @@ test('a setup-token subscription, which gets the same get_usage reply as an API 
   spawns[2].child.say({ type: 'control_response', response: { subtype: 'error', request_id: initId, error: 'Unsupported request: initialize' } });
   spawns[2].child.answer(NO_LIMITS);
   assert.deepEqual(await done, { ok: false, error: 'This login has no plan usage limits to show.' });
-  // The first one still waits to hear whether a key helper is set.
-  checker.dispose();
 });
 
 /** Waits until `f` returns something truthy, and returns it. */
@@ -254,12 +258,16 @@ async function until(f) {
   assert.fail(`never: ${f}`);
 }
 
-/** A check answered as `login`, by a process that stays until it is killed or its stdin is closed. */
+/**
+ * A check answered as `login` (undefined: `initialize` is refused), by a process that stays until it is killed or its
+ * stdin is closed. It answers get_settings only where a test does.
+ */
 async function answered(login, overrides) {
-  const c = makeChecker({ helperMs: 60_000, helperAskMs: 5, exitMs: 60_000, ...overrides });
+  const c = makeChecker({ helperMs: 60_000, helperAskMs: 5, exitMs: 60_000, ...overrides }, fakeSpawner({ settings: null }));
   const done = c.checker.check();
   const { child, cwd } = c.spawns[0];
-  child.account(login);
+  if (login) child.account(login);
+  else child.say({ type: 'control_response', response: { subtype: 'error', request_id: JSON.parse(child.written[0]).request_id, error: 'made up' } });
   child.answer(NO_LIMITS);
   return { ...c, child, cwd, result: await done };
 }
@@ -309,19 +317,19 @@ test('closing the window while a key helper is waited for ends every check still
   await until(() => !fs.existsSync(cwd) && !fs.existsSync(spawns[1].cwd));
 });
 
+/** Answers the check's get_settings, its first request after the answer. */
+const settings = (child, response) => {
+  const [subtype, id] = child.later()[0];
+  assert.equal(subtype, 'get_settings');
+  child.say({ type: 'control_response', response: { request_id: id, ...response } });
+};
+const HELPER_SET = { subtype: 'success', response: { effective: { apiKeyHelper: 'made-up-command' } } };
+
 test('a setup-token login is not killed when no key helper is set; with one, the helper gets its time (SA-843)', async () => {
-  const settings = (child, response) => {
-    const [subtype, id] = child.later()[0];
-    assert.equal(subtype, 'get_settings');
-    child.say({ type: 'control_response', response: { request_id: id, ...response } });
-  };
-  // No helper set, and a CLI that refuses the question.
-  for (const response of [{ subtype: 'success', response: { effective: {} } }, { subtype: 'error', error: 'Unsupported request: get_settings' }]) {
-    const { child, cwd } = await answered('setup-token');
-    settings(child, response);
-    assert.deepEqual([child.ended, child.killed], [true, false]);
-    await until(() => !fs.existsSync(cwd));
-  }
+  const none = await answered('setup-token');
+  settings(none.child, { subtype: 'success', response: { effective: {} } });
+  assert.deepEqual([none.child.ended, none.child.killed], [true, false]);
+  await until(() => !fs.existsSync(none.cwd));
   const { child, cwd, logs } = await answered('setup-token');
   settings(child, { subtype: 'success', response: { effective: { apiKeyHelper: 'made-up-command', env: { X: 'made-up-secret' } } } });
   assert.deepEqual([child.ended, child.killed], [false, false]);
@@ -330,6 +338,32 @@ test('a setup-token login is not killed when no key helper is set; with one, the
   assert.deepEqual([child.ended, child.killed], [true, false]);
   await until(() => !fs.existsSync(cwd));
   assert.ok(!/made-up/.test(logs.join('\n')), 'the settings are not logged');
+});
+
+test('a login that does not name the key helper is no sign that it has finished: only the settings can say none is set (SA-842)', async () => {
+  // Claude Code starts a helper on these too, and never says when it has ended. Undefined: `initialize` is refused.
+  for (const login of ['bedrock', 'vertex', 'api-key', 'console', 'no-login', 'no-account', undefined]) {
+    const none = await answered(login);
+    settings(none.child, { subtype: 'success', response: { effective: {} } });
+    assert.deepEqual([none.child.ended, none.child.killed], [true, false], `${login}: no helper set`);
+    await until(() => !fs.existsSync(none.cwd));
+
+    // One set, or a CLI that doesn't say: the usage line has its answer, and the process is ended with what it started.
+    for (const response of [HELPER_SET, { subtype: 'success', response: {} }, { subtype: 'error', error: 'Unsupported request: get_settings' }]) {
+      const { checker, child, cwd, logs } = await answered(login, { helperMs: 60 });
+      assert.equal(checker.busy, false);
+      settings(child, response);
+      const [, id] = await until(() => child.later()[1]);
+      if (login) child.account(login, id);
+      else child.say({ type: 'control_response', response: { subtype: 'error', request_id: id, error: 'made up' } });
+      assert.deepEqual([child.ended, child.killed], [false, false], `${login}: may still be running`);
+      await until(() => child.killed);
+      assert.equal(child.ended, false, `${login}: never left to exit by itself`);
+      await until(() => !fs.existsSync(cwd));
+      assert.ok(!/was still running|made-up/.test(logs.join('\n')), logs.join('\n'));
+      assert.ok(logs.some((l) => /apiKeyHelper may still have been running/.test(l)), logs.join('\n'));
+    }
+  }
 });
 
 test("the check's process is killed with what it started (SA-775)", async (t) => {
@@ -404,7 +438,7 @@ test("a check's folder that could not be removed goes later, or at the next chec
   const [old, young, full] = ['old', 'young', 'full'].map((n) => path.join(ROOT, `sessionsai-usage-${n}`));
   for (const dir of [old, young, full]) fs.mkdirSync(dir);
   fs.writeFileSync(path.join(full, 'x'), '');
-  const then = new Date(Date.now() - USAGE_CHECK_DIR_OLD_MS - 60_000);
+  const then = new Date(Date.now() - SHORT_CHECK_DIR_OLD_MS - 60_000);
   for (const dir of [old, full]) fs.utimesSync(dir, then, then);
   await run(c, 1);
   assert.deepEqual([cwd, old, young, full].map((dir) => fs.existsSync(dir)), [false, false, true, true]);

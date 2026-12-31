@@ -4195,8 +4195,7 @@ function startWorkerScenarios() {
       prompt: 'E2E vault worker continued',
       async run(ctx) {
         const { key } = await withOutsideWriter(ctx.s, (svc) => svc.createItem({ project: 'DEMO', summary: 'E2E worker continued' }));
-        const handId = 'e2e00000-0000-4000-8000-000000604604';
-        let handLog;
+        const handLogs = [];
         /** The one `--settings` file on a command line; undefined for none. */
         const settingsFile = (argv) => {
           assert(argv.filter((a) => a === '--settings').length <= 1, `--settings is there twice: ${JSON.stringify(argv)}`);
@@ -4258,6 +4257,7 @@ function startWorkerScenarios() {
             await (await itemPanel(ctx, key)).locator('.start-worker').click();
             const first = await waitFor('the worker to start', () => eventsSince(ctx, since).find((e) => e.event === 'start' && e.args.includes('--agent')), 30_000);
             const cwd = (await waitFor('the start to be recorded', () => eventsSince(ctx, since).find((e) => e.event === 'vault-start-worker' && e.key === key), 20_000)).cwd;
+            assertSettings(settingsFile(first.args) ?? '{}', 'the first start');
             await waitFor("the worker's first turn to end", () => eventsSince(ctx, since).find((e) => e.event === 'turn-end' && e.session === first.session), 30_000);
             await resetWorkbench(ctx.page);
             await waitFor("the worker's process to end with its tab", () => eventsSince(ctx, since).find((e) => e.event === 'exit' && e.session === first.session), 20_000);
@@ -4282,25 +4282,35 @@ function startWorkerScenarios() {
             assert(resumed.argv[0] === '--mcp-config' && resumed.argv[2] === '--settings' && resumed.argv.slice(4).join(' ') === `--resume ${worker.id}`, `Resume ran ${JSON.stringify(resumed.argv)}`);
             assertSettings(resumed.argv[3], 'Resume');
 
-            // A worktree of the same repo that SessionsAI did not make.
-            const byHand = path.join(repo, '.claude', 'worktrees', 'by-hand');
-            execFileSync('git', ['worktree', 'add', '-q', '--detach', byHand], { cwd: repo, stdio: 'pipe' });
-            const dir = path.join(ctx.s.claudeConfig, 'projects', projectDirName(byHand));
-            mkdirSync(dir, { recursive: true });
-            handLog = path.join(dir, `${handId}.jsonl`);
-            writeFileSync(handLog, linkedLog({ id: handId, cwd: byHand }, { prompt: 'E2E vault session in a worktree made by hand', branch: 'e2e-by-hand', hoursAgo: 2 }));
-            // A log just written reads as one open somewhere else.
-            const old = new Date(Date.now() - 2 * 3_600_000);
-            utimesSync(handLog, old, old);
-            // A project other than the workspace's starts collapsed.
-            await (await sidebar(ctx)).locator('.group').filter({ hasText: 'by-hand' }).locator('.group-header').click({ timeout: 20_000 });
-            const other = await chatStart({ ...ctx, id: handId, title: 'E2E vault session in a worktree made by hand' }, 'Go on here.');
-            assert(settingsFile(other.args) === undefined, `a session in a worktree made by hand got ${JSON.stringify(other.args)}`);
+            /** Continues a session in `name`, a worktree of the same repo that SessionsAI did not make: it gets no settings. */
+            const inWorktree = async (name, id, prompt) => {
+              const dir = path.join(repo, '.claude', 'worktrees', name);
+              execFileSync('git', ['worktree', 'add', '-q', '--detach', dir], { cwd: repo, stdio: 'pipe' });
+              const logs = path.join(ctx.s.claudeConfig, 'projects', projectDirName(dir));
+              mkdirSync(logs, { recursive: true });
+              const log = path.join(logs, `${id}.jsonl`);
+              handLogs.push(log);
+              writeFileSync(log, linkedLog({ id, cwd: dir }, { prompt, branch: 'e2e-by-hand', hoursAgo: 2 }));
+              // A log just written reads as one open somewhere else.
+              const old = new Date(Date.now() - 2 * 3_600_000);
+              utimesSync(log, old, old);
+              // A project other than the workspace's starts collapsed.
+              await (await sidebar(ctx)).locator('.group').filter({ hasText: name }).locator('.group-header').click({ timeout: 20_000 });
+              const other = await chatStart({ ...ctx, id, title: prompt }, 'Go on here.');
+              assert(settingsFile(other.args) === undefined, `a session in ${name} got ${JSON.stringify(other.args)}`);
+            };
+            await inWorktree('by-hand', 'e2e00000-0000-4000-8000-000000604604', 'E2E vault session in a worktree made by hand');
             assert(!(await toastText(ctx)).includes('could not be passed'), `a warning shows: ${await toastText(ctx)}`);
+
+            // One that looks like a worker's, with no record of it: told, with what to do (SA-853).
+            await resetWorkbench(ctx.page);
+            const from = Date.now();
+            await inWorktree('worker-demo-99-abc123', 'e2e00000-0000-4000-8000-000000853853', 'E2E vault session with no record of its worktree');
+            await waitFor('the warning', async () => (await toastsSince(ctx, from)).some((t) => /could not be passed .*SessionsAI has no record that it made that worktree\..* start a new worker on DEMO-99, or commit the settings/.test(t.text)), 10_000);
             await resetWorkbench(ctx.page);
           });
         } finally {
-          if (handLog) rmSync(handLog, { force: true });
+          for (const log of handLogs) rmSync(log, { force: true });
           await withOutsideWriter(ctx.s, (svc) => svc.deleteItem(key, false));
         }
       },

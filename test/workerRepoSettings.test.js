@@ -56,7 +56,8 @@ function setup(t, opts = {}) {
   write(repo, 'settings.json', { permissions: { ask: ['SHARED'] } });
   write(repo, 'settings.local.json', { permissions: { deny: ['LOCAL'] } });
   const rec = worktree(repo);
-  const calls = { git: [], log: [], warn: [], asked: 0 };
+  // `passed`: the log's lines on what a start is given, which every start has.
+  const calls = { git: [], log: [], passed: [], warn: [], asked: 0 };
   // `managed`: what Claude Code last answered; `answer`: whether it answers when it is asked.
   const state = { records: [rec], trusted: true, managed: null, answer: async () => true };
   const userFile = path.join(root, 'user-settings.json');
@@ -80,7 +81,7 @@ function setup(t, opts = {}) {
     askManaged: () => (calls.asked++, state.answer()),
     managed: () => state.managed,
     managedWaitMs: opts.managedWaitMs,
-    log: (l) => calls.log.push(l),
+    log: (l) => (/ (is|are) passed to | files to pass to /.test(l) ? calls.passed : calls.log).push(l),
     warn: (m) => calls.warn.push(m),
   });
   /** What one process started in `folder` gets: the settings in its file, or undefined. */
@@ -168,8 +169,6 @@ test('a folder in no worktree Start a Worker made is given nothing, asks git not
   const { root, repo, rec, calls, state, settings, given } = setup(t);
   const byHand = path.join(repo, '.claude', 'worktrees', 'mine');
   git(repo, 'worktree', 'add', '--quiet', '--detach', byHand);
-  // One with a worker's name, but no record.
-  const unrecorded = worktree(repo, 'def456').path;
   // Repos and worktrees of their own inside the worker's, and a link that leads out of it.
   const clone = made(rec.path, 'clone');
   fs.mkdirSync(path.join(clone, 'src'));
@@ -177,7 +176,7 @@ test('a folder in no worktree Start a Worker made is given nothing, asks git not
   git(repo, 'worktree', 'add', '--quiet', '--detach', nested);
   const link = path.join(rec.path, 'link');
   fs.symlinkSync(byHand, link, 'junction');
-  const none = [repo, path.join(repo, '.claude'), byHand, unrecorded, clone, path.join(clone, 'src'), nested, link, root, path.join(root, 'gone'), undefined];
+  const none = [repo, path.join(repo, '.claude'), byHand, clone, path.join(clone, 'src'), nested, link, root, path.join(root, 'gone'), undefined];
   for (const folder of none) {
     assert.equal(settings.prepare(folder), undefined, folder);
     assert.equal(given(folder), undefined, folder);
@@ -186,9 +185,82 @@ test('a folder in no worktree Start a Worker made is given nothing, asks git not
   // A record that names another folder than the one a worker gets is not taken for one.
   state.records = [{ ...rec, path: byHand }];
   assert.equal(given(byHand), undefined);
-  state.records = [];
-  assert.equal(given(rec.path), undefined);
   assert.deepEqual([calls.git, calls.warn, calls.log], [[], [], []]);
+});
+
+test("a worktree that looks like a worker's but has no record is given nothing, and the user is told once what to do (SA-853)", async (t) => {
+  const { root, repo, rec, calls, state, settings, given } = setup(t);
+  state.records = [];
+  const sub = path.join(rec.path, 'src');
+  fs.mkdirSync(sub);
+  const quiet = { quiet: true };
+  assert.equal(settings.prepare(rec.path), undefined);
+  assert.equal(await settings.first(rec.path, false), undefined);
+  assert.deepEqual([calls.warn, calls.log], [[], []], 'nothing is said before a process starts');
+  assert.equal(given(rec.path, quiet), undefined);
+  assert.deepEqual([calls.warn.length, calls.log.length], [0, 1], 'only logged for a ping');
+  for (const folder of [rec.path, sub, rec.path]) assert.equal(given(folder), undefined);
+  assert.equal(given(rec.path, { terminal: true }), undefined);
+  assert.equal(calls.warn.length, 1);
+  assert.equal(
+    calls.warn[0],
+    `The hooks and permission rules of ${repo} could not be passed to the Claude Code session in ${rec.path}: SessionsAI has no record that it made that worktree. The session runs without the ones that are not committed. To have them, start a new worker on DEMO-1, or commit the settings to the repo and bring that commit into the worktree.`,
+  );
+  assert.ok(calls.log.every((l) => l === `Worker on DEMO-1: ${calls.warn[0]}`), calls.log.join('\n'));
+  // Another one is said for itself.
+  const other = worktree(repo, 'def456').path;
+  given(other);
+  assert.equal(calls.warn.length, 2);
+  // Recorded, but its real folder can't be told.
+  state.records = [rec];
+  const lost = setup(t);
+  lost.settings.deps.realFolder = () => undefined;
+  assert.equal(lost.given(lost.rec.path), undefined);
+  assert.match(lost.calls.warn[0], /worker-demo-1-abc123: it can't be told which folder that is\. /);
+
+  // Silent: another repo's worktree, or a repo, in a folder with such a name.
+  calls.warn.length = calls.log.length = 0;
+  state.records = [];
+  const theirs = path.join(path.dirname(rec.path), 'worker-demo-3-abc123');
+  git(made(root, 'other'), 'worktree', 'add', '--quiet', '--detach', theirs);
+  const own = made(path.dirname(rec.path), 'worker-demo-4-abc123');
+  for (const folder of [theirs, own]) assert.equal(given(folder), undefined);
+  assert.deepEqual([calls.warn, calls.log], [[], []]);
+});
+
+test('without a record, nothing is said when the repo has nothing the worktree lacks (SA-853)', async (t) => {
+  const { repo, rec, calls, state, given } = setup(t);
+  state.records = [];
+  fs.rmSync(path.join(repo, '.claude', 'settings.local.json'));
+  write(rec.path, 'settings.json', { permissions: { ask: ['SHARED'] } });
+  given(rec.path);
+  assert.deepEqual([calls.warn, calls.log], [[], []], 'the worktree has the same file');
+  write(repo, 'settings.json', { permissions: { ask: ['CHANGED'] } });
+  given(rec.path);
+  assert.equal(calls.warn.length, 1, 'the repo has a change that is not in it');
+  const none = setup(t);
+  none.state.records = [];
+  fs.rmSync(path.join(none.repo, '.claude', 'settings.json'));
+  write(none.repo, 'settings.local.json', '\n');
+  none.given(none.rec.path);
+  assert.deepEqual([none.calls.warn, none.calls.log], [[], []], 'the repo has no settings');
+});
+
+test('the log says once per worktree and kind of start what is passed, by file, and says so when it changes (SA-853)', async (t) => {
+  const { repo, rec, calls, settings, given } = setup(t);
+  await settings.prepare(rec.path);
+  for (let i = 0; i < 2; i++) given(rec.path);
+  assert.deepEqual(calls.passed, [`Worker on DEMO-1: the settings of ${repo} are passed to ${rec.path}, from .claude/settings.json and .claude/settings.local.json.`]);
+  given(rec.path, { terminal: true });
+  assert.equal(calls.passed.length, 2);
+  fs.rmSync(path.join(repo, '.claude', 'settings.local.json'));
+  write(repo, 'settings.json', {});
+  given(rec.path);
+  assert.equal(calls.passed[2], `Worker on DEMO-1: nothing in .claude/settings.json of ${repo} is passed to ${rec.path}.`);
+  fs.rmSync(path.join(repo, '.claude', 'settings.json'));
+  for (let i = 0; i < 2; i++) given(rec.path);
+  assert.deepEqual(calls.passed.slice(3), [`Worker on DEMO-1: ${repo} has no .claude settings files to pass to ${rec.path}.`]);
+  assert.deepEqual(calls.warn, []);
 });
 
 test("in a worker's worktree inside another one, the inner one's repo counts, in whichever order they are recorded", async (t) => {

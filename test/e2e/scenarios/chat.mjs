@@ -881,7 +881,7 @@ async function newSessionSlashMenu(ctx) {
   assert(started.length === 1, `${started.length} probes started`);
   assert(isWork(ctx, started[0].cwd), `the probe ran in ${started[0].cwd}`);
   await waitFor('the probe to exit', () => probeEvents(ctx, from).some((e) => e.event === 'commands-probe-exit'), 10_000);
-  assert(!probeEvents(ctx, from).some((e) => e.event === 'commands-probe-unexpected'), 'the probe was sent something other than initialize');
+  assert(!probeEvents(ctx, from).some((e) => e.event === 'commands-probe-unexpected'), 'the probe was sent something other than initialize and get_settings');
   assert(!events(ctx.s).some((e) => e.i >= from && e.event === 'start'), 'the menu started Claude Code');
   assert(JSON.stringify(claudeLogs(ctx)) === JSON.stringify(sessionFiles), 'a session log was written');
   await g.fill('#composer-input', '');
@@ -10512,7 +10512,7 @@ const SCENARIOS = [
       assert(path.resolve(started[0].cwd).toLowerCase() === path.resolve(dir).toLowerCase(), `the probe ran in ${started[0].cwd}`);
       assert(started[0].args.includes('--no-session-persistence') && !started[0].args.includes('--resume'), `the probe's args: ${started[0].args.join(' ')}`);
       await waitFor('the probe to exit', () => probeEvents(ctx, from).some((e) => e.event === 'commands-probe-exit'), 10_000);
-      assert(!probeEvents(ctx, from).some((e) => e.event === 'commands-probe-unexpected'), 'the probe was sent something other than initialize');
+      assert(!probeEvents(ctx, from).some((e) => e.event === 'commands-probe-unexpected'), 'the probe was sent something other than initialize and get_settings');
       assert(JSON.stringify(claudeLogs(ctx)) === JSON.stringify(sessionFiles), `the probe wrote a session log: ${JSON.stringify(claudeLogs(ctx).filter((l) => !sessionFiles.includes(l)))}`);
       assert(!events(ctx.s).some((e) => e.i >= from && e.event === 'start'), 'a chat process started');
       // The folder has its list now: a `/` again starts nothing.

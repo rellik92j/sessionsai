@@ -60,13 +60,13 @@ test.after(() => {
 // their own cp.spawn sees, so a defaults probe is set aside here by its args and never reaches them: it is answered by
 // a fake process, with `defaultsProbe.applied` (the model it was asked about, else that `model`), or, while that is
 // unset, it fails as a Claude Code that cannot start does. `defaultsProbe.managed`, when set, is reported as the managed
-// settings it applies (SA-192). While `defaultsProbe.hold` is a promise, the answer waits for it. `defaultsProbes` lists
-// every one started.
+// settings it applies (SA-192). While `defaultsProbe.hold` is a promise, the answer waits for it. `defaultsProbe.pid` is
+// the fake process's id: with 0 a kill reaches its own `kill`, not the system. `defaultsProbes` lists every one started.
 const { EventEmitter: NodeEmitter } = require('events');
 const childProcess = require('child_process');
 const defaultsProbes = [];
 /** What a defaults probe is answered with, set by a test (above). */
-const defaultsProbe = { applied: undefined, managed: undefined, hold: undefined };
+const defaultsProbe = { applied: undefined, managed: undefined, hold: undefined, pid: 0 };
 const isDefaultsProbe = (args, opts) =>
   Array.isArray(args) &&
   !path.basename(String(opts?.cwd ?? '')).startsWith('sessionsai-usage-') &&
@@ -77,7 +77,7 @@ function fakeDefaultsProbe(args, opts) {
   const sources = defaultsProbe.managed ? [{ source: 'policySettings', settings: defaultsProbe.managed }] : undefined;
   const hold = defaultsProbe.hold;
   const child = new NodeEmitter();
-  Object.assign(child, { pid: 0, exitCode: null, signalCode: null, stdout: new NodeEmitter(), stderr: new NodeEmitter() });
+  Object.assign(child, { pid: defaultsProbe.pid, exitCode: null, signalCode: null, stdout: new NodeEmitter(), stderr: new NodeEmitter() });
   const exit = (code, signal = null) => {
     if (child.exitCode === null && child.signalCode === null) {
       Object.assign(child, { exitCode: code, signalCode: signal });
@@ -95,14 +95,14 @@ function fakeDefaultsProbe(args, opts) {
           return exit(1);
         }
         const model = args.includes('--model') ? args[args.indexOf('--model') + 1] : applied.model;
-        const response = { applied: { ...applied, model }, ...(sources ? { sources } : {}) };
+        const response = { effective: {}, applied: { ...applied, model }, ...(sources ? { sources } : {}) };
         child.stdout.emit('data', JSON.stringify({ type: 'control_response', response: { subtype: 'success', request_id: msg.request_id, response } }) + '\n');
       });
       return true;
     },
     end: () => exit(0),
   });
-  defaultsProbes.push({ args, cwd: opts?.cwd, child });
+  defaultsProbes.push({ args, cwd: opts?.cwd, detached: opts?.detached, child });
   return child;
 }
 {

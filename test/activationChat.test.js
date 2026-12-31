@@ -746,6 +746,8 @@ process.stdin.on('data', (d) => {
       out({ type: 'result', subtype: 'success', is_error: false, result: 'ok', duration_ms: 5 });
     } else if (msg.type === 'control_request' && msg.request.subtype === 'get_usage') {
       out({ type: 'control_response', response: { subtype: 'success', request_id: msg.request_id, response: { rate_limits_available: true, rate_limits: { five_hour: { utilization: 55, resets_at: new Date(reset * 1000).toISOString() }, seven_day: { utilization: 11, resets_at: new Date((reset + 86400) * 1000).toISOString() } }, behaviors: null } } });
+    } else if (msg.type === 'control_request' && msg.request.subtype === 'get_settings') {
+      out({ type: 'control_response', response: { subtype: 'success', request_id: msg.request_id, response: { effective: {} } } });
     }
   }
 });
@@ -993,6 +995,8 @@ process.stdin.on('data', (d) => {
         { name: 'user-skill', description: 'A synthetic user skill.', argumentHint: '' },
         { name: 'compact', description: 'Free up context', argumentHint: '', builtin: true },
       ] } } });
+    } else if (msg.request?.subtype === 'get_settings') {
+      out({ type: 'control_response', response: { subtype: 'success', request_id: msg.request_id, response: { effective: {} } } });
     }
   }
 });
@@ -1069,12 +1073,13 @@ setInterval(() => {}, 1000);
     assert.equal(menu.commands.find((c) => c.name === 'user-skill').kind, 'skill');
     assert.equal(menu.commands.find((c) => c.name === 'compact').kind, 'command');
     assert.equal(menu.commands.find((c) => c.name === 'here-skill').description, 'A synthetic skill of this folder. (project)');
-    // Stored for the folder, newest first; the probe was sent initialize alone, and wrote no session log.
+    // Stored for the folder, newest first; the probe was sent no turn, only initialize and whether a key helper is set,
+    // and wrote no session log.
     const stored = state.memento.slashCommands;
     assert.equal(Object.keys(stored).length, 2);
     assert.deepEqual(stored[Object.keys(stored)[0]].commands, ['here-skill', 'user-skill', 'compact']);
     await waitFor(() => spawned[0].exitCode !== null, 'the probe to exit');
-    assert.equal(fs.readFileSync(notes, 'utf8'), 'initialize\n');
+    assert.equal(fs.readFileSync(notes, 'utf8'), 'initialize\nget_settings\n');
     assert.deepEqual(fs.readdirSync(sessionDir), [`${ID}.jsonl`]);
     // The folder has its list: the page asking again starts nothing.
     await panel.onMessage({ command: 'slashCommands' });
@@ -1125,6 +1130,8 @@ process.stdin.on('data', (d) => {
     buf = buf.slice(i + 1);
     if (msg.request?.subtype === 'initialize') {
       process.stdout.write(JSON.stringify({ type: 'control_response', response: { subtype: 'success', request_id: msg.request_id, response: ${JSON.stringify(reply)} } }) + '\\n');
+    } else if (msg.request?.subtype === 'get_settings') {
+      process.stdout.write(JSON.stringify({ type: 'control_response', response: { subtype: 'success', request_id: msg.request_id, response: { effective: {} } } }) + '\\n');
     } else if (msg.type === 'user') {
       process.stdout.write(JSON.stringify({ type: 'system', subtype: 'init', session_id: ${JSON.stringify(IDS.repo)}, model: 'claude-test', permissionMode: 'default', slash_commands: ['here-skill', 'late-skill', 'compact'], skills: ['here-skill', 'late-skill'], terminal_slash_commands: [] }) + '\\n');
       process.stdout.write(JSON.stringify({ type: 'result', subtype: 'success', is_error: false, result: 'ok', duration_ms: 5 }) + '\\n');
@@ -1329,7 +1336,7 @@ test('Plan usage: old figures are checked by themselves while a Claude Code tran
   const projectsDir = path.join(root, 'claude');
   const repo = path.join(root, 'repo');
   const IDS = ['6f6f6f6f-1111-4222-8333-944455556666', '6f6f6f6f-2222-4222-8333-944455556666', '6f6f6f6f-3333-4222-8333-944455556666'];
-  // A stand-in for claude.exe that only answers get_usage (the check), with made-up figures.
+  // A stand-in for claude.exe that only answers get_usage (the check), with made-up figures, and get_settings.
   const standIn = path.join(root, 'stand-in.js');
   fs.writeFileSync(
     standIn,
@@ -1344,6 +1351,8 @@ process.stdin.on('data', (d) => {
     buf = buf.slice(i + 1);
     if (msg.type === 'control_request' && msg.request.subtype === 'get_usage') {
       out({ type: 'control_response', response: { subtype: 'success', request_id: msg.request_id, response: { rate_limits_available: true, rate_limits: { five_hour: { utilization: 31, resets_at: reset } }, behaviors: null } } });
+    } else if (msg.type === 'control_request' && msg.request.subtype === 'get_settings') {
+      out({ type: 'control_response', response: { subtype: 'success', request_id: msg.request_id, response: { effective: {} } } });
     }
   }
 });
@@ -1439,7 +1448,7 @@ test("Plan usage: an API-billed login's check turns the line into this month's A
   const projectsDir = path.join(root, 'claude');
   const repo = path.join(root, 'repo');
   const IDS = ['6e6e6e6e-1111-4222-8333-944455556666', '6e6e6e6e-2222-4222-8333-944455556666'];
-  // A stand-in for claude.exe that only answers initialize and get_usage, as the login the mode file names does (doc
+  // A stand-in for claude.exe that only answers initialize, get_usage and get_settings, as the login the mode file names does (doc
   // section 11): an API key (no file), a plan with figures, a subscription's setup-token, or an Enterprise seat billed
   // by usage that reports its spend.
   const modeFile = path.join(root, 'mode');
@@ -1497,7 +1506,7 @@ process.stdin.on('data', (d) => {
     const msg = JSON.parse(buf.slice(0, i));
     buf = buf.slice(i + 1);
     if (msg.type !== 'control_request') continue;
-    const response = msg.request.subtype === 'initialize' ? { commands: [], account: ACCOUNT } : msg.request.subtype === 'get_usage' ? USAGE : undefined;
+    const response = msg.request.subtype === 'initialize' ? { commands: [], account: ACCOUNT } : msg.request.subtype === 'get_usage' ? USAGE : msg.request.subtype === 'get_settings' ? { effective: {} } : undefined;
     if (response) out({ type: 'control_response', response: { subtype: 'success', request_id: msg.request_id, response } });
   }
 });

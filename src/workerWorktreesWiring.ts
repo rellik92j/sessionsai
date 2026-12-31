@@ -1,26 +1,26 @@
 import { execFile } from 'child_process';
 import { existsSync } from 'fs';
+import * as path from 'path';
 import * as vscode from 'vscode';
 import { e2eEnv } from './e2eEnv';
 import { asAsked, programPath, runGit } from './programs';
 import { vaultGitEnv } from './vaultGitEnv';
 import { AgentVaultHost } from './vaultHost';
 import { realFolder } from './vaultServer';
+import { WORKER_WORKTREES_DIR, WorktreeRecords } from './workerWorktreeRecords';
 import {
   freshStatuses,
   GH_TIMEOUT_MS,
   insideAny,
   isClosed,
   OFFER_WORKTREE_REMOVAL_SETTING,
-  readRecords,
   REMOVE_WORKER_WORKTREES_COMMAND,
   WORKER_WORKTREES_STATE,
   WorkerWorktreeCleaner,
-  WorkerWorktreeRecord,
 } from './workerWorktrees';
 
 /**
- * The VS Code side of removing the worktrees Start a Worker made (SA-459): the records in globalState, gh, what the
+ * The VS Code side of removing the worktrees Start a Worker made (SA-459): where the records are, gh, what the
  * window has open in a folder, the toast on a vault change, the Remove Finished Worker Worktrees… command, and the
  * `worker-settings/` sweep. The rule itself is in workerWorktrees.ts.
  */
@@ -38,6 +38,7 @@ const SWEEP_EVERY_MS = 30 * 60_000;
 
 export interface WorkerWorktreesWiring {
   host: AgentVaultHost;
+  records: WorktreeRecords;
   git(args: string[], cwd: string, timeoutMs?: number): Promise<string>;
   /** Folders of the open transcript tabs. */
   openFolders(): string[];
@@ -107,12 +108,21 @@ function inUse(p: string, w: WorkerWorktreesWiring): string | undefined {
   return undefined;
 }
 
-/** The worktrees Start a Worker made, as every window records them. */
-export const recordedWorktrees = (context: vscode.ExtensionContext): WorkerWorktreeRecord[] =>
-  readRecords(context.globalState?.get<unknown>(WORKER_WORKTREES_STATE));
+/** The records of the worktrees Start a Worker made. */
+export const worktreeRecords = (context: vscode.ExtensionContext, log: (line: string) => void): WorktreeRecords =>
+  new WorktreeRecords(
+    context.globalStorageUri && path.join(context.globalStorageUri.fsPath, WORKER_WORKTREES_DIR),
+    {
+      get: () => context.globalState?.get<unknown>(WORKER_WORKTREES_STATE),
+      update: (list) => Promise.resolve(context.globalState?.update(WORKER_WORKTREES_STATE, list)),
+    },
+    log,
+  );
 
 export function registerWorkerWorktrees(context: vscode.ExtensionContext, w: WorkerWorktreesWiring): WorkerWorktreeCleaner {
-  const records = () => recordedWorktrees(context);
+  const records = w.records.all;
+  // Those an older version kept get their files now.
+  records();
   const cleaner = new WorkerWorktreeCleaner({
     git: w.git,
     gh,
@@ -122,7 +132,7 @@ export function registerWorkerWorktrees(context: vscode.ExtensionContext, w: Wor
     itemStatus: async (key) => (await w.host.fresh(key)).item?.status,
     inUse: (p) => inUse(p, w),
     records,
-    save: (list) => Promise.resolve(context.globalState?.update(WORKER_WORKTREES_STATE, list)),
+    drop: (paths) => w.records.drop(paths),
     offerOn: () => w.config().get<boolean>(OFFER_WORKTREE_REMOVAL_SETTING, true) !== false,
     turnOfferOff: () => Promise.resolve(w.config().update(OFFER_WORKTREE_REMOVAL_SETTING, false, vscode.ConfigurationTarget.Global)),
     toast: (message, actions) => Promise.resolve(vscode.window.showInformationMessage(message, ...actions)),

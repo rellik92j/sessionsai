@@ -114,6 +114,30 @@ A mod you installed in Claude Code can also approve a call before the question i
 
 **Commit the file if you want the rules everywhere.** **Start a Worker** passes them on to a worker in its own worktree even when they are not committed, and so does SessionsAI when you [continue the worker's session](#continuing-a-workers-session) later. A worktree you make yourself has only what is committed.
 
+## Adding another project
+
+One agent vault can hold several projects, each with agents in a repo of its own. SessionsAI itself makes only the first project, when it creates the vault. For another one, ask Claude to make it, and then add agents to its repo:
+
+1. **Ask Claude for the project**, in a session that [has the vault](#turning-it-on). Give it a name and a key of 2 to 10 letters and digits: "Create a project named Web shop in the agent vault, with the key SHOP."
+2. **Run SessionsAI: Add Agents to a Repo…**, pick the new project, then its repo. The command asks for the project only when the vault has more than one. With one, it adds agents for that project, whichever repo you pick, so make the new project first.
+3. **Check that the question names the new project**, such as "Add agents for SHOP to …?", and click **Add**.
+4. **Click Use for SHOP's Workers** in the message that follows. [Start a Worker](#starting-a-worker-on-an-item) then starts the new project's workers in this repo, and the first project's in its own.
+
+### If a repo got another project's agents
+
+The project's key is written in the agents' files, so they keep working on that project. Adding agents again doesn't change that, even if you pick the right project, because files that are already there stay as they are. To put it right:
+
+1. **Delete `worker.md`, `reviewer.md` and `orchestrator.md`** from the repo's `.claude/agents/` folder. First copy anything you changed in them. Delete all three: one that you leave still works on the other project.
+2. **Follow the steps above** for the new project.
+3. **Check where the other project's workers start.** If you clicked **Use for … Workers** for it in this repo, they start here now, and adding agents to its own repo again doesn't undo that. Correct its `folder` in `claudeSessions.agentVault.projects`, in your user settings:
+
+```json
+"claudeSessions.agentVault.projects": {
+  "APP": { "folder": "C:/code/app", "agent": "worker" },
+  "SHOP": { "folder": "C:/code/web-shop", "agent": "worker" }
+}
+```
+
 ## Turning it on
 
 1. Set `claudeSessions.agentVault.folder` to your agent vault's folder: the one with `PROTOCOL.md` at its root. If you have none, [create one](#getting-started-creating-an-agent-vault).
@@ -477,7 +501,7 @@ When something you would notice is left out, the message that says the worker st
 
 You can close a worker's tab or terminal and go on later, also after a restart of VS Code. As long as the worktree is there, SessionsAI reads the repo's settings files again and passes them in as it did [when the worker started](#starting-a-worker-on-an-item), whenever it starts Claude Code there: for **Chat here**, **Resume Session**, **Continue in terminal**, a message sent to a terminal, a new session or handoff in the worktree, and [keeping a session warm](usage-and-cost.md#keep-the-prompt-cache-warm). They are the settings as they are now, so a rule you added since the worker started counts too.
 
-SessionsAI can't pass them when it doesn't start Claude Code itself: in the Claude Code extension's own chat, with **Copy Resume Command**, or when you type `claude --resume` yourself. A session there has only what Claude Code loads in the worktree. The same goes for a worktree you made yourself. If the settings can't be read or passed, the session starts without them, and a warning says why.
+SessionsAI can't pass them when it doesn't start Claude Code itself: in the Claude Code extension's own chat, with **Copy Resume Command**, or when you type `claude --resume` yourself. A session there has only what Claude Code loads in the worktree. The same goes for a worktree you made yourself. If the settings can't be read or passed, the session starts without them, and a warning says why. If SessionsAI has no record that it made a worker's worktree, it passes nothing there, and the warning says so: start a new worker on the item, or commit the settings to the repo and bring that commit into the worktree.
 
 A newer Claude Code can also refuse the settings SessionsAI passes, and then none of the repo's hooks and permission rules passed on apply. In **Chat here**, SessionsAI stops the reply when that happens, and the tab and a warning name the key that Claude Code doesn't accept. If you send the message again, it runs without those hooks and rules. When Claude Code restarts in the same tab, which a change of permission mode or effort can do, the first reply after that is stopped again. To have them apply, first take the key out of the repo's `.claude` settings files and choose **End chat**; your next message starts Claude Code with the rest. In a terminal, SessionsAI can't tell.
 

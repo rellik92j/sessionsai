@@ -9,7 +9,8 @@ import { itemsUnlisted } from './vaultHost';
  *
  * A worktree is SessionsAI's only when a record written as it was made names it, its folder is still
  * `<repo>/.claude/worktrees/worker-<key>-<6 hex>`, and git still lists it as a worktree of that repo. Any other
- * worktree, an agent's or the user's own, is never looked at. A lost record only ever leaves a worktree in place.
+ * worktree, an agent's or the user's own, is never looked at. A lost record only ever leaves a worktree in place. The
+ * records are kept in workerWorktreeRecords.ts.
  *
  * It may go when, read fresh: it is not locked; no other worktree is inside it; its item is done or disregarded, in the
  * vault the record names, since another vault can have an item with the same key (SA-548; vaults are told apart by
@@ -26,7 +27,7 @@ import { itemsUnlisted } from './vaultHost';
 
 export const OFFER_WORKTREE_REMOVAL_SETTING = 'agentVault.offerWorkerWorktreeRemoval';
 export const REMOVE_WORKER_WORKTREES_COMMAND = 'claudeSessions.vault.removeWorkerWorktrees';
-/** The globalState key the records are kept under. */
+/** The globalState key older versions kept the records under (workerWorktreeRecords.ts). */
 export const WORKER_WORKTREES_STATE = 'agentVault.workerWorktrees';
 /** How long gh may take to say whether a branch has an open PR; longer counts as "can't tell". */
 export const GH_TIMEOUT_MS = 15_000;
@@ -97,7 +98,13 @@ export function namedLikeOurs(rec: WorkerWorktreeRecord): boolean {
   return !!key && samePath(path.dirname(rec.path), path.join(rec.repo, '.claude', 'worktrees')) && new RegExp(`^worker-${key}-[0-9a-f]{6}$`).test(path.basename(rec.path));
 }
 
-/** The records kept in globalState, with anything that is not one left out. */
+/** The item key in the name of `dir`, when it is named and placed as Start a Worker does it, as far as that shows without a record. */
+export function workerFolderKey(dir: string): string | undefined {
+  const [worktrees, claude] = [path.dirname(dir), path.dirname(path.dirname(dir))].map((p) => path.basename(p).toLowerCase());
+  return worktrees === 'worktrees' && claude === '.claude' ? /^worker-([a-z0-9-]+)-[0-9a-f]{6}$/.exec(path.basename(dir))?.[1].toUpperCase() : undefined;
+}
+
+/** The records in `raw`, a list, with anything that is not one left out. */
 export function readRecords(raw: unknown): WorkerWorktreeRecord[] {
   if (!Array.isArray(raw)) {
     return [];
@@ -113,14 +120,6 @@ export function readRecords(raw: unknown): WorkerWorktreeRecord[] {
       (r.vaultUnresolved === undefined || (r.vaultUnresolved === true && r.vault !== undefined)) &&
       typeof r.createdAt === 'number',
   );
-}
-
-export function withRecord(list: readonly WorkerWorktreeRecord[], rec: WorkerWorktreeRecord): WorkerWorktreeRecord[] {
-  return [...list.filter((r) => !samePath(r.path, rec.path)), rec];
-}
-
-export function withoutRecord(list: readonly WorkerWorktreeRecord[], p: string): WorkerWorktreeRecord[] {
-  return list.filter((r) => !samePath(r.path, p));
 }
 
 /**
@@ -465,7 +464,8 @@ export const insideAny = (p: string, folders: readonly string[]): boolean => fol
 
 export interface CleanerDeps extends WorktreeCheckDeps {
   records(): WorkerWorktreeRecord[];
-  save(list: WorkerWorktreeRecord[]): Promise<void>;
+  /** Drops the records of the worktrees at `paths`, which are gone. */
+  drop(paths: string[]): Promise<void>;
   /** Whether the toast is wanted (the offer setting). */
   offerOn(): boolean;
   turnOfferOff(): Promise<void>;
@@ -502,16 +502,6 @@ export class WorkerWorktreeCleaner {
 
   constructor(private readonly d: CleanerDeps) {}
 
-  /** Records a worktree Start a Worker just made. */
-  async add(rec: WorkerWorktreeRecord): Promise<void> {
-    await this.d.save(withRecord(this.d.records(), rec));
-  }
-
-  /** Drops the record of one that was removed again. */
-  async drop(dir: string): Promise<void> {
-    await this.d.save(withoutRecord(this.d.records(), dir));
-  }
-
   /** Every record checked, with the gone ones dropped from the list. */
   async scan(only?: (rec: WorkerWorktreeRecord) => boolean): Promise<Array<{ rec: WorkerWorktreeRecord; verdict: WorktreeVerdict }>> {
     const out: Array<{ rec: WorkerWorktreeRecord; verdict: WorktreeVerdict }> = [];
@@ -523,8 +513,7 @@ export class WorkerWorktreeCleaner {
     }
     const gone = out.filter((r) => !r.verdict.remove && r.verdict.gone).map((r) => r.rec.path);
     if (gone.length) {
-      // Read again just before the write, so a record another window added meanwhile is kept.
-      await this.d.save(this.d.records().filter((r) => !gone.some((g) => samePath(g, r.path))));
+      await this.d.drop(gone);
     }
     return out.filter((r) => r.verdict.remove || !r.verdict.gone);
   }
@@ -549,7 +538,7 @@ export class WorkerWorktreeCleaner {
     this.busy = true;
     let ready: Array<{ rec: WorkerWorktreeRecord; verdict: WorktreeVerdict }>;
     try {
-      ready = (await this.scan((r) => candidates.includes(r))).filter((r) => r.verdict.remove);
+      ready = (await this.scan((r) => candidates.some((c) => samePath(c.path, r.path)))).filter((r) => r.verdict.remove);
     } finally {
       this.busy = false;
     }
@@ -659,7 +648,7 @@ export class WorkerWorktreeCleaner {
       }
     }
     if (dropped.length) {
-      await this.d.save(this.d.records().filter((r) => !dropped.some((p) => samePath(p, r.path))));
+      await this.d.drop(dropped);
     }
     const done = removed ? `Removed ${removed === 1 ? '1 worker worktree' : `${removed} worker worktrees`}.` : '';
     const not = failed.length ? ` Not removed: ${failed.join('; ')}.` : '';

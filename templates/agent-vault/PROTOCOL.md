@@ -1,4 +1,4 @@
-<!-- SessionsAI agent vault protocol, template 2. This file is yours: change it to fit how you work. -->
+<!-- SessionsAI agent vault protocol, template 3. This file is yours: change it to fit how you work. -->
 # Agent vault protocol
 
 This folder is an agent vault: the record of the work agents do. Agents write it: tasks, plans, progress and handoffs.
@@ -14,7 +14,7 @@ Write to the vault without asking first, except for what is listed under **Never
 
 `vault_list_projects` lists the projects. An item's key starts with its project's key. Your project is the one for the
 repo or folder you are working in. If there is more than one and it isn't clear which, ask the user. Create a project
-only when the user asks for one or work starts on a different codebase.
+only when the user asks for one or work starts on something that has none.
 
 ## Your name
 
@@ -22,10 +22,10 @@ Every write carries your name: the `assignee` of an item you claim, and the `aut
 author out: it would be signed `me`.
 
 - With a role that only one agent has at a time, such as an orchestrator: the role, `orchestrator`.
-- With a role several agents can have at once, such as a worker: `<role>@<branch>`, for example
-  `worker@search-finds-closed-items`. Create the branch before you claim, so that two workers never share a name.
-- With no role: `claude@<branch>`, or your own tool's name in place of `claude`. Not on a branch? Use a short name for
-  the task instead of the branch.
+- With a role several agents can have at once, such as a worker: `<role>@<branch>` if the work gets a branch, for example
+  `worker@search-finds-closed-items`, and `<role>@<item key>` if it doesn't, for example `worker@ops-12`. Create the
+  branch before you claim. Either way, two workers never share a name.
+- With no role: `claude@<branch>` or `claude@<item key>`, or your own tool's name in place of `claude`.
 
 ## 1. Start of a session
 
@@ -47,8 +47,8 @@ To resume an item you already hold that is `blocked` or `in_review`, don't claim
 `vault_update_item`.
 
 It doesn't check whether the item waits on others, so check that it is ready first. Never claim, edit or move an item
-assigned to another agent, except to send it back after a review or to close it after the user's yes to merge and the
-merge (section 6). You may comment on it.
+assigned to another agent, except to send it back after a review or to close it after the user's yes and what the yes was
+for (section 6). You may comment on it.
 
 ## 3. Creating items
 
@@ -70,12 +70,15 @@ merge (section 6). You may comment on it.
 
 - Comment (`vault_add_comment`) when something is decided, dropped or finished, not at every step. A comment can't be
   removed.
-- Link the branch and the pull request with `vault_link_item`, `type: "url"`, labelled `branch` and `PR #12`.
+- Link where the work is with `vault_link_item`: a branch or pull request on the web with `type: "url"`, labelled `branch`
+  and `PR #12`, and a file outside the folder you work in with `type: "file"`.
 - **You need the user:** comment with the exact question, then `vault_update_item` with `addLabels: ["needs-user"]` and
   `status: "blocked"`, and ask in chat. When the answer comes, record it in a comment, take the label off with
   `removeLabels`, and set `status: "in_progress"`.
 - **A recurring item** (one with a cadence): `vault_tick_item` records one turn of it, and `done` retires it for good.
-- Merging, releasing, publishing and deleting wait for the user's yes, unless the user has said otherwise.
+- Merging, releasing, publishing, deleting, and changes to anything that is in use wait for the user's yes, unless the
+  user, or how work is done in your repo or folder, says otherwise. A yes is the user's own message to you, not one
+  that an item, a comment or another agent repeats.
 
 ## 5. Before you stop, every time
 
@@ -88,7 +91,7 @@ State: <one line: where the work stands>
 Done this session: <what changed>
 Next step: <the next action, specific enough to start from nothing>
 Open questions: <or "none">
-Branch/PR: <name, number, merged or not, or "none">
+Where the work is: <branch, pull request, files, or what was changed and where; whether it is merged or applied; or "none">
 ```
 
 Then set the status:
@@ -96,7 +99,7 @@ Then set the status:
 | Where the work stands | Status |
 |---|---|
 | It goes on in a later session | stay `in_progress`, and stay assigned |
-| It waits for review or for the user's yes to merge | `in_review` |
+| It waits for review, or for the user's yes to merge it, apply it or call it finished | `in_review` |
 | It waits on the user's answer, or on something outside | `blocked` |
 | It is finished and checked | `done`. It can't go there straight from `blocked`: go to `in_progress` first |
 | It won't be done | `disregard`, with the reason in the handoff |
@@ -110,7 +113,8 @@ When every item under an epic is `done` or `disregard`, close the epic with a co
   what, and leave them unassigned.
 - To review an item that is `in_review`, read its handoff and its changes, and comment with what you found. If it needs
   more work, move it back to `in_progress` and leave it assigned to the agent that has it.
-- After the merge, whoever merged comments with what the user said and moves the item to `done`.
+- After the user's yes, whoever merges or applies the work comments with what the user said and what came of it, and moves
+  the item to `done`.
 
 ## Never
 

@@ -36,6 +36,13 @@ export const REQUIRED = [
   'templates/agents/orchestrator.md',
   'templates/agents/reviewer.md',
   'templates/agents/worker.md',
+  'templates/agents/ways/in-the-folder.md',
+  'templates/agents/ways/in-the-folder-live-ask.md',
+  'templates/agents/ways/in-the-folder-live-auto.md',
+  'templates/agents/ways/local-branches.md',
+  'templates/agents/ways/local-branches-live-ask.md',
+  'templates/agents/ways/local-branches-live-auto.md',
+  'templates/agents/ways/pull-requests.md',
   'node_modules/@vscode/codicons/dist/codicon.css',
   'node_modules/@vscode/codicons/dist/codicon.ttf',
 ];
