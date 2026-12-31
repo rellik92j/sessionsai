@@ -1,0 +1,265 @@
+{
+  "note": "Copilot CLI 1.0.129, ask_user in its form version: record shapes real, texts and ids synthetic. The log keeps no ephemeral records.",
+  "turn": [
+    {
+      "type": "assistant.message",
+      "data": {
+        "messageId": "m1",
+        "model": "model-x",
+        "content": "",
+        "toolRequests": [
+          {
+            "toolCallId": "call-ask",
+            "name": "ask_user",
+            "arguments": {
+              "message": "A few things about the notes tool",
+              "requestedSchema": {
+                "type": "object",
+                "properties": {
+                  "storage": {
+                    "type": "string",
+                    "title": "Storage",
+                    "description": "Where the notes are kept",
+                    "oneOf": [
+                      {
+                        "const": "json",
+                        "title": "JSON file"
+                      },
+                      {
+                        "const": "sqlite",
+                        "title": "SQLite"
+                      }
+                    ],
+                    "default": "sqlite"
+                  },
+                  "features": {
+                    "type": "array",
+                    "title": "Features",
+                    "items": {
+                      "anyOf": [
+                        {
+                          "const": "tags",
+                          "title": "Tags"
+                        },
+                        {
+                          "const": "search",
+                          "title": "Search"
+                        }
+                      ]
+                    },
+                    "default": [
+                      "tags"
+                    ]
+                  },
+                  "git": {
+                    "type": "boolean",
+                    "title": "Use git?",
+                    "default": true
+                  },
+                  "count": {
+                    "type": "integer",
+                    "title": "How many",
+                    "minimum": 1
+                  },
+                  "name": {
+                    "type": "string",
+                    "title": "Name",
+                    "default": "notes"
+                  }
+                },
+                "required": [
+                  "storage",
+                  "name"
+                ]
+              }
+            },
+            "type": "function",
+            "toolTitle": "Asking user"
+          }
+        ],
+        "turnId": "0"
+      },
+      "id": "rec-ask",
+      "timestamp": "2026-12-01T10:00:00.000Z",
+      "parentId": null
+    },
+    {
+      "type": "tool.execution_start",
+      "data": {
+        "toolCallId": "call-ask",
+        "toolName": "ask_user",
+        "arguments": {
+          "message": "A few things about the notes tool",
+          "requestedSchema": {
+            "type": "object",
+            "properties": {
+              "storage": {
+                "type": "string",
+                "title": "Storage",
+                "description": "Where the notes are kept",
+                "oneOf": [
+                  {
+                    "const": "json",
+                    "title": "JSON file"
+                  },
+                  {
+                    "const": "sqlite",
+                    "title": "SQLite"
+                  }
+                ],
+                "default": "sqlite"
+              },
+              "features": {
+                "type": "array",
+                "title": "Features",
+                "items": {
+                  "anyOf": [
+                    {
+                      "const": "tags",
+                      "title": "Tags"
+                    },
+                    {
+                      "const": "search",
+                      "title": "Search"
+                    }
+                  ]
+                },
+                "default": [
+                  "tags"
+                ]
+              },
+              "git": {
+                "type": "boolean",
+                "title": "Use git?",
+                "default": true
+              },
+              "count": {
+                "type": "integer",
+                "title": "How many",
+                "minimum": 1
+              },
+              "name": {
+                "type": "string",
+                "title": "Name",
+                "default": "notes"
+              }
+            },
+            "required": [
+              "storage",
+              "name"
+            ]
+          }
+        },
+        "turnId": "0",
+        "model": "model-x",
+        "toolTitle": "Asking user"
+      },
+      "id": "rec-ask-start",
+      "timestamp": "2026-12-01T10:00:00.000Z",
+      "parentId": null
+    },
+    {
+      "type": "elicitation.requested",
+      "data": {
+        "requestId": "form-1",
+        "message": "A few things about the notes tool",
+        "requestedSchema": {
+          "type": "object",
+          "properties": {
+            "storage": {
+              "type": "string",
+              "title": "Storage",
+              "description": "Where the notes are kept",
+              "oneOf": [
+                {
+                  "const": "json",
+                  "title": "JSON file"
+                },
+                {
+                  "const": "sqlite",
+                  "title": "SQLite"
+                }
+              ],
+              "default": "sqlite"
+            },
+            "features": {
+              "type": "array",
+              "title": "Features",
+              "items": {
+                "anyOf": [
+                  {
+                    "const": "tags",
+                    "title": "Tags"
+                  },
+                  {
+                    "const": "search",
+                    "title": "Search"
+                  }
+                ]
+              },
+              "default": [
+                "tags"
+              ]
+            },
+            "git": {
+              "type": "boolean",
+              "title": "Use git?",
+              "default": true
+            },
+            "count": {
+              "type": "integer",
+              "title": "How many"
+            },
+            "name": {
+              "type": "string",
+              "title": "Name",
+              "default": "notes"
+            }
+          }
+        },
+        "toolCallId": "call-ask"
+      },
+      "ephemeral": true,
+      "id": "rec-form",
+      "timestamp": "2026-12-01T10:00:00.000Z",
+      "parentId": null
+    },
+    {
+      "type": "elicitation.completed",
+      "data": {
+        "requestId": "form-1",
+        "action": "accept",
+        "content": {
+          "storage": "json",
+          "features": [
+            "tags",
+            "my own"
+          ],
+          "git": false,
+          "count": 3
+        }
+      },
+      "ephemeral": true,
+      "id": "rec-form-done",
+      "timestamp": "2026-12-01T10:00:00.000Z",
+      "parentId": null
+    },
+    {
+      "type": "tool.execution_complete",
+      "data": {
+        "toolCallId": "call-ask",
+        "model": "model-x",
+        "turnId": "0",
+        "rte": false,
+        "success": true,
+        "result": {
+          "content": "User responded: storage=json, features=tags, my own, git=false, count=3",
+          "detailedContent": "User responded:\nStorage: JSON file\nFeatures: Tags, my own\nUse git?: false\nHow many: 3"
+        }
+      },
+      "id": "rec-ask-done",
+      "timestamp": "2026-12-01T10:00:00.000Z",
+      "parentId": null
+    }
+  ]
+}

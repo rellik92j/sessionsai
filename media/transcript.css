@@ -1770,6 +1770,9 @@ body.header-pinned #chat-live .chat-permission :is(button, input, a, summary, .p
   font-size: 11.5px;
 }
 .ask-question { font-weight: 600; }
+/* What a Copilot CLI form says above its questions, with its own line breaks. */
+.ask-message { margin-top: 7px; white-space: pre-wrap; word-break: break-word; }
+.ask-help { margin: 0 0 4px; white-space: pre-wrap; word-break: break-word; }
 .ask-option { display: flex; align-items: flex-start; gap: 7px; margin: 3px 0; padding: 4px 6px; border-radius: 5px; cursor: pointer; }
 .ask-option:hover { background: var(--subtle-2); }
 .ask-option input[type='radio'],

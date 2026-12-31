@@ -222,7 +222,7 @@ export type TranscriptPart =
        */
       result?: { text: string; isError: boolean; changed?: string[]; declined?: true; declinedBy?: 'hook' | 'user'; note?: string };
       /**
-       * A Claude Code AskUserQuestion call with at least one question: its questions, and once its result is in, the
+       * A Claude Code AskUserQuestion or Copilot CLI ask_user call with at least one question: its questions, and once its result is in, the
        * answers and how it ended. The transcript draws it as the chat's answered question card (SA-227).
        */
       ask?: LoggedAsk;
