@@ -124,6 +124,17 @@ test('what was typed as commands, and their rules: the name anywhere, and the su
   assert.deepEqual(namedRules('kubectl apply'), ['Bash(*kubectl* apply *)', 'PowerShell(*kubectl* apply *)', 'Bash(*kubectl* apply)', 'PowerShell(*kubectl* apply)']);
   assert.deepEqual(namedRules('aws s3 rm').slice(0, 1), ['Bash(*aws* s3 rm *)']);
   assert.deepEqual(namedRules('python -m pip install').filter((r) => r.startsWith('Bash')), ['Bash(*python* -m pip install *)', 'Bash(*python* -m pip install)']);
+  // A Windows option, and an argument with a slash in it, stay as typed.
+  for (const [typed, words] of [
+    ['schtasks /delete', '*schtasks* /delete'],
+    ['shutdown /s', '*shutdown* /s'],
+    ['net stop spooler /y', '*net* stop spooler /y'],
+    ['kubectl delete deployment/web', '*kubectl* delete deployment/web'],
+    ['docker push registry.io/app', '*docker* push registry.io/app'],
+  ]) {
+    assert.equal(commandsProblem(typed), undefined, typed);
+    assert.deepEqual(typedCommands(typed).flatMap(namedRules), [`Bash(${words} *)`, `PowerShell(${words} *)`, `Bash(${words})`, `PowerShell(${words})`]);
+  }
 });
 
 test('what can not be a rule, or would ask about almost everything, is refused, naming it', () => {
@@ -131,7 +142,7 @@ test('what can not be a rule, or would ask about almost everything, is refused, 
   for (const [typed, why] of [
     ...['(', ')', '*', '"', "'", '`', '|', '&', ';', '$', '<', '=', '@', '\u0000'].map((c) => [`psql, desk de${c}lete`, `Leave out the ${c} in desk de${c}lete.`]),
     ...['./desk', 'C:/tools/desk', 'C:\\tools\\desk', 'tools\\desk'].map((p) => [`${p} delete`, `Give ${p} without its folder, and a script without what runs it, such as desk.mjs delete.`]),
-    ...['tools/desk.mjs', 'C:/tools/desk.mjs', 'tools\\desk.mjs', './desk.mjs'].map((p) => [`psql, node ${p} delete`, `Give ${p} without its folder, and a script without what runs it, such as desk.mjs delete.`]),
+    ...['tools/desk.mjs', 'C:/tools/desk.mjs', 'tools\\desk.mjs', './desk.mjs', 'C:\\ops\\run.ps1'].map((p) => [`psql, node ${p} delete`, `Give ${p} without its folder, and a script without what runs it, such as desk.mjs delete.`]),
     // What runs a script goes, since the rule would want it right before the file's name, and agents write a path between.
     ...['node desk.mjs', 'Node.exe desk.js', 'node22 desk.cjs', 'bun desk.ts', 'python desk.py', 'python3.12 desk.PY', 'bash desk.sh', 'sh desk.sh', 'pwsh desk.ps1', 'powershell desk.ps1', 'ruby desk.rb', 'perl desk.pl']
       .map((c) => c.split(' '))

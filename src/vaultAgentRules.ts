@@ -107,8 +107,9 @@ export function commandsProblem(typed: string): string | undefined {
     }
     const [name, ...rest] = command.split(' ');
     // Agents write a path in full, in quotes or in a variable, and a rule with a folder in it, or with `node` before the
-    // script, misses all of those.
-    const folder = name.includes(':') ? name : command.split(' ').find((word) => /[/\\]/.test(word));
+    // script, misses all of those. After the name, only a script is a path to refuse: `/delete` and `deployment/web` are
+    // a Windows option and an argument, and without the slash their rule would miss the command.
+    const folder = /[:/\\]/.test(name) ? name : rest.find((word) => /[/\\]/.test(word) && SCRIPT.test(word));
     if (folder) {
       return `Give ${folder} without its folder, and a script without what runs it, such as desk.mjs delete. The rule finds the name behind any path.`;
     }
