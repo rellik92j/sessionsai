@@ -3,12 +3,13 @@ import { readFile } from 'fs/promises';
 import * as path from 'path';
 import * as vscode from 'vscode';
 import { listAgents } from './agents';
+import { lacksServer, parseCopilotAgent } from './copilotAgents';
 import { normalizePath } from './format';
 import { baseProblem, Blanks, checkRepo, HowWork, howWorkIn, keysNamed, list, Live, namedIn, Place, RepoDefaults, repoDefaults, RepoState, repoState, Role, ROLES, roleFiles, roleTexts, RoleWork, Way, waysFor, workByRole, writeRoles } from './vaultAgents';
 import { addRules, commandsProblem, namedRules, Refusal, RuleOffer, ruleOffer, rulesJson, typedCommands } from './vaultAgentRules';
 import { aboutFolder, agentsFor, fileNames as roleFileNames, FolderRow, FolderUses, VaultProject } from './vaultFolderUse';
 import type { AgentVaultHost } from './vaultHost';
-import { FolderProbe, GIVE_TO_SESSIONS_SETTING, VAULT_FOLDER_SETTING } from './vaultServer';
+import { AGENT_VAULT_SERVER, FolderProbe, GIVE_TO_SESSIONS_SETTING, VAULT_FOLDER_SETTING } from './vaultServer';
 import { readAgents } from './vaultTailor';
 import { mainCheckoutOf, projectEntry, withProjectEntry, WORKER_PROJECTS_SETTING } from './vaultWorker';
 import { pickRepoFolder } from './vaultWorkerStart';
@@ -105,6 +106,18 @@ function keptNotes(kept: readonly RoleWork[], how: HowWork, rules: boolean): str
   ];
 }
 
+/** Which agents in `dir` can't reach the vault in Copilot CLI, since their tools have Claude Code's names only (SA-881): '' for none. Those of 0.6.106 and before are like that. */
+async function claudeOnly(dir: string): Promise<string> {
+  const files = await Promise.all(
+    roleFiles(dir).map(async (f) => {
+      const agent = parseCopilotAgent(await readFile(f.path, 'utf8').catch(() => ''));
+      return agent && lacksServer(agent, AGENT_VAULT_SERVER) ? [f] : [];
+    }),
+  );
+  const names = roleFileNames(files.flat());
+  return names && ` In GitHub Copilot CLI, ${names} can't use the agent vault: the tools there have Claude Code's names only. A fresh copy works in both.`;
+}
+
 /** Everything the user should know before Add, in words. */
 export function confirmation(o: {
   blanks: Blanks;
@@ -166,7 +179,7 @@ export function confirmation(o: {
   return [
     ...state.files.map((f) => `• ${f.path} (${f.exists ? 'already there, stays as it is' : 'new'})`),
     '',
-    worksOn(blanks, inFolder),
+    `${worksOn(blanks, inFolder)} The new files are for Claude Code and GitHub Copilot CLI.`,
     '',
     wayMeans(how, place, blanks.base, o.gh),
     ...notes.flatMap((n) => ['', n]),
@@ -209,7 +222,7 @@ export function ruleConfirmation(offer: RuleOffer, place: Pick<Place, 'git' | 'r
     ...[...lines.values()].map((rules) => `• ${rules.join(' and ')}`),
     '',
     ...(offer.publishes || noGit ? [] : ["Nothing at the repo's root says how it publishes, so there is no rule for that.", '']),
-    `Claude Code then asks before it runs a command that ${anywhere ? 'one of these matches' : 'starts like one of these'} in this ${where}, in every permission mode and in your own sessions too. Where it can't ask, it refuses.`,
+    `Claude Code then asks before it runs a command that ${anywhere ? 'one of these matches' : 'starts like one of these'} in this ${where}, in every permission mode and in your own sessions too. Where it can't ask, it refuses. GitHub Copilot CLI doesn't follow these rules.`,
     '',
     ...(anywhere
       ? [
@@ -376,7 +389,7 @@ export class AgentAdder {
       }
       const rules = await this.offerRules(place, root, { way, named }, 'Nothing was added: the agents are there already.', true);
       const whose = (await namedIn(dir)).every((f) => f.keys.includes(project)) ? ` They work on the vault's project ${project}.` : '';
-      const there = `${dir} already has ${list(ROLES.map((r) => `${r}.md`))}, so nothing was added.${whose} For a fresh copy of one, rename or delete it and run ${TITLE}… again.${rules}`;
+      const there = `${dir} already has ${list(ROLES.map((r) => `${r}.md`))}, so nothing was added.${whose}${await claudeOnly(dir)} For a fresh copy of one, rename or delete it and run ${TITLE}… again.${rules}`;
       await this.offer(place, `${there}${start ? await this.nextStep(repo, project) : ''}`);
       return true;
     }

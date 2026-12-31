@@ -11,6 +11,7 @@ const Module = require('module');
 require('./helpers/gitAnswers');
 const { connect } = require('./helpers/mcpClient');
 const { listAgents, parseAgentFrontmatter } = require('../out/agents');
+const { listCopilotAgents, parseCopilotAgent } = require('../out/copilotAgents');
 const { AGENT_TEMPLATES_PATH, baseProblem, checkRepo, fillIn, howWorkIn, LIVE_CHOICES, repoDefaults, repoState, ROLES, roleTexts, WAYS, waysFor, writeRoles } = require('../out/vaultAgents');
 const { AgentVaultHost, BUNDLED_HOST_PATH, BUNDLED_RULES_PATH } = require('../out/vaultHost');
 const { agentVaultEntry, SERVER_MAIN_PATH } = require('../out/vaultServer');
@@ -149,6 +150,12 @@ test('every way of working, with each choice for live systems, gives three agent
         // The roles send an agent to these by name.
         for (const h of ['Starting an item', 'Checking', 'Handing it over', 'Reviewing', 'After the yes', 'What waits for the user']) under(text, h);
         assert.equal(text.includes('### Changes outside the folder'), how.way !== 'pull-requests', at);
+        // Copilot CLI makes no worktree for an agent, so the text has it make one (SA-881).
+        for (const [h, name, from] of [['Starting an item', 'worker', '<start>'], ['Reviewing', 'reviewer', '<commit>']]) {
+          const step = under(text, h);
+          if (how.way === 'in-the-folder') assert.doesNotMatch(step, /Copilot|worktree add/, at);
+          else assert.match(step, new RegExp(`^### ${h} (?:If the handoff .+as below\\. )?1\\. \\*\\*In Copilot CLI, get a worktree first.+first message names one.+\`git rev-parse --path-format=absolute --git-dir --git-common-dir\`.+\`git worktree add --detach \\.claude/worktrees/${name}-<item key in lower case> ${from}\`.+\`cd <full path of your worktree>\`.+ 2\\. Work only in the folder you were started in`), at);
+        }
         if (how.way === 'in-the-folder') assert.doesNotMatch(text, /`main`|isolation: /, at);
         else assert.match(text, /\*\*Base branch:\*\* `main`/, at);
         assert.match(flat(text), tests ? /\*\*(Tests|Checks):\*\* `npm test`/ : how.way === 'in-the-folder' ? /\*\*Checks:\*\* none set here\. Check as \*\*Checking\*\* says/ : /\*\*Tests:\*\* not set here\. Find them/, at);
@@ -252,15 +259,18 @@ const RULES = {
 };
 
 test('the Pull requests files keep every rule of the files Add Agents wrote before them, and mend the branch that nobody could open', async () => {
-  const old = Object.fromEntries(ROLES.map((r) => [r, flat(fillIn(fs.readFileSync(path.join(__dirname, 'fixtures', 'vault-agents-template-1', `${r}.md`), 'utf8'), BLANKS, PULL_REQUESTS, { way: '', live: '' }))]));
+  const before = Object.fromEntries(ROLES.map((r) => [r, fillIn(fs.readFileSync(path.join(__dirname, 'fixtures', 'vault-agents-template-1', `${r}.md`), 'utf8'), BLANKS, PULL_REQUESTS, { way: '', live: '' })]));
+  const old = Object.fromEntries(ROLES.map((r) => [r, flat(before[r])]));
   const now = await filled();
   for (const role of ROLES) {
     for (const [rule, pattern] of Object.entries(RULES[role])) {
       assert.match(old[role], pattern, `${role} never had: ${rule}`);
       assert.match(flat(now[role]), pattern, `${role} lost: ${rule}`);
     }
-    const tools = (text) => /tools: (.+?) disallowed|tools: (.+?) (effort|---)/.exec(flat(text))[0];
-    assert.equal(tools(now[role]), tools(old[role]), role);
+    // Claude Code's own names are the same, and what follows them is for Copilot CLI (SA-881).
+    const tools = (text) => /^tools: (.+)$/m.exec(text)[1];
+    assert.match(tools(now[role]), new RegExp(`^${tools(before[role]).replace(/[*()]/g, '\\$&')}, shell, `), role);
+    for (const line of [/^disallowedTools: .+$/m, /^effort: .+$/m, /^isolation: .+$/m]) assert.equal(line.exec(now[role])?.[0], line.exec(before[role])?.[0], role);
   }
   // With no remote, a worker used to have to ask the user to close the other worktree.
   assert.match(old.worker, /ask the user to close that worktree first/);
@@ -288,8 +298,14 @@ test("the templates' tools: every vault tool named is in the bundled server, the
     }
     assert.ok(field('orchestrator', 'tools').includes('Agent(worker, reviewer)'));
     assert.ok(!field('orchestrator', 'tools').some((t) => /^(Edit|Write)$/.test(t)));
+    // Copilot CLI drops a name it doesn't know, and nothing takes a tool out again there: each vault tool is named, less the four (SA-881).
+    const copilot = (role) => field(role, 'tools').slice(field(role, 'tools').indexOf('shell'));
+    const inCopilot = [...tools].filter((t) => !withheld.includes(`mcp__agent-vault__${t}`)).map((t) => `agent-vault/${t}`).sort();
+    assert.equal(inCopilot.length, tools.size - 4);
+    assert.deepEqual([copilot('worker')[0], ...copilot('worker').slice(1).sort()], ['shell', ...inCopilot]);
+    assert.deepEqual([...copilot('orchestrator').slice(0, 3), ...copilot('orchestrator').slice(3).sort()], ['shell', 'task', 'ask_user', ...inCopilot]);
     const vault = ['get_protocol', 'get_item', 'list_items', 'add_comment'].map((t) => `mcp__agent-vault__vault_${t}`);
-    assert.deepEqual(field('reviewer', 'tools'), ['Read', 'Glob', 'Grep', 'Bash', 'PowerShell', ...vault]);
+    assert.deepEqual(field('reviewer', 'tools'), ['Read', 'Glob', 'Grep', 'Bash', 'PowerShell', ...vault, 'shell', ...vault.map((t) => t.replace('mcp__agent-vault__', 'agent-vault/'))]);
 
     // What the roles do in the vault, in turn, on the server itself.
     const call = async (name, args) => !(await server.call(name, args)).isError;
@@ -303,6 +319,28 @@ test("the templates' tools: every vault tool named is in the bundled server, the
   } finally {
     await server.close();
   }
+});
+
+test('every agent is one Copilot CLI loads, with the fields it has for the role, and none names a model (SA-881)', async () => {
+  const repo = repoWith();
+  const fields = {
+    worker: ['include-custom-instructions: true'],
+    reviewer: ['reasoning-effort: high', 'include-custom-instructions: true', 'strict-tools-list: true'],
+    // A plain Copilot session would hand it work by itself otherwise.
+    orchestrator: ['disable-model-invocation: true'],
+  };
+  const COPILOT_ONLY = /^(include-custom-instructions|strict-tools-list|reasoning-effort|disable-model-invocation|model): /;
+  for (const how of HOWS) {
+    const texts = await roleTexts(EXT, BLANKS, how);
+    for (const role of ROLES) {
+      assert.equal(parseCopilotAgent(texts[role])?.name, role);
+      const front = /^---\n([\s\S]*?)\n---\n/.exec(texts[role])[1].split('\n');
+      assert.deepEqual(front.filter((l) => COPILOT_ONLY.test(l)), fields[role], role);
+    }
+  }
+  await writeRoles(path.join(repo, '.claude', 'agents'), ROLES, await filled());
+  const agents = await listCopilotAgents(repo, undefined, path.join(TEMP, 'no-home'));
+  assert.deepEqual(agents.map((a) => [a.name, a.folder, a.forCopilot]), ['orchestrator', 'reviewer', 'worker'].map((r) => [r, '.claude/agents', true]));
 });
 
 test('the templates name no person, machine path or private project, and never merge, release or publish without the user', () => {
@@ -725,7 +763,7 @@ test('the command: folder, branch and tests, a confirmation that says it all, th
   const { detail, text } = confirmed(ui);
   assert.equal(text, `Add agents for WEB to ${repo}?`);
   for (const role of ROLES) assert.ok(detail.includes(`• ${path.join(repo, '.claude', 'agents', `${role}.md`)} (new)`), detail);
-  for (const part of ['project WEB, and test with npm test', 'How work is done here: Pull requests. Each item gets a branch from main and a pull request into it. The repo has no remote, and without it a worker stops at a commit', 'Git will show the new files. Commit them to share them']) assert.ok(detail.includes(part), `the confirmation doesn't say ${part}: ${detail}`);
+  for (const part of ['project WEB, and test with npm test', 'How work is done here: Pull requests. Each item gets a branch from main and a pull request into it. The repo has no remote, and without it a worker stops at a commit', 'Git will show the new files. Commit them to share them', 'The new files are for Claude Code and GitHub Copilot CLI.']) assert.ok(detail.includes(part), `the confirmation doesn't say ${part}: ${detail}`);
   assert.doesNotMatch(detail, /before you start a worker|PROTOCOL\.md|not given the agent vault/);
   const texts = await roleTexts(EXT, { key: 'WEB', base: 'main', tests: 'npm test' }, PULL_REQUESTS);
   for (const role of ROLES) assert.equal(fs.readFileSync(path.join(repo, '.claude', 'agents', `${role}.md`), 'utf8'), texts[role]);
@@ -737,8 +775,17 @@ test('the command: folder, branch and tests, a confirmation that says it all, th
   const again = { picks: [theFirst], rules: 'Not Now' };
   await adder(again, { vault, candidates: [repo] }).run();
   assert.match(told(again), /already has worker\.md, reviewer\.md and orchestrator\.md, so nothing was added\. They work on the vault's project WEB\. .+ run Add Agents to a Repo… again\.$/);
+  assert.doesNotMatch(told(again), /Copilot/);
   assert.equal(again.asked.length, 3, 'more was asked than the folder and the rules');
   assert.deepEqual(everything(repo), before);
+
+  // Two of them as an earlier version wrote them, with Claude Code's names only, and one of the user's own with every tool.
+  const dir = path.join(repo, '.claude', 'agents');
+  for (const role of ['worker', 'reviewer']) fs.writeFileSync(path.join(dir, `${role}.md`), texts[role].replace(/^(tools: .+?), shell, .+$/m, '$1'));
+  fs.writeFileSync(path.join(dir, 'orchestrator.md'), texts.orchestrator.replace(/^tools: .+\n/m, ''));
+  const older = { picks: [theFirst], rules: 'Not Now' };
+  await adder(older, { vault, candidates: [repo] }).run();
+  assert.match(told(older), /project WEB\. In GitHub Copilot CLI, worker\.md and reviewer\.md can't use the agent vault: .+ A fresh copy works in both\. For a fresh copy of one, rename or delete it/);
 });
 
 test('the confirmation says what stands in the way: ignored files, agents in Git, an unanswering gh, no rules, no vault for sessions', async () => {
@@ -994,7 +1041,7 @@ test('the rules: offered once the agents are written, with the path, each rule, 
   for (const part of [
     `${settingsFile(repo)} (new file)`,
     '• Bash(gh pr merge *) and PowerShell(gh pr merge *)\n• Bash(gh release create *) and PowerShell(gh release create *)\n• Bash(npm publish *) and PowerShell(npm publish *)\n',
-    "in every permission mode and in your own sessions too. Where it can't ask, it refuses.",
+    "in every permission mode and in your own sessions too. Where it can't ask, it refuses. GitHub Copilot CLI doesn't follow these rules.",
     'Git will show it as a new file. If you commit it, everyone who has the repo gets the rules.',
     'written another way gets past them: inside sh -c',
     'may not have every way this repo publishes',
@@ -1136,7 +1183,7 @@ test('each way can be chosen, with either text about live systems, asks only wha
     assert.ok(detail.includes(`How work is done here: ${means}`), detail);
     assert.ok(detail.includes(`project APP, and ${inFolder ? 'check' : 'test'} with npm test.`), detail);
     assert.deepEqual([ASK.test(detail), AUTO.test(detail)], [how.live === 'ask', how.live === 'auto'], detail);
-    if (how.way !== 'pull-requests') assert.doesNotMatch(detail, /no remote|pull request|GitHub/);
+    if (how.way !== 'pull-requests') assert.doesNotMatch(detail, /no remote|pull request|GitHub CLI/);
     // Without a remote there is no pull request to merge. Local branches merges with Git (SA-866).
     const local = how.way === 'local-branches';
     assert.equal(offered(ui).text, `The agents are added. Also have Claude Code ask before a ${local ? 'merge, ' : ''}release or publish?`);

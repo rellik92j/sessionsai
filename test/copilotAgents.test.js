@@ -4,7 +4,7 @@ const os = require('node:os');
 const path = require('node:path');
 const fs = require('node:fs');
 const fsp = require('fs/promises');
-const { copilotTerminalAgentsDir, copilotTerminalHome, copilotUserAgentsDir, listCopilotAgents, parseCopilotAgent } = require('../out/copilotAgents');
+const { copilotTerminalAgentsDir, copilotTerminalHome, copilotUserAgentsDir, lacksServer, listCopilotAgents, namesCopilotTools, parseCopilotAgent } = require('../out/copilotAgents');
 const { isCopilotAgent, copilotAgentRule, unsafeCopilotAgent } = require('../out/copilotChat');
 
 const GOOD = '---\ndescription: d\n---\nSay ok.\n';
@@ -46,6 +46,25 @@ test('parseCopilotAgent: the name and description it gives', () => {
   assert.equal(of("description: 'it''s'").description, "it's");
   assert.equal(of('description: ""').description, undefined);
   assert.ok(of('constructor: a\ntoString: b\n__proto__: c\ndescription: d'), 'no key means anything it should not');
+});
+
+test('the tools an agent names: whether any is an MCP tool as Copilot CLI writes it, and whether it is given a server (SA-881)', () => {
+  const of = (tools) => parseCopilotAgent(`---\ndescription: d\n${tools}\n---\n`);
+  assert.equal(of('x: y').tools, undefined);
+  for (const [tools, names, forCopilot, lacks] of [
+    ['tools: Read, mcp__vault__*, shell', ['Read', 'mcp__vault__*', 'shell'], false, true],
+    ['tools: Read, vault/*', ['Read', 'vault/*'], true, false],
+    ['tools: [read, "vault/get_item"]', ['read', 'vault/get_item'], true, false],
+    ['tools:\n  - read\n  - other/get-it', ['read', 'other/get-it'], true, true],
+    // A path in a Claude Code rule is no tool's name.
+    ['tools: Bash(npm run a/b *), Read(src/*)', ['Bash(npm run a/b *)', 'Read(src/*)'], false, true],
+    ['tools: "*"', ['*'], false, false],
+    ['tools: []', [], false, true],
+  ]) {
+    assert.deepEqual(of(tools).tools, names, tools);
+    assert.deepEqual([namesCopilotTools(of(tools)), lacksServer(of(tools), 'vault')], [forCopilot, lacks], tools);
+  }
+  assert.deepEqual([namesCopilotTools(of('x: y')), lacksServer(of('x: y'), 'vault')], [false, false], 'without the field, every tool');
 });
 
 test('parseCopilotAgent never throws, and a very long line does not hold it up', () => {

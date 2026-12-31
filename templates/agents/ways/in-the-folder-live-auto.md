@@ -4,7 +4,7 @@ Outside the folder is all that its files don't hold: a server, a database, the s
 file somewhere else, a message that gets sent.
 
 - **You make the changes the item asks for yourself,** and only those. Don't stop to ask first, unless the item is wrong
-  or leaves a choice open: Claude Code's permission mode decides what the user is asked.
+  or leaves a choice open: the permission mode decides what the user is asked.
 - Before each change, comment on the item with the exact command, how things are now, the check, and the way back as an
   exact command.
 - **A way back counts only if it would bring back exactly what was there.** Make sure that it would before you make the
