@@ -10,6 +10,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { DefaultsProber, DEFAULTS_PROBE_ARGS, DEFAULTS_PROBE_DIR_PREFIX, appliedFromSettings, managedFromSettings, defaultsProbeArgs } = require('../out/defaultsProbe');
+const { SHORT_CHECK_DIR_OLD_MS } = require('../out/shortCheck');
 
 const fixture = fs
   .readFileSync(path.join(__dirname, 'fixtures', 'claude-stream', 'get-settings.jsonl'), 'utf8')
@@ -243,19 +244,23 @@ test('a failed probe gives why, is logged, keeps no answer, and is not tried aga
 });
 
 test('a refusal, a reply with no applied block, no executable, a spawn that throws, and no answer in time are failures', async () => {
-  const { prober, spawns, tempRoot } = makeProber({ helperAskMs: 5 });
+  const { prober, spawns, logs, tempRoot } = makeProber({ helperAskMs: 5, helperMs: 60 });
   try {
     {
       const p = prober.probe('a');
       spawns[0].child.say({ type: 'control_response', response: { subtype: 'error', request_id: spawns[0].child.requestId(), error: 'Unsupported request: get_settings' } });
       assert.deepEqual(await p, { ok: false, error: 'Claude Code refused get_settings: Unsupported request: get_settings' });
-      // It did not say whether a key helper is set, so that is asked before it is let go: a refusal ends it too.
+      // It did not say whether a key helper is set, so the login is asked. Refused too, nothing says that none is
+      // running: the process is ended with what it started.
       assert.equal(spawns[0].child.ended, false);
       await until(() => spawns[0].child.later().length === 1, 'the login to be asked');
       const [subtype, request_id] = spawns[0].child.later()[0];
       assert.equal(subtype, 'initialize');
       spawns[0].child.say({ type: 'control_response', response: { subtype: 'error', request_id, error: 'Unsupported request: initialize' } });
-      assert.deepEqual([spawns[0].child.ended, spawns[0].child.killed], [true, false]);
+      assert.deepEqual([spawns[0].child.ended, spawns[0].child.killed], [false, false]);
+      await until(() => spawns[0].child.killed, 'the process to be killed');
+      assert.equal(spawns[0].child.ended, false);
+      assert.ok(!logs.some((l) => /was still running/.test(l)), logs.join('\n'));
     }
     {
       const p = prober.probe('b');
@@ -422,6 +427,10 @@ test('a key helper that does not finish is ended with the process: after the lim
         prober.dispose();
         assert.equal(child.killed, true, 'at once');
       }
+      if (!close) {
+        await until(() => child.later().length > 0, 'the login to be asked');
+        child.account('key-helper-pending', child.later()[0][1]);
+      }
       await until(() => child.killed, 'the process to be killed');
       // What Claude Code writes when its helper is killed.
       child.stderr.emit('data', 'apiKeyHelper failed: exited 1\n');
@@ -432,6 +441,58 @@ test('a key helper that does not finish is ended with the process: after the lim
     } finally {
       fs.rmSync(tempRoot, { recursive: true, force: true });
     }
+  }
+});
+
+test('with a key helper set, a login that does not name it is no sign that it has finished: the process is ended with it', async () => {
+  for (const login of ['setup-token', 'bedrock', 'vertex', 'api-key', 'console', 'pro', 'no-login', 'no-account', undefined]) {
+    const { prober, child, cwd, logs, tempRoot } = await answered(withHelper(), { helperMs: 60 });
+    try {
+      assert.equal(prober.busy('a'), false, 'the chips do not wait');
+      await until(() => child.later().length > 0, 'the login to be asked');
+      const [, id] = child.later()[0];
+      if (login) child.account(login, id);
+      else child.say({ type: 'control_response', response: { subtype: 'error', request_id: id, error: 'made up' } });
+      assert.deepEqual([child.ended, child.killed], [false, false], `${login}: may still be running`);
+      await until(() => child.killed, 'the process to be killed');
+      assert.equal(child.ended, false, `${login}: never left to exit by itself`);
+      await until(() => !fs.existsSync(cwd), 'the folder to be removed');
+      // A token's name does say that a helper set beside it has not finished.
+      const known = login === 'setup-token';
+      assert.equal(logs.some((l) => /apiKeyHelper was still running/.test(l)), known, logs.join('\n'));
+      assert.equal(logs.some((l) => /apiKeyHelper may still have been running/.test(l)), !known, logs.join('\n'));
+    } finally {
+      fs.rmSync(tempRoot, { recursive: true, force: true });
+    }
+  }
+});
+
+test("a later probe removes earlier probes' old empty folders, and nothing else", async () => {
+  const { prober, spawns, tempRoot } = makeProber();
+  try {
+    const then = new Date(Date.now() - SHORT_CHECK_DIR_OLD_MS - 60_000);
+    const make = (name, { old = true, full = false } = {}) => {
+      const dir = path.join(tempRoot, name);
+      fs.mkdirSync(dir);
+      if (full) fs.writeFileSync(path.join(dir, 'x'), '');
+      if (old) fs.utimesSync(dir, then, then);
+      return dir;
+    };
+    const gone = make(`${DEFAULTS_PROBE_DIR_PREFIX}old`);
+    // A new one may be another window's running probe; the others are not a probe's, or no longer only that.
+    const kept = [
+      make(`${DEFAULTS_PROBE_DIR_PREFIX}young`, { old: false }),
+      make(`${DEFAULTS_PROBE_DIR_PREFIX}full`, { full: true }),
+      make('sessionsai-usage-old'),
+      make('someone-elses'),
+    ];
+    const done = prober.probe('a');
+    assert.equal(fs.existsSync(gone), false);
+    for (const dir of kept) assert.ok(fs.existsSync(dir), dir);
+    spawns[0].child.answer();
+    await done;
+  } finally {
+    fs.rmSync(tempRoot, { recursive: true, force: true });
   }
 });
 

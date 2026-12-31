@@ -5977,7 +5977,7 @@ function restoreMessages(messages: readonly ChatMessage[]) {
 const STAND_IN_ENV = 'SESSIONSAI_E2E_CLAUDE';
 
 /**
- * Starts a claude process without a shell: the chat, its keep-warm pings and the usage, commands and defaults probes.
+ * Starts a claude process without a shell: the chat and its keep-warm pings (the short checks go through spawnCheck).
  * `extra` holds variables to add to the inherited environment (chatEnv): only the chat passes any (its file
  * checkpoints); without it the process inherits the environment unchanged. The e2e stand-in script runs on VS Code's
  * own Node. The folder goes through launchFolder here, whatever launch function gave it.
@@ -6055,7 +6055,10 @@ function usageCheckLaunch(): { exe: string } | { error: string } {
   return 'error' in found ? found : { exe: found.exe };
 }
 
-/** Starts Check now's process: as spawnChat does, but killed with everything it started (spawnUsageCheck). */
+/**
+ * Starts a short check's process (Check now, the chips' defaults probe and the `/` menu's probe): as spawnChat does, but
+ * killed with everything it started (spawnUsageCheck).
+ */
 function spawnCheck(exe: string, args: string[], cwd: string | undefined): ChatChild {
   return exe === e2eEnv(STAND_IN_ENV) ? spawnChat(exe, args, cwd) : spawnUsageCheck(exe, args, cwd && launchFolder(cwd));
 }

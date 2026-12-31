@@ -1,5 +1,5 @@
 // The `/` menu of a Chat here tab before its first message: one short `claude -p` process in the session's folder,
-// with no session and no turn, asked only the `initialize` control request, whose reply lists every command and skill
+// with no session and no turn, asked the `initialize` control request, whose reply lists every command and skill
 // the folder has, with their descriptions (docs/dev/claude-stream-json.md section 18). Started when the page asks, as
 // `/` is typed, at most one per folder at a time: for a folder with no list of its own yet (SA-187), and once per
 // window for one with a stored list (SA-193, decided in transcriptPanel.ts). No VS Code imports here, so it can be
@@ -8,7 +8,7 @@
 import { onText } from './childOutput';
 import type { ChatChild, Spawner } from './claudeChat';
 import { accountFromInitialize } from './loginBilling';
-import { CheckProcess, CheckStderr, controlReply, helperState, SHORT_CHECK_SETTINGS } from './shortCheck';
+import { CheckProcess, CheckStderr, controlReply, SHORT_CHECK_SETTINGS } from './shortCheck';
 import { initializeLine } from './slashCommands';
 
 /**
@@ -176,7 +176,7 @@ export class CommandsProber {
           continue;
         }
         settle(reply.ok ? { ok: true, response: reply.response } : { ok: false, error: `Claude Code refused initialize: ${reply.error}` });
-        proc.letGo(helperState(reply.ok ? accountFromInitialize(reply.response) : undefined));
+        proc.letGo({ account: reply.ok ? accountFromInitialize(reply.response) : undefined });
       }
     });
     const stderr = new CheckStderr(

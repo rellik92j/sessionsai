@@ -1,7 +1,7 @@
 // What Claude Code applies when no settings file decides it (SA-266): a model's own default effort level, and the model
 // a chat started with no --model runs on. Only Claude Code knows either (its model catalog, the login's account), and it
 // says both in the `applied` block of its `get_settings` control reply, from the same resolver a turn uses (docs/dev/
-// claude-stream-json.md section 16b). So one short `claude -p` process with no session is asked that and nothing else,
+// claude-stream-json.md section 16b). So one short `claude -p` process with no session is asked that,
 // in a new empty folder of its own, and closed. The chat bar's effort and model chips name what it answers. No VS Code
 // imports here, so it can be unit-tested with plain Node.
 
@@ -11,7 +11,7 @@ import * as path from 'path';
 import { onText } from './childOutput';
 import type { ChatChild, Spawner } from './claudeChat';
 import { getSettingsLine, isChatModel } from './claudeChat';
-import { CheckProcess, CheckStderr, ControlReply, controlReply, HelperState, obj, SHORT_CHECK_SETTINGS } from './shortCheck';
+import { CheckProcess, CheckStderr, controlReply, removeOldCheckDirs, SHORT_CHECK_SETTINGS } from './shortCheck';
 
 /**
  * The probe's command line, before `--model`. No `--resume`, so no session is opened, and `--no-session-persistence`,
@@ -53,7 +53,10 @@ export const DEFAULTS_PROBE_FRESH_MS = 30 * 60_000;
 /** A model whose probe failed is not probed again for this long. */
 export const DEFAULTS_PROBE_RETRY_MS = 10 * 60_000;
 
-/** A folder that could not be removed when its process had gone is tried again once, this much later. */
+/**
+ * A folder that could not be removed when its process had gone is tried again once, this much later. One still there
+ * then is removed by a later probe (removeOldCheckDirs).
+ */
 export const DEFAULTS_PROBE_DIR_RETRY_MS = 2_000;
 
 /** Each probe runs in a new folder named this, under the temp folder, removed once the process has gone. */
@@ -125,16 +128,6 @@ export function managedFromSettings(response: unknown): ManagedSettings | null |
   }
   const settings = entry.settings;
   return settings && typeof settings === 'object' && !Array.isArray(settings) ? (settings as ManagedSettings) : undefined;
-}
-
-/**
- * Whether an `apiKeyHelper` may still be running, from the reply to get_settings: none when the user's settings set none.
- * Unknown for a refusal or a reply with no `effective` settings, so then `initialize` is asked, as with one set.
- * Nothing else of the settings is read.
- */
-function helperFromSettings(reply: ControlReply): HelperState {
-  const effective = reply.ok ? obj(obj(reply.response)?.effective) : undefined;
-  return effective && !effective.apiKeyHelper ? 'none' : 'maybe';
 }
 
 export interface DefaultsProbeOptions {
@@ -275,9 +268,11 @@ export class DefaultsProber {
       settle({ ok: false, error: where.error });
       return;
     }
+    const root = this.opts.tempRoot ?? os.tmpdir();
+    removeOldCheckDirs(root, DEFAULTS_PROBE_DIR_PREFIX);
     let cwd: string;
     try {
-      cwd = fs.mkdtempSync(path.join(this.opts.tempRoot ?? os.tmpdir(), DEFAULTS_PROBE_DIR_PREFIX));
+      cwd = fs.mkdtempSync(path.join(root, DEFAULTS_PROBE_DIR_PREFIX));
     } catch (err) {
       settle({ ok: false, error: `Could not make a folder for the probe: ${(err as Error).message}` });
       return;
@@ -350,7 +345,7 @@ export class DefaultsProber {
               : { ok: false, error: 'The get_settings reply says nothing of the model or effort it applies.' },
           );
         }
-        proc.letGo(helperFromSettings(reply));
+        proc.letGo({ settings: reply });
       }
     });
     const stderr = new CheckStderr(

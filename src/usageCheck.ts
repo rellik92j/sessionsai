@@ -13,7 +13,7 @@ import { onText } from './childOutput';
 import { ChatChild, Spawner } from './claudeChat';
 import { killedWithTree, turnSpawnOptions } from './copilotProcess';
 import { accountFromInitialize, BillingInfo, billingFrom, LoginAccount, noApiKeyInUse, otherLoginInUse } from './loginBilling';
-import { CheckProcess, CheckStderr, controlReply, helperState, SHORT_CHECK_SETTINGS } from './shortCheck';
+import { CheckProcess, CheckStderr, controlReply, removeOldCheckDirs, SHORT_CHECK_SETTINGS } from './shortCheck';
 import { initializeLine } from './slashCommands';
 import { limitsFromUsageReply, UsageLimits, usageRequestLine } from './usageLimits';
 
@@ -51,9 +51,6 @@ export const USAGE_CHECK_DIR_PREFIX = 'sessionsai-usage-';
 
 /** A folder that could not be removed when its process had gone is tried again this much later, and at each check. */
 export const USAGE_CHECK_DIR_RETRY_MS = 2_000;
-
-/** A check's folder this old is no running check's, whichever window made it: the next check removes it, if empty. */
-export const USAGE_CHECK_DIR_OLD_MS = 10 * 60_000;
 
 /**
  * After get_usage has answered without plan figures, how long to wait for the `initialize` reply, which says whether
@@ -212,22 +209,7 @@ export class UsageChecker {
     for (const dir of [...this.leftDirs]) {
       this.removeDir(dir);
     }
-    let names: string[] = [];
-    try {
-      names = fs.readdirSync(root).filter((name) => name.startsWith(USAGE_CHECK_DIR_PREFIX));
-    } catch {
-      // No temp folder to read: making this check's own folder says so.
-    }
-    for (const dir of names.map((name) => path.join(root, name))) {
-      try {
-        const st = fs.lstatSync(dir);
-        if (st.isDirectory() && Date.now() - st.mtimeMs > USAGE_CHECK_DIR_OLD_MS) {
-          fs.rmdirSync(dir);
-        }
-      } catch {
-        // Still in use, not empty or not ours: left for a later check.
-      }
-    }
+    removeOldCheckDirs(root, USAGE_CHECK_DIR_PREFIX);
   }
 
   /** Starts the process and settles `done` once; returns what stops it. */
@@ -273,7 +255,7 @@ export class UsageChecker {
     let waiting: unknown;
     const decide = () => {
       settle(this.outcome(waiting, account ?? undefined));
-      proc.letGo(helperState(account ?? undefined));
+      proc.letGo({ account: account ?? undefined });
     };
     this.opts.log(`Usage check: ${where.exe} ${USAGE_CHECK_ARGS.join(' ')} (in ${cwd})`);
     let child: ChatChild;
@@ -325,7 +307,7 @@ export class UsageChecker {
         } else if (reply.requestId === id) {
           if (!reply.ok) {
             settle({ ok: false, error: `Claude Code could not report usage: ${reply.error}` });
-            proc.letGo(helperState(account ?? undefined));
+            proc.letGo({ account: account ?? undefined });
           } else if (limitsFromUsageReply(reply.response) || account !== undefined) {
             // Figures need no account; and once `initialize` has answered, there is nothing to wait for.
             waiting = reply.response;

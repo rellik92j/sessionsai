@@ -4,6 +4,8 @@
 // reply and stderr are read, and how such a process is let go. No VS Code imports, so it can be unit-tested with plain
 // Node.
 
+import * as fs from 'fs';
+import * as path from 'path';
 import { ChatChild, getSettingsLine } from './claudeChat';
 import { accountFromInitialize, keyHelperPending, LoginAccount } from './loginBilling';
 import { initializeLine } from './slashCommands';
@@ -32,6 +34,9 @@ export const SHORT_CHECK_HELPER_MS = 5_000;
 
 /** How often Claude Code is asked, during that time, whether the helper has finished. */
 export const SHORT_CHECK_HELPER_ASK_MS = 500;
+
+/** A check's own folder this old is no running check's, whichever window made it (removeOldCheckDirs). */
+export const SHORT_CHECK_DIR_OLD_MS = 10 * 60_000;
 
 /** The user's commands that Claude Code names on stderr when one fails, with the command's own words after it. */
 const HELPER_NAMES = /\b(apiKeyHelper|awsAuthRefresh|awsCredentialExport|gcpAuthRefresh|otelHeadersHelper|customHeadersHelper|proxyAuthHelper)\b/;
@@ -99,19 +104,30 @@ export class CheckStderr {
   }
 }
 
-/**
- * Whether an `apiKeyHelper` may still be running when a check is over: `none`; `maybe`, and `initialize` tells once it
- * is not; or `ask`, when the settings have to be asked first whether one is set at all.
- */
-export type HelperState = 'none' | 'maybe' | 'ask';
-
-/** The same from an `initialize` reply's account (undefined for a reply without one, or a refusal). */
-export function helperState(account: LoginAccount | undefined): HelperState {
-  if (!keyHelperPending(account)) {
-    return 'none';
+/** Removes the empty folders under `root` that checks named with `prefix` and left there, once they are old. */
+export function removeOldCheckDirs(root: string, prefix: string): void {
+  let names: string[] = [];
+  try {
+    names = fs.readdirSync(root).filter((name) => name.startsWith(prefix));
+  } catch {
+    // No temp folder to read: making the check's own folder says so.
   }
-  // A token from the environment is named with or without a helper: only the settings tell.
-  return account?.tokenSource === 'apiKeyHelper' ? 'maybe' : 'ask';
+  for (const dir of names.map((name) => path.join(root, name))) {
+    try {
+      const st = fs.lstatSync(dir);
+      if (st.isDirectory() && Date.now() - st.mtimeMs > SHORT_CHECK_DIR_OLD_MS) {
+        fs.rmdirSync(dir);
+      }
+    } catch {
+      // Still in use, not empty or not ours: left for a later check.
+    }
+  }
+}
+
+/** What a check has learned when it is over: the login, and the reply to get_settings if it asked for that. */
+export interface CheckAnswers {
+  account?: LoginAccount;
+  settings?: ControlReply;
 }
 
 export interface CheckProcessOptions {
@@ -134,6 +150,10 @@ export class CheckProcess {
   private exited = false;
   private released = false;
   private helperWait = false;
+  /** Whether the settings set an `apiKeyHelper`: undefined until they have been read, and when they don't say. */
+  private helperSet: boolean | undefined;
+  /** The login as `initialize` last named it. */
+  private account: LoginAccount | undefined;
   private killTimer: ReturnType<typeof setTimeout> | undefined;
   private helperTimer: ReturnType<typeof setTimeout> | undefined;
   private readonly settingsId: string;
@@ -162,53 +182,76 @@ export class CheckProcess {
     }
   };
 
-  /** The check is over: lets the process go, once a key helper it runs has finished (helperMs at most). */
-  letGo(helper: HelperState): void {
+  /**
+   * The check is over: lets the process go, once a key helper it runs has finished. After helperMs the process is killed
+   * with what it started, since a helper would be left behind.
+   */
+  letGo(known: CheckAnswers): void {
     if (this.exited || this.released || this.killed) {
       return;
     }
     this.released = true;
-    if (helper === 'none') {
+    this.account = known.account;
+    this.readSettings(known.settings);
+    if (this.noHelperRuns()) {
       this.closeStdin();
       return;
     }
     this.helperWait = true;
     const ms = this.opts.helperMs ?? SHORT_CHECK_HELPER_MS;
     this.killTimer = setTimeout(() => {
-      this.opts.log(`${this.opts.label}: apiKeyHelper was still running after ${Math.round(ms / 1000)}s more, so it was ended.`);
+      const after = `after ${Math.round(ms / 1000)}s more`;
+      this.opts.log(
+        this.helperRuns()
+          ? `${this.opts.label}: apiKeyHelper was still running ${after}, so it was ended.`
+          : `${this.opts.label}: an apiKeyHelper may still have been running ${after}, so Claude Code was ended with everything it had started.`,
+      );
       this.kill();
     }, ms);
-    if (helper === 'ask') {
+    this.askAccount();
+    if (!known.settings && !this.helperRuns()) {
       this.ask(getSettingsLine(this.settingsId));
     }
-    this.askHelper();
   }
 
-  /**
-   * Any control reply: taken here only when it is about a key helper that is waited for. Claude Code names the helper's
-   * key once it has ended, failed or not.
-   */
+  /** Any control reply: taken here only when it is about a key helper that is waited for. */
   reply(reply: ControlReply): void {
     if (!this.helperWait || this.killed) {
       return;
     }
-    let done: boolean;
     if (reply.requestId === this.settingsId) {
-      // The reply holds the user's settings: nothing else of it is read or logged.
-      done = !reply.ok || !obj(obj(reply.response)?.effective)?.apiKeyHelper;
+      this.readSettings(reply);
     } else if (reply.requestId === this.helperId) {
-      done = !reply.ok || !keyHelperPending(accountFromInitialize(reply.response));
-      if (!done) {
-        this.askHelper();
-      }
+      this.account = reply.ok ? accountFromInitialize(reply.response) : undefined;
+      this.askAccount();
     } else {
       return;
     }
-    if (done) {
+    if (this.noHelperRuns()) {
       this.helperWait = false;
       clearTimeout(this.helperTimer);
       this.closeStdin();
     }
+  }
+
+  /** Whether get_settings says a key helper is set. The reply holds the user's settings: nothing else is read or logged. */
+  private readSettings(reply: ControlReply | undefined): void {
+    const effective = reply?.ok ? obj(obj(reply.response)?.effective) : undefined;
+    this.helperSet = effective && !!effective.apiKeyHelper;
+  }
+
+  /**
+   * Only two things say that no key helper is running: settings without one, or a login that names the helper as its
+   * key's source, which Claude Code does once the helper has ended, failed or not. With a cloud provider or a key from
+   * the environment it starts the helper too, and never says when it has ended.
+   */
+  private noHelperRuns(): boolean {
+    return this.helperSet === false || this.account?.apiKeySource === 'apiKeyHelper';
+  }
+
+  /** The login says that a key helper is set, or is known to be, and has not finished. */
+  private helperRuns(): boolean {
+    return keyHelperPending(this.account) && (!!this.helperSet || this.account?.tokenSource === 'apiKeyHelper');
   }
 
   /** The process has gone. False when that was known already. */
@@ -233,7 +276,7 @@ export class CheckProcess {
     this.killTimer = setTimeout(this.kill, this.opts.exitMs);
   }
 
-  private askHelper(): void {
+  private askAccount(): void {
     this.helperTimer = setTimeout(() => this.ask(initializeLine(this.helperId)), this.opts.helperAskMs ?? SHORT_CHECK_HELPER_ASK_MS);
   }
 
