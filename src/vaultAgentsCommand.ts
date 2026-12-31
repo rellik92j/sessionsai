@@ -73,6 +73,12 @@ export function worksOn({ key, tests }: Blanks, inFolder: boolean): string {
   return `They work on the vault's project ${key}, and ${tests ? `${inFolder ? 'check' : 'test'} with ${tests}` : inFolder ? 'say in the item what they ran or compared' : "look for the tests in the repo's own instructions"}.`;
 }
 
+/** What saving the new agent in `repo` takes the place of, for after its name: '' when a project's `entry` has no other agent or folder. */
+function inPlaceOf({ folder, agent }: ReturnType<typeof projectEntry>, repo: string): string {
+  const elsewhere = !!folder && normalizePath(folder) !== normalizePath(repo);
+  return agent && (elsewhere || agent !== WORKER) ? ` in place of ${agent}${elsewhere ? ` in ${folder}` : ''}` : elsewhere ? ` in place of ${folder}` : '';
+}
+
 /** Everything the user should know before Add, in words. */
 export function confirmation(o: {
   blanks: Blanks;
@@ -84,10 +90,10 @@ export function confirmation(o: {
   /** Whether the vault has a PROTOCOL.md. */
   protocol: boolean;
   giveToSessions: boolean;
-  /** Whether Add saves the worker for the project as well (SA-875). */
-  savesWorker?: boolean;
+  /** What the setting has for the project now, if Add saves the worker for it as well (SA-875). */
+  savesWorkerOver?: ReturnType<typeof projectEntry>;
 }): string {
-  const { state, blanks, how, place } = o;
+  const { state, blanks, how, place, savesWorkerOver: over } = o;
   const inFolder = how.way === 'in-the-folder';
   const where = place.git === 'none' ? 'folder' : 'repo';
   const added = state.files.filter((f) => !f.exists).map((f) => f.role);
@@ -101,7 +107,13 @@ export function confirmation(o: {
       ? `Git ignores the new files${by}, so they stay on this computer.`
       : `Git ignores ${list(ignored.map((r) => `${r}.md`))}${by}, and will show the rest as new files.`;
   const notes = [
-    ...(o.savesWorker ? [`Add also saves this for ${blanks.key}: Start a Worker starts its workers in this ${where} as ${WORKER}${inFolder ? ', and makes no worktree' : ''}.`] : []),
+    ...(over
+      ? [
+          `Add also saves this for ${blanks.key}: Start a Worker starts its workers in this ${where} as ${WORKER}${inPlaceOf(over, place.repo)}${inFolder ? ', and makes no worktree' : ''}.${
+            over.worktree === false && !inFolder ? ` Add takes out "worktree": false, which is saved for ${blanks.key} now and has them start in the folder itself.` : ''
+          }`,
+        ]
+      : []),
     ...(place.git === 'none' ? [] : [git]),
     ...(state.files.some((f) => f.exists) ? ['A file that is already there keeps its own text on how work is done. Check that it says the same.'] : []),
     // A worktree has only what is committed. In the folder, a worker reads the files as they are.
@@ -323,7 +335,10 @@ export class AgentAdder {
           protocol: this.deps.probe.isFile(path.join(root, 'PROTOCOL.md')),
           giveToSessions: config().get<boolean>(GIVE_TO_SESSIONS_SETTING, false) === true,
           // A worker.md that is there may hold an agent of another name, and then none is saved.
-          savesWorker: start?.saveWorker && (!state.otherName.includes(WORKER) || state.elsewhere.some((e) => e.role === WORKER)),
+          savesWorkerOver:
+            start?.saveWorker && (!state.otherName.includes(WORKER) || state.elsewhere.some((e) => e.role === WORKER))
+              ? projectEntry(config().get<unknown>(WORKER_PROJECTS_SETTING), project)
+              : undefined,
         }),
       },
       ADD,
@@ -533,15 +548,14 @@ export class AgentAdder {
     // Work in the folder gets no worktree, whatever the setting for every project says.
     const entry = { folder: repo, agent: WORKER, ...(way === 'in-the-folder' ? { worktree: false as const } : {}) };
     const now = projectEntry(config().get<unknown>(WORKER_PROJECTS_SETTING), project);
-    const elsewhere = !!now.folder && normalizePath(now.folder) !== normalizePath(repo);
-    const saved = now.agent === WORKER && !!now.folder && !elsewhere && now.worktree === entry.worktree;
+    const before = inPlaceOf(now, repo);
+    const saved = now.agent === WORKER && !!now.folder && !before && now.worktree === entry.worktree;
     // A worker.md that was there may hold an agent of another name.
     const there = (await listAgents(repo, this.deps.userAgents())).some((a) => a.scope === 'project' && a.name === WORKER);
     if (saved || !there) {
       return undefined;
     }
     const here = `in this ${git === 'none' ? 'folder' : 'repo'} as ${WORKER} from now on`;
-    const before = now.agent && (elsewhere || now.agent !== WORKER) ? ` in place of ${now.agent}${elsewhere ? ` in ${now.folder}` : ''}` : elsewhere ? ` in place of ${now.folder}` : '';
     return {
       button: `Use for ${project}'s Workers`,
       question: `Start ${project}'s workers ${here}${before}?`,

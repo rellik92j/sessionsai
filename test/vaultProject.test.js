@@ -343,6 +343,33 @@ test('an entry that is there for the key already is named, and replaced only by 
   assert.deepEqual([none.updates, projectFiles(third)], [[], ['AAA.md', 'ARC.md', 'DR.md']]);
 });
 
+test('the confirmation of the agents says what Add replaces of an entry that is there: the agent, and no worktree', async () => {
+  const repo = repoWith();
+  const SAVES = 'Add also saves this for DR: Start a Worker starts its workers in this repo as worker';
+  const OUT = ' Add takes out "worktree": false, which is saved for DR now and has them start in the folder itself.';
+  // Left at Add, so that the folder stays as it is for the next one.
+  const said = async (entry, answers, o = {}) => {
+    const ui = { answers: [...PROJECT, ...answers.slice(0, -1)], ...o };
+    await command(ui, { vault: await makeVault(), open: [repo], settings: { [PROJECTS]: { DR: entry } } }).run();
+    return step(ui, /^Add agents for DR/).detail.split('\n').find((l) => l.startsWith('Add also saves'));
+  };
+  assert.equal(await said({ folder: repo, agent: 'builder' }, AGENTS), `${SAVES} in place of builder.`);
+  assert.equal(await said({ folder: repo, agent: 'builder', worktree: false }, AGENTS), `${SAVES} in place of builder.${OUT}`);
+  assert.equal(await said({ folder: repo, agent: 'worker', worktree: false }, AGENTS), `${SAVES}.${OUT}`);
+  assert.equal(await said({ folder: repo, agent: 'worker' }, AGENTS), `${SAVES}.`);
+  // Saved again as it is, for work in the folder.
+  const inFolder = ['In the folder', 'Leave it', KEEP, 'Add'];
+  assert.equal(await said({ folder: repo, agent: 'builder', worktree: false }, inFolder), `${SAVES} in place of builder, and makes no worktree.`);
+  // Add Project replaces the entry of another folder, agent and all. Where it couldn't, Add does.
+  const other = { folder: 'C:/old/place', agent: 'builder' };
+  assert.equal(await said(other, AGENTS), `${SAVES}.`);
+  assert.equal(await said(other, AGENTS, { updateFails: () => true }), `${SAVES} in place of builder in C:/old/place.`);
+
+  const ui = { answers: [...PROJECT, ...AGENTS] };
+  await command(ui, { vault: await makeVault(), open: [repo], settings: { [PROJECTS]: { DR: { folder: repo, agent: 'builder', worktree: false } } } }).run();
+  assert.deepEqual(ui.updates.at(-1)[1], { DR: { folder: repo, agent: 'worker' } });
+});
+
 test('a setting that can not be written: the project stays, it is said, and Add tries again', async () => {
   const vault = await makeVault();
   const repo = repoWith();
