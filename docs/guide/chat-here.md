@@ -172,7 +172,7 @@ When you open a session that has run before, the three buttons start on what it 
 
 What the session last used is left out when it is what Claude Code would use anyway (the button then shows that, marked **(Claude Code default)**), and when the session's log doesn't record it, so that button starts as described below. Also:
 
-- A session last run in a mode Chat here doesn't offer, such as `bypassPermissions` or `dontAsk`, never starts in it. It starts in the usual mode, and the mode button's tooltip says so.
+- A session last run in a mode Chat here doesn't offer, such as `bypassPermissions` or `dontAsk`, never starts in it. It starts in the usual mode, and the mode button's tooltip says so. After `dontAsk` that is Ask me at most if you had picked a mode in the session.
 - The log names a model without saying whether it ran with the 1M context window. A session on an Opus, Sonnet or Fable model that went beyond 200K tokens of context starts on that model's 1M version. One that never did starts on the default model, so a 1M window it may have had is not dropped; pick the model yourself to carry on with it. One exception: if your settings' model is `opus` or `sonnet` and your Claude Code still runs that on the 5.5 model (see [Effort](#effort)), a session last on the 5.6 model of the same family that went beyond 200K starts on the 5.5 model instead, unless you put the full name, such as `claude-opus-5-6[1m]`, as `model` in your Claude Code settings.
 - When managed settings set the effort level for the chat's model, the effort button starts on theirs, not on the level the session last ran at. You can still [pick another](#effort).
 

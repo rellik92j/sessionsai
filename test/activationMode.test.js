@@ -8,89 +8,7 @@ const fs = require('fs');
 const os = require('os');
 const cp = require('child_process');
 const { stopStandInsAndRemove, waitFor, deactivateBundle, activateWithSidebar, defaultsProbe } = require('./helpers/activation');
-
-const ID = '8a8a8a8a-1111-4222-8333-944455556601';
-const NEW = '8a8a8a8a-1111-4222-8333-944455556602';
-
-/**
- * A Claude Code that answers each message at once, and does what the message says: `to:<mode>` changes its mode as Claude
- * does by itself, `grant` asks for an edit that Accept edits would allow, `plancard` asks to approve a plan, `die` exits
- * after the reply. With a file `held` in the config folder it waits for `go` before its first message, with `slow` before
- * it exits, and with `latelog` it writes its log as it exits. With `hidden` its settings give Accept edits where the
- * extension can't read it. As the real one does, it logs a mode it is answered into.
- */
-const CLAUDE = `const fs = require('fs');
-const path = require('path');
-const root = process.env.CLAUDE_CONFIG_DIR;
-const flag = (n) => (process.argv.includes(n) ? process.argv[process.argv.indexOf(n) + 1] : undefined);
-const is = (name) => fs.existsSync(path.join(root, name));
-const until = async (name) => { while (!is(name)) await new Promise((r) => setTimeout(r, 10)); };
-const forks = process.argv.includes('--fork-session');
-const id = flag('--session-id') ?? flag('--resume') ?? '${NEW}';
-const log = (of) => path.join(root, 'projects', 'C--repo', of + '.jsonl');
-const read = (f) => { try { return JSON.parse(fs.readFileSync(f, 'utf8')).permissions?.defaultMode; } catch {} };
-let mode = flag('--permission-mode') ?? (is('hidden') ? 'acceptEdits' : undefined) ?? read(path.join(process.cwd(), '.claude', 'settings.json')) ?? 'default';
-const late = [];
-const write = (f) => (is('latelog') ? late.push(f) : f());
-process.on('exit', () => late.forEach((f) => f()));
-const put = (r) => write(() => fs.appendFileSync(log(id), JSON.stringify({ sessionId: id, cwd: process.cwd(), ...r }) + '\\n'));
-const out = (o) => process.stdout.write(JSON.stringify({ session_id: id, ...o }) + '\\n');
-let n = 0;
-let card;
-const finish = (text) => {
-  const said = { type: 'assistant', message: { id: 'm-' + process.pid + '-' + n, role: 'assistant', model: 'claude-sonnet-5', content: [{ type: 'text', text: 'Reply.' }], stop_reason: 'end_turn' }, uuid: 'r-' + process.pid + '-' + n, timestamp: new Date().toISOString() };
-  out(said);
-  put(said);
-  out({ type: 'result', subtype: 'success', is_error: false, result: 'Reply.' });
-  if (/die/.test(text)) setTimeout(() => process.exit(0), 50);
-};
-const turn = async (text) => {
-  if (!n++) {
-    if (is('held')) await until('go');
-    if (forks) write(() => fs.writeFileSync(log(id), fs.readFileSync(log(flag('--resume')), 'utf8').replaceAll(flag('--resume'), id)));
-  }
-  out({ type: 'system', subtype: 'init', cwd: process.cwd(), model: 'claude-sonnet-5', permissionMode: mode, tools: [], slash_commands: [], skills: [] });
-  const asked = { type: 'user', message: { role: 'user', content: text }, uuid: 'u-' + process.pid + '-' + n, timestamp: new Date().toISOString() };
-  put({ ...asked, permissionMode: mode });
-  out({ ...asked, isReplay: true });
-  for (const [, to] of text.matchAll(/to:(\\w+)/g)) {
-    mode = to;
-    out({ type: 'system', subtype: 'status', status: null, permissionMode: mode });
-    put({ type: 'permission-mode', permissionMode: mode });
-  }
-  const plan = /plancard/.test(text);
-  if (!plan && !/grant/.test(text)) return finish(text);
-  card = { text, plan };
-  const grants = { permission_suggestions: [{ type: 'setMode', mode: 'acceptEdits', destination: 'session' }] };
-  const request = plan ? { tool_name: 'ExitPlanMode', input: { plan: 'The plan' } } : { tool_name: 'Write', input: { file_path: 'x.txt', content: 'x' }, ...grants };
-  out({ type: 'control_request', request_id: 'card', request: { subtype: 'can_use_tool', tool_use_id: 't' + n, ...request } });
-};
-let buf = '';
-process.stdin.on('data', (d) => {
-  buf += d;
-  const lines = buf.split('\\n');
-  buf = lines.pop();
-  for (const m of lines.filter(Boolean).map((l) => JSON.parse(l))) {
-    if (m.type === 'user') {
-      const c = m.message.content;
-      turn(typeof c === 'string' ? c : c.map((b) => b.text ?? '').join(''));
-    } else if (m.type === 'control_response' && card) {
-      const { text, plan } = card;
-      card = undefined;
-      mode = m.response.response.updatedPermissions?.find((g) => g.type === 'setMode')?.mode ?? (plan ? 'default' : mode);
-      put({ type: 'permission-mode', permissionMode: mode });
-      finish(text);
-    }
-  }
-});
-process.stdin.on('end', async () => {
-  if (is('slow')) await until('go');
-  process.exit(0);
-});
-`;
-
-const asked = (mode, extra = {}) => ({ type: 'user', message: { role: 'user', content: 'Do the release' }, uuid: 'p1', parentUuid: null, timestamp: new Date(Date.UTC(2026, 10, 1)).toISOString(), ...(mode ? { permissionMode: mode } : {}), ...extra });
-const answered = (extra = {}) => ({ type: 'assistant', message: { id: 'm-a1', role: 'assistant', model: 'claude-sonnet-5', content: [{ type: 'text', text: 'Done.' }], stop_reason: 'end_turn' }, uuid: 'a1', parentUuid: 'p1', timestamp: new Date(Date.UTC(2026, 10, 1, 0, 1)).toISOString(), ...extra });
+const { ID, CLAUDE, asked, answered } = require('./helpers/modeClaude');
 
 /** Runs `body(kit)` with one session last in `mode` (undefined: its log names none), and `claude` as CLAUDE. */
 async function withSession(mode, body, config = {}) {
@@ -571,3 +489,199 @@ for (const [to, want] of [['plan', PLAN], ['default', ASK], ['dontAsk', ASK]]) {
     });
   }
 }
+
+for (const [from, terminal, want] of [['acceptEdits', 'plan', PLAN], ['auto', 'default', { button: 'ask', start: 'no flag' }]]) {
+  test(`the chat's process still runs in ${from}, a terminal goes to ${terminal}, and the session is forked: the fork is in the stricter mode`, async () => {
+    for (const turn of [true, false]) {
+      for (const early of [true, false]) {
+        await withSession(from, async (k) => {
+          const panel = await k.open();
+          await k.turn(panel, 'Hello');
+          let fork = early && (await k.fork());
+          k.terminal(terminal, turn);
+          await k.settle();
+          fork ||= await k.fork();
+          assert.deepEqual(await k.next(fork), want, `the fork's tab opened ${early ? 'before' : 'after'} the terminal's ${turn ? 'turn' : 'change'}`);
+        });
+      }
+    }
+  });
+}
+
+test('a plan approved into Accept edits in the running chat, and the session forked before the log is read: the fork is in it too', async () => {
+  await withSession('plan', async (k) => {
+    const panel = await k.open();
+    await k.card(panel, 'plancard', { planMode: 'acceptEdits' });
+    assert.deepEqual(await k.next(await k.fork()), EDITS);
+  });
+});
+
+test("a terminal goes to Auto between two of the chat's processes: a fork's tab goes back to the chat's mode with it", async () => {
+  await withSession('default', async (k) => {
+    const panel = await k.open();
+    await k.turn(panel, 'die');
+    const fork = await k.fork();
+    await k.settle();
+    k.put('held');
+    await k.send(panel, 'Hello');
+    await waitFor(() => k.starts.length === 2, 'the second process');
+    k.terminal('auto', false);
+    await k.settle();
+    assert.equal(k.button(fork), 'auto');
+    k.put('go');
+    await waitFor(() => k.button(panel) === 'ask' && /Last turn/.test(panel.bar?.last) && !panel.bar.busy, 'the reply');
+    assert.deepEqual(await k.next(fork), { button: 'ask', start: 'no flag' });
+  });
+});
+
+for (const from of ['auto', 'acceptEdits']) {
+  test(`a terminal goes to dontAsk with no turn while the chat runs in ${from}: the next start asks`, async () => {
+    await withSession(from, async (k) => {
+      const panel = await k.open();
+      await k.turn(panel, 'Hello');
+      k.terminal('dontAsk', false);
+      await k.end(panel);
+      await k.settle();
+      assert.deepEqual(await k.next(panel), { button: 'ask', start: 'no flag' });
+    });
+  });
+}
+
+test('Accept edits picked and used, the process exits, and a terminal goes to dontAsk: the next start asks', async () => {
+  await withSession('default', async (k) => {
+    const panel = await k.open();
+    await k.pick(panel, 'acceptEdits');
+    await k.turn(panel, 'die');
+    await k.settle();
+    k.terminal('dontAsk', true);
+    await k.settle();
+    assert.deepEqual(await k.next(panel), ASK);
+  });
+});
+
+/** Presses End chat, and stops where the process has yet to exit. The result ends that. */
+const ending = async (k, panel) => {
+  k.put('slow');
+  const ended = k.end(panel);
+  await waitFor(() => !panel.bar.running, 'the chat to end');
+  return () => (k.put('go'), ended);
+};
+
+for (const from of ['default', 'plan']) {
+  test(`Allow for this session that switches ${from} to Accept edits, End chat, and a message before the exit: the button shows Accept edits all along`, async () => {
+    await withSession(from, async (k) => {
+      const panel = await k.open();
+      await k.card(panel, 'grant', { session: true });
+      await k.settle();
+      const exit = await ending(k, panel);
+      const next = k.next(panel);
+      await exit();
+      assert.deepEqual(await next, EDITS);
+    });
+  });
+}
+
+test('Accept edits runs and is picked again, End chat, and a terminal goes to Plan: the next start plans', async () => {
+  for (const turn of [true, false]) {
+    await withSession('acceptEdits', async (k) => {
+      const panel = await k.open();
+      await k.turn(panel, 'Hello');
+      await k.pick(panel, 'acceptEdits');
+      await k.end(panel);
+      await k.settle();
+      k.terminal('plan', turn);
+      await k.settle();
+      assert.deepEqual(await k.next(panel), PLAN);
+    });
+  }
+});
+
+for (const again of [false, true]) {
+  test(`Accept edits picked, End chat before the process has begun, and Claude enters Plan in that reply: ${again ? 'Accept edits picked again after End chat still counts' : 'the next start plans'}`, async () => {
+    await withSession('default', async (k) => {
+      const panel = await k.open();
+      await k.pick(panel, 'acceptEdits');
+      k.put('held');
+      await k.send(panel, 'to:plan');
+      await waitFor(() => k.starts.length === 1, 'the start');
+      const ended = k.end(panel);
+      if (again) {
+        await k.pick(panel, 'acceptEdits');
+      }
+      k.put('go');
+      await ended;
+      assert.deepEqual(await k.next(panel), again ? EDITS : PLAN);
+    });
+  });
+}
+
+test('Accept edits picked during a turn, and a plan approved into it: the pick is used, so a later change to Plan in a terminal counts', async () => {
+  await withSession('plan', async (k) => {
+    const panel = await k.open();
+    await k.send(panel, 'plancard');
+    await waitFor(() => panel.bar?.awaiting, 'the card');
+    await k.pick(panel, 'acceptEdits');
+    await panel.onMessage({ command: 'chatPermission', requestId: 'card', allow: true, planMode: 'acceptEdits' });
+    await waitFor(() => !panel.bar.busy, 'the turn to end');
+    await k.end(panel);
+    await k.settle();
+    k.terminal('plan', false);
+    await k.settle();
+    assert.deepEqual(await k.next(panel), PLAN);
+  });
+});
+
+test('Accept edits picked twice during a turn in Plan and the tab closed: no process ran in it, so the session opens again in Plan', async () => {
+  await withSession('plan', async (k) => {
+    const panel = await k.open();
+    await k.send(panel, 'plancard');
+    await waitFor(() => panel.bar?.awaiting, 'the card');
+    await k.pick(panel, 'acceptEdits');
+    await k.pick(panel, 'acceptEdits');
+    await k.close(panel);
+    assert.deepEqual(await k.next(await k.open()), PLAN);
+    await k.settle();
+  });
+});
+
+test('a terminal turn in Auto while the chat runs in Ask me, and then Decline prompts picked: the pick is newer, so it stays', async () => {
+  await withSession('default', async (k) => {
+    const panel = await k.open();
+    await k.turn(panel, 'Hello');
+    k.terminal('auto', true);
+    await k.settle();
+    // The terminal's turn is dated a moment ahead (terminal).
+    await new Promise((r) => setTimeout(r, 1600));
+    await k.pick(panel, 'deny');
+    await k.end(panel);
+    await k.settle();
+    assert.deepEqual(await k.next(panel), { button: 'deny', start: 'default' });
+  });
+});
+
+test('a terminal turn while the chat runs, then Allow for this session in the chat, and its process exits by itself: the grant ends with it', async () => {
+  await withSession('default', async (k) => {
+    const panel = await k.open();
+    await k.turn(panel, 'Hello');
+    k.terminal('default', true);
+    await k.settle();
+    await new Promise((r) => setTimeout(r, 1600));
+    await k.card(panel, 'grant die', { session: true });
+    await waitFor(() => !panel.bar.running, 'the exit');
+    await k.settle();
+    assert.deepEqual(await k.next(panel), { button: 'ask', start: 'no flag' });
+  });
+});
+
+test('a terminal turn in Auto, read while the ended chat still exits: the button shows Auto before the next message', async () => {
+  await withSession('default', async (k) => {
+    const panel = await k.open();
+    await k.turn(panel, 'Hello');
+    const exit = await ending(k, panel);
+    k.terminal('auto', true);
+    await k.settle();
+    const next = k.next(panel);
+    await exit();
+    assert.deepEqual(await next, { button: 'auto', start: 'auto' });
+  });
+});

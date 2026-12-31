@@ -30,8 +30,10 @@ export type PermissionMode = (typeof PERMISSION_MODES)[number];
 
 /** The modes as Claude Code names them, from the one that lets the least run unasked to the one that lets the most. */
 const CLI_STRICTEST_FIRST = ['plan', 'default', 'acceptEdits', 'auto'];
+/** `dontAsk`, which the picker has no entry for, counts as Ask me: it lets no more run. */
+const strictnessOf = (mode: string): number => CLI_STRICTEST_FIRST.indexOf(mode === 'dontAsk' ? 'default' : mode);
 /** Whether CLI mode `a` lets less run unasked than `b`. A mode not known here is not stricter than any. */
-export const stricterMode = (a: string, b: string): boolean => CLI_STRICTEST_FIRST.includes(a) && CLI_STRICTEST_FIRST.indexOf(a) < CLI_STRICTEST_FIRST.indexOf(b);
+export const stricterMode = (a: string, b: string): boolean => strictnessOf(a) >= 0 && strictnessOf(a) < strictnessOf(b);
 
 export const isPermissionMode = (v: unknown): v is PermissionMode => typeof v === 'string' && (PERMISSION_MODES as readonly string[]).includes(v);
 
@@ -3086,6 +3088,7 @@ export class ClaudeChat implements SessionChat {
   private readonly madeAt = Date.now();
   /** Every reply this chat's processes said on stdout, by the id the log has it under (replyId). */
   private readonly ownReplies = new Set<string>();
+  private repliedAt = 0;
   /** The mode the picker shows: the one picked, or one the running process switched itself to (followCliMode). */
   mode: PermissionMode;
   /**
@@ -3099,6 +3102,11 @@ export class ClaudeChat implements SessionChat {
   pickPending = true;
   /** The user picked a mode: in this chat, or before it in the session, and a process has run in it. */
   picked = false;
+  /** A process of this chat has run in a mode the user picked, though a newer pick may wait (pickPending). */
+  private ranPicked = false;
+  private startedPicked = false;
+  /** When the user last picked the mode the process was in already: no turn says so. */
+  private pickedAt = 0;
   /**
    * No mode was picked: every process starts with no --permission-mode, and Claude Code's settings decide (SA-86).
    * Picking a mode ends it for the rest of the chat.
@@ -3316,9 +3324,15 @@ export class ClaudeChat implements SessionChat {
     return !!this.child && this.initSeen;
   }
 
-  /** The last process was left in the mode of an "Allow for this session" grant. */
-  get inGrantedMode(): boolean {
-    return this.grantedMode !== undefined && this.runningCliMode === this.grantedMode && cliPermissionMode(this.next) !== this.grantedMode;
+  /** The mode of the "Allow for this session" grant that the last process was left in, if it was. */
+  get modeGranted(): PermissionMode | undefined {
+    const granted = this.grantedMode;
+    return granted !== undefined && this.runningCliMode === granted && cliPermissionMode(this.next) !== granted ? pickerMode(granted, this.next) : undefined;
+  }
+
+  /** The user picked a mode, and a process has run in it. */
+  get pickUsed(): boolean {
+    return this.ranPicked || (this.picked && !this.pickPending);
   }
 
   /** The model picked (setModel, or `model` at the start), after any refusal put it back. */
@@ -3577,15 +3591,22 @@ export class ClaudeChat implements SessionChat {
    * Whether the session moved on without this chat (SA-478): its process has exited, or never started, and something
    * else, a terminal say, wrote to the log since. That is so when the log's latest message (`lastTime`) is from after
    * the exit, or when its last reply (`lastReply`) came while the chat's process was up but is not one the process
-   * said. Every reply of a turn is on its stdout, whoever started the turn, under the id the log has.
+   * said, and later than its own. Every reply of a turn is on its stdout, whoever started the turn, under the id the
+   * log has.
    */
-  leftBehind({ lastTime, lastReply }: Pick<SessionInfo, 'lastTime' | 'lastReply'>): boolean {
-    if (this.active) {
-      return false;
-    }
+  leftBehind(log: Pick<SessionInfo, 'lastTime' | 'lastReply'>): boolean {
+    return !this.active && this.olderThan(log);
+  }
+
+  /** Its mode is older than the log's: a turn from elsewhere came after the chat's last, and after a pick that took none. */
+  modeOlderThan(log: Pick<SessionInfo, 'lastTime' | 'lastReply'>): boolean {
+    return this.olderThan(log) && (log.lastTime ?? 0) > this.pickedAt;
+  }
+
+  private olderThan({ lastTime, lastReply }: Pick<SessionInfo, 'lastTime' | 'lastReply'>): boolean {
     return (
       (lastTime !== undefined && lastTime > Math.max(this.madeAt, this.lastActivity)) ||
-      (lastReply !== undefined && lastReply.at > this.madeAt && !this.ownReplies.has(lastReply.id))
+      (lastReply !== undefined && lastReply.at > Math.max(this.madeAt, this.repliedAt) && !this.ownReplies.has(lastReply.id))
     );
   }
 
@@ -3862,6 +3883,7 @@ export class ClaudeChat implements SessionChat {
     this.runningCliMode = cliMode;
     if (this.restartAfterTurn) {
       this.restartAfterTurn = cliPermissionMode(this.mode) !== cliMode;
+      this.pickPending &&= this.restartAfterTurn;
       return false;
     }
     const mode = pickerMode(cliMode, this.mode);
@@ -4085,7 +4107,6 @@ export class ClaudeChat implements SessionChat {
    */
   setMode(mode: PermissionMode): void {
     // A pick ends following Claude Code's settings: every later process starts with --permission-mode for it.
-    const wasFollowing = this.following;
     this.following = false;
     this.settingsInitPending = false;
     this.picked = true;
@@ -4093,10 +4114,9 @@ export class ClaudeChat implements SessionChat {
       // Already the running process's mode, maybe by its own doing: now it is the user's pick too.
       this.next = mode;
       this.grantedMode = undefined;
-      this.pickPending = !this.inSession;
-      if (wasFollowing) {
-        this.opts.onChange();
-      }
+      this.pickPending = !this.inSession || this.restartAfterTurn || !!this.closing;
+      this.pickedAt = Date.now();
+      this.opts.onChange();
       return;
     }
     this.unlisted = undefined;
@@ -4116,6 +4136,7 @@ export class ClaudeChat implements SessionChat {
     if (this.child && !this.closing) {
       const restart = cliPermissionMode(mode) !== this.runningCliMode;
       this.pickPending = restart || !this.initSeen;
+      this.pickedAt = Date.now();
       if (this.busy) {
         this.restartAfterTurn = restart;
       } else if (restart) {
@@ -4221,6 +4242,7 @@ export class ClaudeChat implements SessionChat {
     this.backToPicked();
     this.keepShownMode();
     this.grantedMode = undefined;
+    this.startedPicked = this.picked;
     const exe = where.exe;
     const hookEvents = !noHookEvents.has(exe);
     const first = this.opts.startArgs?.() ?? [];
@@ -4689,6 +4711,7 @@ export class ClaudeChat implements SessionChat {
       const reply = replyId(ev);
       if (reply) {
         this.ownReplies.add(reply);
+        this.repliedAt = Date.now();
       }
       const refused = this.refusal(ev, child);
       if (refused !== undefined && !this.opts.fork && this.child !== child) {
@@ -4775,6 +4798,7 @@ export class ClaudeChat implements SessionChat {
       if (r.init) {
         this.initSeen = true;
         this.pickPending &&= this.restartAfterTurn;
+        this.ranPicked ||= this.startedPicked;
         this.inited.add(child);
         this.initModel = r.init.model ?? this.initModel;
         if (r.init.model && r.init.model !== this.reportedModel) {

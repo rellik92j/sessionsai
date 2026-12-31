@@ -294,6 +294,8 @@ interface TranscriptTab {
    * only started in comes from the setting again, so a setting changed meanwhile reaches the next session.
    */
   chatModePicked?: boolean;
+  /** Claude Code only: the chat that was ending when chatMode was picked, so the pick is not one of its own. */
+  chatModePickedAfter?: SessionChat;
   /**
    * The number of the page's last mode pick (a chatMode message) this tab has handled, refused ones included (SA-257).
    * The chat state carries it, and the page's picker shows its own pick until a state carries the pick's number.
@@ -1003,6 +1005,8 @@ interface ModeRecord {
    * process of the chat runs, and until the log was read after it: what the log says may then be older.
    */
   notes?: number;
+  /** How many mode records the log, as last read, had when the chat went to the mode. */
+  since: number;
   /** The chat whose process is gone, its tab, and the log's size then, until the log was read. */
   left?: { tab: TranscriptTab; chat: ClaudeChat; size: number };
 }
@@ -2916,16 +2920,30 @@ export class TranscriptPanels {
     return tab.draft?.sessionId ? `${sourceOf(tab.session)}:${tab.draft.sessionId}` : sessionKey(pickerSession(tab));
   }
 
-  /** What a chat of this window left the tab's session in, unless the log is newer. With a used pick, the log's then. */
+  /**
+   * What a chat of this window left the tab's session in, unless the log is newer. With a used pick, the log's then.
+   * While the chat still runs or ends (a fork may start then), the log is newer with a turn from elsewhere after the
+   * chat's last. With only a mode it is not known which is newer: the stricter one counts.
+   */
   private modeRecord(tab: TranscriptTab): ModeRecord | undefined {
     const key = this.modeKey(tab);
     const ran = this.modes.get(key);
     const log = this.model.find(key);
-    if (!ran || ran.notes === undefined || (log?.modeNotes ?? 0) <= ran.notes) {
+    if (!ran) {
+      return undefined;
+    }
+    const logStricter = stricterMode(log?.permissionMode ?? '', cliPermissionMode(ran.mode));
+    const notes = log?.modeNotes ?? 0;
+    const turnElsewhere = tab.ending instanceof ClaudeChat && !tab.ending.status.busy && !!log && tab.ending.modeOlderThan(log);
+    if (ran.notes === undefined ? !turnElsewhere && !(logStricter && notes > ran.since) : notes <= ran.notes) {
       return ran;
     }
-    // A mode Chat here does not offer is never started in: the last one it does offer is.
-    return ran.picked ? { mode: ran.mode, beforePlan: ran.beforePlan, ...(log && lastUsedMode(log, ran.mode)), picked: true, notes: OVERTAKEN } : undefined;
+    if (!ran.picked) {
+      return undefined;
+    }
+    // A mode Chat here does not offer is never started in: the last one it does offer is, or Ask me if that lets more run.
+    const last = log && lastUsedMode(log, ran.mode);
+    return { mode: last?.unoffered && logStricter ? 'ask' : ran.mode, beforePlan: ran.beforePlan, ...last, picked: true, since: ran.since, notes: OVERTAKEN };
   }
 
   /**
@@ -2938,28 +2956,45 @@ export class TranscriptPanels {
       return;
     }
     const ran = this.modeRecord(tab);
-    if ((ran && ran.notes !== OVERTAKEN) || (!tab.ending && !(tab.draft?.fork && !this.forkUnmade(tab)))) {
+    const waits = tab.ending && !this.modes.has(this.modeKey(tab));
+    if ((ran && ran.notes !== OVERTAKEN) || (!waits && !(tab.draft?.fork && !this.forkUnmade(tab)))) {
       resetMode(tab, pickerSession(tab), ran);
     }
   }
 
-  /** Keeps the mode the tab's chat has its session in, for whatever starts next (modes). A pick no process ran in is the tab's only. */
+  /** The user picked `mode` in the tab, over the one its picker shows. */
+  private pickMode(tab: TranscriptTab, mode: string): void {
+    notePlanPick(tab, mode, shownMode(tab));
+    tab.chatMode = mode;
+    tab.chatModePicked = true;
+    tab.chatModePickedAfter = tab.ending;
+    tab.chatFollows = false;
+  }
+
+  /**
+   * Keeps the mode the tab's chat has its session in, for whatever starts next (modes). A pick no process ran in is the
+   * tab's only. An "Allow for this session" grant's mode counts once End chat was pressed (SA-312), but for a used pick.
+   */
   private noteMode(tab: TranscriptTab, chat: ClaudeChat): void {
     const key = this.modeKey(tab);
     const ran = this.modes.get(key);
     const before = ran?.mode;
-    const mode = chat.pickPending ? chat.modeBeforePick(before) : chat.nextMode;
+    const granted = tab.ending === chat && !ran?.picked ? chat.modeGranted : undefined;
+    const mode = chat.pickPending ? chat.modeBeforePick(before) : (granted ?? chat.nextMode);
+    let used = false;
     if (chat.inSession && mode) {
-      this.modes.set(key, { mode, beforePlan: chat.modeBeforePlan, picked: ran?.picked || (chat.picked && !chat.pickPending) });
-      if (tab.chat === chat && !chat.pickPending) {
+      const since = ran?.mode === mode && ran.notes === undefined ? ran.since : (this.model.find(key)?.modeNotes ?? 0);
+      this.modes.set(key, { mode, since, beforePlan: chat.modeBeforePlan, picked: ran?.picked || chat.pickUsed });
+      if ((tab.chat ?? tab.ending) === chat && !chat.pickPending && tab.chatModePickedAfter !== chat) {
         // A start has used the pick: from here on it is the session's mode like any other.
+        used = !!tab.chatModePicked;
         tab.chatModePicked = false;
       }
     } else if (!chat.nextMode) {
       this.modes.delete(key);
     }
     const now = this.modes.get(key);
-    if (now?.mode !== before || !!now?.picked !== !!ran?.picked) {
+    if (used || now?.mode !== before || now?.notes !== ran?.notes || !!now?.picked !== !!ran?.picked) {
       this.followModes(key);
     }
   }
@@ -2988,7 +3023,7 @@ export class TranscriptPanels {
     ran.left = undefined;
     const mode = log.permissionMode;
     const other = mode !== undefined && stricterMode(mode, cliPermissionMode(ran.mode));
-    ran.notes ??= other || chat.leftBehind(log) ? OVERTAKEN : (log.modeNotes ?? 0);
+    ran.notes ??= other || chat.modeOlderThan(log) ? OVERTAKEN : (log.modeNotes ?? 0);
     if (!tab.draft) {
       this.takeNewest(tab);
     }
@@ -3416,10 +3451,7 @@ export class TranscriptPanels {
           const seq = typeof msg.seq === 'number' && Number.isFinite(msg.seq) ? msg.seq : undefined;
           if (seq !== undefined) tab.chatModeSeq = seq;
           if (mode) {
-            notePlanPick(tab, mode, shownMode(tab));
-            tab.chatMode = mode;
-            tab.chatModePicked = true;
-            tab.chatFollows = false;
+            this.pickMode(tab, mode);
             tab.chat?.setMode(mode);
           }
           if (mode || seq !== undefined) this.postChat(tab);
@@ -3708,10 +3740,7 @@ export class TranscriptPanels {
     const sent = chatModeFor(session, mode);
     const picked = !!sent && sent !== shownMode(tab);
     if (picked) {
-      notePlanPick(tab, sent, shownMode(tab));
-      tab.chatMode = sent;
-      tab.chatModePicked = true;
-      tab.chatFollows = false;
+      this.pickMode(tab, sent);
     }
     if (!tab.chat?.active) {
       // Before anything waits: no other session takes the tab over, so the checks and the start are for this one (SA-619).
@@ -4786,6 +4815,16 @@ export class TranscriptPanels {
     }
     tab.chat = undefined;
     tab.ending = chat;
+    if (chat instanceof ClaudeChat) {
+      const ran = this.modes.get(this.modeKey(tab));
+      const granted = chat.modeGranted;
+      if (chat.inSession) {
+        this.noteMode(tab, chat);
+      } else if (granted && ran && !ran.picked && !stricterMode(this.model.find(this.modeKey(tab))?.permissionMode ?? '', cliPermissionMode(granted))) {
+        // Its process is gone already: End chat keeps the grant's mode all the same (SA-312).
+        ran.mode = granted;
+      }
+    }
     this.followMode(tab);
     const key = sessionKey(tab.session);
     const done = end(chat).finally(() => {
@@ -4802,14 +4841,6 @@ export class TranscriptPanels {
       for (const t of new Set([tab, ...this.tabs()])) {
         if (t.ending === chat) {
           t.ending = undefined;
-          if (t === tab && chat instanceof ClaudeChat && chat.inGrantedMode) {
-            // As the user chose for End chat (SA-312): the log's mode stands once it is read, the grant's included. Not
-            // after a used pick: that one stands.
-            const ran = this.modes.get(this.modeKey(t));
-            if (ran && !ran.picked) {
-              ran.notes = ran.notes === undefined ? (this.model.find(this.modeKey(t))?.modeNotes ?? 0) : OVERTAKEN;
-            }
-          }
           if (left && !t.disposed) {
             t.ended = chat;
             keeping.push(t);
@@ -4893,10 +4924,6 @@ export class TranscriptPanels {
     if (tab.chat instanceof ClaudeChat && !tab.run && (tab.draft ? this.forkLeftBehind(tab, tab.chat) : tab.chat.leftBehind(tab.session) || this.modeMovedOn(tab, tab.chat))) {
       const errors = tab.chat.live.takeErrors();
       tab.keptErrors = errors.length ? errors : undefined;
-      const ran = this.modes.get(this.modeKey(tab));
-      if (ran) {
-        ran.notes = OVERTAKEN;
-      }
       void this.retire(tab);
     }
   }

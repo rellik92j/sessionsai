@@ -881,8 +881,11 @@ itself, a plan approved into a mode, or a turn in a terminal. It is always the o
   next start than the picker shows, the stricter of the two is passed, and the picker shows it before the process
   starts. One the picker has no entry for counts as Ask me.
 - The log's mode records have no time, so the chat counts them (`SessionInfo.modeNotes`): more of them than when the
-  chat's process ended means a newer change. For a change made elsewhere while that process still ran, the order can't be
-  told, and the stricter mode is used (Plan, Ask me, Accept edits, Auto).
+  chat's process ended means a newer change. For one of only the mode, made elsewhere while that process still ran, the
+  order can't be told, and the stricter mode is used (Plan, Ask me, Accept edits, Auto; `dontAsk` counts as Ask me). A
+  fork made while it still runs goes by the same rule. A turn has a time, so one after the chat's last turn and pick is
+  newer.
+- `test/activationModeOrders.test.js` has this rule written out, and checks it over random orders of these changes.
 
 ### Approving a plan into a mode (SA-186)
 
