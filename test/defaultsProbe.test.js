@@ -10,6 +10,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { DefaultsProber, DEFAULTS_PROBE_ARGS, DEFAULTS_PROBE_DIR_PREFIX, appliedFromSettings, managedFromSettings, defaultsProbeArgs } = require('../out/defaultsProbe');
+const { SHORT_CHECK_DIR_OLD_MS } = require('../out/shortCheck');
 
 const fixture = fs
   .readFileSync(path.join(__dirname, 'fixtures', 'claude-stream', 'get-settings.jsonl'), 'utf8')
@@ -17,6 +18,18 @@ const fixture = fs
   .filter(Boolean)
   .map((l) => JSON.parse(l));
 const reply = (id) => fixture.find((l) => l.response.request_id === id);
+/** What every short check passes in `--settings`: no hook and no sign-in command runs. */
+const OFF = { disableAllHooks: true, awsAuthRefresh: '', awsCredentialExport: '', gcpAuthRefresh: '', otelHeadersHelper: '', customHeadersHelper: '', proxyAuthHelper: '' };
+/** The login fixture's `initialize` replies, by name. */
+const LOGINS = Object.fromEntries(
+  fs
+    .readFileSync(path.join(__dirname, 'fixtures', 'claude-stream', 'login-billing.jsonl'), 'utf8')
+    .split('\n')
+    .filter(Boolean)
+    .map((l) => JSON.parse(l))
+    .filter((l) => l.type === 'control_response')
+    .map((l) => [l.response.request_id.replace(/^initialize-/, ''), l]),
+);
 
 function fakeSpawner() {
   const spawns = [];
@@ -47,6 +60,10 @@ function fakeSpawner() {
       const text = lines.map((e) => (typeof e === 'string' ? e : JSON.stringify(e))).join('\n') + '\n';
       halves(text).forEach((chunk) => child.stdout.emit('data', chunk));
     };
+    /** The requests written after the first, as [subtype, id]. */
+    child.later = () => child.written.slice(1).map((l) => JSON.parse(l)).map((m) => [m.request.subtype, m.request_id]);
+    /** Answers a later `initialize` as the login fixture's `name`. */
+    child.account = (name, id) => child.say({ ...LOGINS[name], response: { ...LOGINS[name].response, request_id: id } });
     child.answer = (r = reply('own-level')) => child.say({ ...r, response: { ...r.response, request_id: child.requestId() } });
     spawns.push({ exe, args, cwd, child });
     return child;
@@ -68,12 +85,13 @@ const until = async (f, what) => {
   assert.ok(f(), what);
 };
 
-test('the args: no session, no turn, the user settings only, hooks off, and --model only when given', () => {
+test('the args: no session, no turn, the user settings only, no hook or sign-in command, and --model only when given', () => {
   for (const args of [defaultsProbeArgs(), defaultsProbeArgs('claude-haiku-5-5')]) {
     assert.ok(!args.some((a) => a.startsWith('--resume') || a === '--session-id' || a === '--continue'), args.join(' '));
     for (const flag of ['-p', '--no-session-persistence', '--strict-mcp-config']) assert.ok(args.includes(flag), flag);
     assert.equal(args[args.indexOf('--setting-sources') + 1], 'user', "no project's settings or hooks");
-    assert.deepEqual(JSON.parse(args[args.indexOf('--settings') + 1]), { disableAllHooks: true });
+    // Empty counts as not set. The key helper is left alone: it decides the login.
+    assert.deepEqual(JSON.parse(args[args.indexOf('--settings') + 1]), OFF);
   }
   assert.deepEqual(defaultsProbeArgs(), [...DEFAULTS_PROBE_ARGS]);
   assert.deepEqual(defaultsProbeArgs('claude-haiku-5-5').slice(-2), ['--model', 'claude-haiku-5-5']);
@@ -99,6 +117,18 @@ test('managedFromSettings reads the policySettings source, null for none, undefi
   assert.equal(managedFromSettings(reply('managed-malformed').response.response), undefined, 'a policySettings entry that is not an object');
   for (const bad of [undefined, null, 'text', [], { sources: 'x' }, { sources: {} }]) {
     assert.equal(managedFromSettings(bad), undefined, JSON.stringify(bad));
+  }
+});
+
+test("the managed settings are the same with the probe's own settings beside them (SA-842)", () => {
+  const managed = { model: 'sonnet', awsAuthRefresh: 'made-up-command', permissions: { defaultMode: 'plan' } };
+  const policy = { source: 'policySettings', settings: managed };
+  const flag = (settings) => ({ source: 'flagSettings', settings });
+  for (const settings of [{ disableAllHooks: true }, OFF]) {
+    for (const sources of [[policy, flag(settings)], [flag(settings), policy]]) {
+      assert.deepEqual(managedFromSettings({ effective: { ...settings, ...managed }, sources }), managed);
+    }
+    assert.equal(managedFromSettings({ effective: settings, sources: [flag(settings)] }), null, "the probe's own settings are not managed ones");
   }
 });
 
@@ -214,13 +244,23 @@ test('a failed probe gives why, is logged, keeps no answer, and is not tried aga
 });
 
 test('a refusal, a reply with no applied block, no executable, a spawn that throws, and no answer in time are failures', async () => {
-  const { prober, spawns, tempRoot } = makeProber();
+  const { prober, spawns, logs, tempRoot } = makeProber({ helperAskMs: 5, helperMs: 60 });
   try {
     {
       const p = prober.probe('a');
       spawns[0].child.say({ type: 'control_response', response: { subtype: 'error', request_id: spawns[0].child.requestId(), error: 'Unsupported request: get_settings' } });
       assert.deepEqual(await p, { ok: false, error: 'Claude Code refused get_settings: Unsupported request: get_settings' });
-      assert.equal(spawns[0].child.ended, true);
+      // It did not say whether a key helper is set, so the login is asked. Refused too, nothing says that none is
+      // running: the process is ended with what it started.
+      assert.equal(spawns[0].child.ended, false);
+      await until(() => spawns[0].child.later().length === 1, 'the login to be asked');
+      const [subtype, request_id] = spawns[0].child.later()[0];
+      assert.equal(subtype, 'initialize');
+      spawns[0].child.say({ type: 'control_response', response: { subtype: 'error', request_id, error: 'Unsupported request: initialize' } });
+      assert.deepEqual([spawns[0].child.ended, spawns[0].child.killed], [false, false]);
+      await until(() => spawns[0].child.killed, 'the process to be killed');
+      assert.equal(spawns[0].child.ended, false);
+      assert.ok(!logs.some((l) => /was still running/.test(l)), logs.join('\n'));
     }
     {
       const p = prober.probe('b');
@@ -315,7 +355,8 @@ test('against the stand-in claude: the model and its own level come back, and no
 });
 
 test('a refusal and an error are whole when a character was cut between chunks (SA-750)', async () => {
-  const { prober, spawns, logs, tempRoot } = makeProber();
+  // After a refusal the process is asked about a key helper; this one does not say, and is ended.
+  const { prober, spawns, logs, tempRoot } = makeProber({ helperMs: 10 });
   try {
     const refused = prober.probe('claude-a', 's');
     emitCut(spawns[0].child.stdout, JSON.stringify({ type: 'control_response', response: { subtype: 'error', request_id: spawns[0].child.requestId(), error: 'réglages 🎨' } }) + '\n', '🎨');
@@ -329,5 +370,189 @@ test('a refusal and an error are whole when a character was cut between chunks (
     await until(() => !fs.existsSync(spawns[0].cwd) && !fs.existsSync(spawns[1].cwd), 'both folders to be removed');
   } finally {
     fs.rmSync(tempRoot, { recursive: true, force: true });
+  }
+});
+
+// ---------- What a probe's process started ends with it (SA-842) ----------
+
+/** A get_settings reply with an `apiKeyHelper` set. */
+const withHelper = () => {
+  const r = structuredClone(reply('own-level'));
+  r.response.response.effective.apiKeyHelper = 'made-up-command';
+  return r;
+};
+
+/** A probe answered as `r`, by a process that stays until its stdin is closed or it is killed. */
+async function answered(r, overrides) {
+  const c = makeProber({ helperMs: 60_000, helperAskMs: 5, exitMs: 60_000, ...overrides });
+  const done = c.prober.probe('a');
+  const { child, cwd } = c.spawns[0];
+  child.answer(r);
+  assert.deepEqual((await done).applied, { model: 'claude-haiku-5-5', effort: 'medium' });
+  return { ...c, child, cwd };
+}
+
+test('with a key helper set, the answer comes at once and stdin is closed once the helper has finished', async () => {
+  const { prober, child, cwd, logs, tempRoot } = await answered(withHelper());
+  try {
+    assert.equal(prober.busy('a'), false, 'the chips do not wait');
+    await until(() => child.later().length === 1, 'the login to be asked');
+    const [subtype, id] = child.later()[0];
+    assert.equal(subtype, 'initialize');
+    child.account('key-helper-pending', id);
+    await until(() => child.later().length === 2, 'it to be asked again');
+    assert.deepEqual([child.ended, child.killed], [false, false], 'still running');
+    child.account('key-helper', child.later()[1][1]);
+    assert.deepEqual([child.ended, child.killed], [true, false]);
+    await until(() => !fs.existsSync(cwd), 'the folder to be removed');
+    assert.ok(!/made-up|apiKeyHelper/.test(logs.filter((l) => !l.includes('--settings')).join('\n')), logs.join('\n'));
+  } finally {
+    fs.rmSync(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test('with no key helper set, stdin is closed at the answer', async () => {
+  const { child, tempRoot } = await answered(reply('own-level'));
+  assert.deepEqual([child.ended, child.killed, child.later()], [true, false, []]);
+  await until(() => fs.readdirSync(tempRoot).length === 0, 'the folder to be removed');
+  fs.rmSync(tempRoot, { recursive: true, force: true });
+});
+
+test('a key helper that does not finish is ended with the process: after the limit, and when the window closes', async () => {
+  for (const close of [false, true]) {
+    const { prober, child, cwd, logs, tempRoot } = await answered(withHelper(), close ? {} : { helperMs: 40 });
+    try {
+      if (close) {
+        assert.equal(child.killed, false);
+        prober.dispose();
+        assert.equal(child.killed, true, 'at once');
+      }
+      if (!close) {
+        await until(() => child.later().length > 0, 'the login to be asked');
+        child.account('key-helper-pending', child.later()[0][1]);
+      }
+      await until(() => child.killed, 'the process to be killed');
+      // What Claude Code writes when its helper is killed.
+      child.stderr.emit('data', 'apiKeyHelper failed: exited 1\n');
+      await until(() => !fs.existsSync(cwd), 'the folder to be removed');
+      assert.equal(child.ended, false, 'never left to exit by itself, which would leave the helper');
+      assert.equal(logs.some((l) => /apiKeyHelper was still running/.test(l)), !close);
+      assert.ok(!logs.some((l) => /stderr/.test(l)), logs.join('\n'));
+    } finally {
+      fs.rmSync(tempRoot, { recursive: true, force: true });
+    }
+  }
+});
+
+test('with a key helper set, a login that does not name it is no sign that it has finished: the process is ended with it', async () => {
+  for (const login of ['setup-token', 'bedrock', 'vertex', 'api-key', 'console', 'pro', 'no-login', 'no-account', undefined]) {
+    const { prober, child, cwd, logs, tempRoot } = await answered(withHelper(), { helperMs: 60 });
+    try {
+      assert.equal(prober.busy('a'), false, 'the chips do not wait');
+      await until(() => child.later().length > 0, 'the login to be asked');
+      const [, id] = child.later()[0];
+      if (login) child.account(login, id);
+      else child.say({ type: 'control_response', response: { subtype: 'error', request_id: id, error: 'made up' } });
+      assert.deepEqual([child.ended, child.killed], [false, false], `${login}: may still be running`);
+      await until(() => child.killed, 'the process to be killed');
+      assert.equal(child.ended, false, `${login}: never left to exit by itself`);
+      await until(() => !fs.existsSync(cwd), 'the folder to be removed');
+      // A token's name does say that a helper set beside it has not finished.
+      const known = login === 'setup-token';
+      assert.equal(logs.some((l) => /apiKeyHelper was still running/.test(l)), known, logs.join('\n'));
+      assert.equal(logs.some((l) => /apiKeyHelper may still have been running/.test(l)), !known, logs.join('\n'));
+    } finally {
+      fs.rmSync(tempRoot, { recursive: true, force: true });
+    }
+  }
+});
+
+test("a later probe removes earlier probes' old empty folders, and nothing else", async () => {
+  const { prober, spawns, tempRoot } = makeProber();
+  try {
+    const then = new Date(Date.now() - SHORT_CHECK_DIR_OLD_MS - 60_000);
+    const make = (name, { old = true, full = false } = {}) => {
+      const dir = path.join(tempRoot, name);
+      fs.mkdirSync(dir);
+      if (full) fs.writeFileSync(path.join(dir, 'x'), '');
+      if (old) fs.utimesSync(dir, then, then);
+      return dir;
+    };
+    const gone = make(`${DEFAULTS_PROBE_DIR_PREFIX}old`);
+    // A new one may be another window's running probe; the others are not a probe's, or no longer only that.
+    const kept = [
+      make(`${DEFAULTS_PROBE_DIR_PREFIX}young`, { old: false }),
+      make(`${DEFAULTS_PROBE_DIR_PREFIX}full`, { full: true }),
+      make('sessionsai-usage-old'),
+      make('someone-elses'),
+    ];
+    const done = prober.probe('a');
+    assert.equal(fs.existsSync(gone), false);
+    for (const dir of kept) assert.ok(fs.existsSync(dir), dir);
+    spawns[0].child.answer();
+    await done;
+  } finally {
+    fs.rmSync(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test('after a timeout or dispose, an answer that still comes starts no wait for a helper', async () => {
+  for (const close of [false, true]) {
+    const { prober, spawns, tempRoot } = makeProber({ timeoutMs: close ? 60_000 : 20, helperAskMs: 1 });
+    const done = prober.probe('a');
+    const { child, cwd } = spawns[0];
+    // A kill takes a moment: the exit has not come yet.
+    child.kill = () => (child.killed = true);
+    if (close) prober.dispose();
+    await until(() => child.killed, 'the process to be killed');
+    child.answer(withHelper());
+    await new Promise((r) => setTimeout(r, 20));
+    assert.deepEqual([child.ended, child.later()], [false, []]);
+    child.emit('exit', null, 'SIGTERM');
+    await done;
+    assert.equal(fs.existsSync(cwd), false);
+    fs.rmSync(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test("a failing helper's own words are kept out of the log and the reason", async () => {
+  const { prober, spawns, logs, tempRoot } = makeProber();
+  const done = prober.probe('a');
+  const { child } = spawns[0];
+  child.stderr.emit('data', 'Warning: something else\napiKeyHel');
+  child.stderr.emit('data', 'per failed: exited 3: made-up-secret one\nmade-up-secret two\n');
+  child.stderr.emit('data', 'made-up-secret three');
+  child.emit('exit', 1, null);
+  assert.deepEqual(await done, { ok: false, error: 'Claude Code exited with code 1 before it answered: apiKeyHelper failed' });
+  assert.deepEqual(logs.filter((l) => /stderr/.test(l)), ['Defaults probe stderr: Warning: something else', 'Defaults probe stderr: apiKeyHelper failed']);
+  assert.ok(!/made-up-secret/.test(logs.join('\n')));
+  fs.rmSync(tempRoot, { recursive: true, force: true });
+});
+
+test('a folder that could not be removed as the process went is tried once more', async (t) => {
+  const real = fs.rmSync;
+  t.after(() => {
+    fs.rmSync = real;
+  });
+  for (const tries of [1, 2]) {
+    const { prober, spawns, logs, tempRoot } = makeProber({ dirRetryMs: 20 });
+    let failed = 0;
+    fs.rmSync = (dir, opts) => {
+      if (path.dirname(String(dir)) === tempRoot && failed < tries) {
+        failed++;
+        throw new Error('EBUSY: made up');
+      }
+      return real(dir, opts);
+    };
+    const done = prober.probe('a');
+    spawns[0].child.answer();
+    await done;
+    const said = () => logs.filter((l) => /could not remove/.test(l));
+    await until(() => (tries === 1 ? !fs.existsSync(spawns[0].cwd) : said().length === 2), 'the second try');
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(said().length, tries, logs.join('\n'));
+    assert.equal(fs.existsSync(spawns[0].cwd), tries === 2);
+    fs.rmSync = real;
+    real(tempRoot, { recursive: true, force: true });
   }
 });

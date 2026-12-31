@@ -583,7 +583,7 @@ is in the sandbox's `CLAUDE_CONFIG_DIR`, it answers as an API-key login does ins
 `usage-check-asked` carry `billing` (`api` or `plan`). Since a subscription's setup-token gets that same reply, the
 login's `initialize` reply then also carries the API key's `account` (`apiKeySource: "ANTHROPIC_API_KEY"`) and each
 `init` its `apiKeySource`; otherwise both are as they always were. Check now's mode answers `initialize` too
-(`usage-check-initialize`), with the API key's account or a plan's. The `api-spend-` scenarios write the file and
+(`usage-check-initialize`), with the API key's account or a plan's, and `get_settings`, with no settings set (not recorded). The `api-spend-` scenarios write the file and
 remove it. While a file named `e2e-extra-usage` there holds `on` or `off`, a plan's reply, in either mode, also carries
 `rate_limits.extra_usage` and `rate_limits.spend` in a real Pro reply's shape (section 11): on, $12.50 of a $50.00
 monthly limit (25%) with a synthetic disclaimer; off, the same numbers with `is_enabled` and `enabled` false and a
@@ -633,8 +633,8 @@ default, as Claude Code 2.1.336 does, not the settings' level, so a chat that se
 
 Started with no `--resume`, with `--no-session-persistence` and without `--setting-sources`, it is the `/` menu's probe
 of a folder with no list yet (section 18 of `claude-stream-json.md`, SA-187), started in the session's folder. It only
-answers `initialize`, with the same commands and details as above, writes nothing, and exits when stdin closes. Its
-events carry no session: `commands-probe-start` (`args`, `cwd`), `commands-probe-initialize`, `commands-probe-exit`
+answers `initialize`, with the same commands and details as above, and `get_settings`, with no settings set (not
+recorded), writes nothing, and exits when stdin closes. Its events carry no session: `commands-probe-start` (`args`, `cwd`), `commands-probe-initialize`, `commands-probe-exit`
 (`code`), and `commands-probe-unexpected` (`type`) for any other line, which a scenario asserts never happens. While a
 file named `e2e-commands-probe-fail` is in the sandbox's `CLAUDE_CONFIG_DIR`, it writes an error to stderr and exits
 with code 1 before answering. When `CLAUDE_CONFIG_DIR/plugins/installed_plugins.json` names a plugin folder (a scenario

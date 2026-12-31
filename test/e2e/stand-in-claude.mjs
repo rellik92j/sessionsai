@@ -312,11 +312,15 @@ function findLog(id = sessionId) {
   return undefined;
 }
 
+// A short check (Check now, the `/` menu's probe) asks get_settings after its answer, to learn whether an apiKeyHelper is
+// set and may still run (SA-842). None is, so it closes stdin at once. No event is recorded for it.
+const noKeyHelper = (request_id) => JSON.stringify({ type: 'control_response', response: { subtype: 'success', request_id, response: { effective: {}, sources: [] } } }) + '\n';
+
 // "Check now" on the Plan usage line starts claude with no session (no --resume, --no-session-persistence) just to
 // ask get_usage (docs/dev/claude-stream-json.md section 11). This mode answers that with fixed figures, 23% of the
 // 5-hour window and 64% of the weekly one, and exits when stdin closes. Its events carry no session id.
 // The `/` menu's probe (SA-187) starts it the same way, but in the session's own folder and without
-// `--setting-sources`: it only answers `initialize`, with the same commands and details a chat's process lists,
+// `--setting-sources`: it only answers `initialize` (and get_settings, as above), with the same commands and details a chat's process lists,
 // and writes nothing. Its events are `commands-probe-start` (args, cwd), `commands-probe-initialize` and
 // `commands-probe-exit`, with no session id. While <CLAUDE_CONFIG_DIR>/e2e-commands-probe-fail exists, it writes a line
 // to stderr and exits with code 1 before answering, as a Claude Code that cannot start does.
@@ -403,6 +407,8 @@ if (!args.includes('--resume') && args.includes('--no-session-persistence') && a
         record('commands-probe-initialize');
         const commands = [...folderSkills(), ...syncedSkills(), ...pluginCommands(), ...SLASH_COMMANDS.map((name) => ({ name, ...COMMAND_DETAILS[name] }))];
         process.stdout.write(JSON.stringify({ type: 'control_response', response: { subtype: 'success', request_id: msg.request_id, response: { commands, agents: [], models: [], claude_code_version: VERSION } } }) + '\n');
+      } else if (msg.type === 'control_request' && msg.request?.subtype === 'get_settings') {
+        process.stdout.write(noKeyHelper(msg.request_id));
       } else {
         // Anything else would be a turn, which the probe never sends.
         record('commands-probe-unexpected', { type: msg.type });
@@ -520,6 +526,9 @@ if (!args.includes('--resume') && args.includes('--no-session-persistence') && a
         const api = apiBilled();
         record('usage-check-initialize', { billing: api ? 'api' : 'plan' });
         process.stdout.write(JSON.stringify({ type: 'control_response', response: { subtype: 'success', request_id: msg.request_id, response: { commands: [], account: api ? API_ACCOUNT : PLAN_ACCOUNT } } }) + '\n');
+      }
+      if (msg.type === 'control_request' && msg.request?.subtype === 'get_settings') {
+        process.stdout.write(noKeyHelper(msg.request_id));
       }
       if (msg.type === 'control_request' && msg.request?.subtype === 'get_usage') {
         const api = apiBilled();
