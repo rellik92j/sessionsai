@@ -108,6 +108,9 @@ test('an assigned item is refused even when the caller thought it ready', () => 
 test('a project entry keeps only non-empty strings', () => {
   assert.deepEqual(projectEntry({ SA: { folder: ' C:/r ', agent: 'ext-worker' } }, 'SA'), { folder: 'C:/r', agent: 'ext-worker' });
   assert.deepEqual(projectEntry({ SA: { folder: '', agent: 3 } }, 'SA'), {});
+  // No worktree is said only by false (SA-864): anything else is an entry of the old shape.
+  assert.deepEqual(projectEntry({ SA: { folder: 'C:/r', worktree: false } }, 'SA'), { folder: 'C:/r', worktree: false });
+  for (const worktree of [true, 'false', null, 0]) assert.deepEqual(projectEntry({ SA: { folder: 'C:/r', worktree } }, 'SA'), { folder: 'C:/r' });
   assert.deepEqual(projectEntry(undefined, 'SA'), {});
   assert.deepEqual(projectEntry([], 'SA'), {});
   assert.deepEqual(projectEntry({ SA: 'C:/r' }, 'SA'), {});
@@ -116,6 +119,8 @@ test('a project entry keeps only non-empty strings', () => {
 test('remembering a project keeps the others', () => {
   assert.deepEqual(withProjectEntry({ TV: { folder: 'a' } }, 'SA', { folder: 'b', agent: 'w' }), { TV: { folder: 'a' }, SA: { folder: 'b', agent: 'w' } });
   assert.deepEqual(withProjectEntry(null, 'SA', { folder: 'b' }), { SA: { folder: 'b' } });
+  assert.deepEqual(withProjectEntry({ SA: { folder: 'a' } }, 'SA', { folder: 'b', worktree: false }), { SA: { folder: 'b', worktree: false } });
+  assert.deepEqual(withProjectEntry({ SA: { folder: 'b', worktree: false } }, 'SA', { folder: 'b', agent: 'w' }), { SA: { folder: 'b', agent: 'w' } });
 });
 
 test('the default agent: the setting, else the one *worker, else none', () => {
@@ -843,6 +848,17 @@ test('with no folder setting: the picker offers the repos of linked sessions, an
   assert.equal(agentPick.rows[0].value, 'demo-worker', 'the one *worker agent comes first');
   await new Promise((r) => setImmediate(r));
   assert.deepEqual(calls.setProjects, [{ OTHER: { folder: 'x' }, DEMO: { folder: REPO, agent: 'demo-worker' } }]);
+});
+
+test('Remember for a new agent keeps that the project gets no worktree, and for a new folder does not (SA-864)', async () => {
+  const run = async (entry, more) => {
+    const { starter, calls } = harness({ settings: { projects: { DEMO: { worktree: false, ...entry } } }, inform: () => 'Remember', ...more });
+    assert.equal(await starter.start('DEMO-2'), true);
+    await new Promise((r) => setImmediate(r));
+    return calls.setProjects;
+  };
+  assert.deepEqual(await run({ folder: REPO }), [{ DEMO: { folder: REPO, agent: 'demo-worker', worktree: false } }]);
+  assert.deepEqual(await run({ folder: '/gone' }, { candidates: [REPO] }), [{ DEMO: { folder: REPO, agent: 'demo-worker' } }]);
 });
 
 test('a stale folder setting is named in the picker title', async () => {

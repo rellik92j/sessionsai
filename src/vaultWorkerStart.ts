@@ -402,7 +402,7 @@ export class WorkerStarter {
     }
     void d.inform(parts.join(' '), offer ? [REMEMBER] : []).then(async (choice) => {
       if (choice === REMEMBER) {
-        await d.setProjects(withProjectEntry(d.settings().projects, item!.project, { folder: folder!, agent }));
+        await d.setProjects(withProjectEntry(d.settings().projects, item!.project, { folder: folder!, agent, ...(fromSetting ? { worktree: entry.worktree } : {}) }));
       }
     });
     return true;

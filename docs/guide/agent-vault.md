@@ -35,32 +35,61 @@ If Git itself started VS Code, such as to write a commit message, SessionsAI may
 
 ## Adding agents to a repo
 
-With a vault, you still need agents that know how to work from it. **SessionsAI: Add Agents to a Repo…** writes three [Claude Code agents](https://code.claude.com/docs/en/sub-agents) into a repo's `.claude/agents/` folder:
+With a vault, you still need agents that know how to work from it. **SessionsAI: Add Agents to a Repo…** writes three [Claude Code agents](https://code.claude.com/docs/en/sub-agents) into the `.claude/agents/` folder of a repo, or of a folder without Git:
 
 | Agent | What it does |
 |---|---|
-| `orchestrator` | Plans the work as items, starts workers and reviewers when you say so, checks what comes back, and asks you before it merges. It writes no code. |
-| `worker` | Claims one item, builds it on a branch of its own, and stops at an open pull request. |
-| `reviewer` | Checks a finished item's changes and tests, and writes a verdict on the item. It changes no code. |
+| `orchestrator` | Plans the work as items, starts workers and reviewers when you say so, checks what comes back, and asks you before it merges or applies anything. It does no item's work itself. |
+| `worker` | Claims one item, does it, and stops where you decide: at an open pull request, a finished branch, or finished work in the folder. |
+| `reviewer` | Checks a finished item's result, and writes a verdict on the item. It changes nothing. |
 
 They are for Claude Code only. Run the command from the Command Palette or the Agent Vault view's **…** menu, both once a vault folder is set, or click **Add Agents…** in the message after you create a vault.
 
 1. **Pick the project** the agents will work on, if the vault has more than one.
-2. **Pick the repo.** A folder inside a repo, or a worktree of it, stands for the repo's main checkout.
-3. **Check the base branch**, which workers start from and their pull requests go into, **and the test command.** Leave the test command empty to have the agents look in the repo's own instructions.
-4. **Check the list of files, and click Add.** Nothing is written before that. The list also says whether Git will track the files, and what else to know about this repo.
+2. **Pick the folder.** A folder inside a repo, or a worktree of it, stands for the repo's main checkout.
+3. **Choose how work is done there**: pull requests, local branches, or in the folder. See [How work is done in the folder](#how-work-is-done-in-the-folder).
+4. **Choose what agents may do outside the folder**, such as on a server or in a database. This isn't asked for pull requests. See [Changes outside the folder](#changes-outside-the-folder).
+5. **Check the base branch**, which workers start from and finished work goes into, **and the test command.** Leave the test command empty to have the agents look in the repo's own instructions. For work in the folder there is no branch to ask for, and the command is for any check you have. Leave it empty if there is none.
+6. **Check the list of files, and click Add.** Nothing is written before that. The list also says how work will be done, whether Git will track the files, and what else to know about this folder.
 
 A file that is already there is never written over. For a fresh copy, rename or delete the file and run the command again. The files are yours: change them to fit how you work.
 
-SessionsAI then offers to [have Claude Code ask before a merge, release or publish](#what-keeps-the-agents-from-merging-by-themselves), and to use the new worker for that project. **Use for … Workers** saves the repo and the agent in `claudeSessions.agentVault.projects`, so [Start a Worker](#starting-a-worker-on-an-item) no longer asks for them.
+SessionsAI then offers to [have Claude Code ask before a merge, release or publish](#what-keeps-the-agents-from-merging-by-themselves), and to use the new worker for that project. **Use for … Workers** saves the folder and the agent in `claudeSessions.agentVault.projects`, so [Start a Worker](#starting-a-worker-on-an-item) no longer asks for them. For work in the folder it also saves `"worktree": false`.
 
 **Commit them, or keep them to yourself.** Everyone who has the repo gets committed agents, along with your project's key. A repo that already has agents in Git needs these committed too before a worker can start as one of them (see [Starting a worker on an item](#starting-a-worker-on-an-item)).
 
 **To plan and hand out work**, [start a new Claude Code session](continuing-sessions.md#start-a-new-session) in the repo and pick the `orchestrator` agent. It needs the vault too, so [turn that on](#turning-it-on) first.
 
-**Without a GitHub remote, or without the GitHub CLI (`gh`)**, a worker stops at a commit on its own branch and names it in its handoff. The orchestrator then gives you the commands to merge it.
+SessionsAI refuses a repo whose `.git` folder is bare and whose checkouts are all worktrees, a vault's folder, your own `~/.claude` folder, and a repo whose `.claude` or `.claude/agents` is a link to somewhere else.
 
-SessionsAI refuses a folder that is in no Git repository, a repo with no commit yet, a repo whose `.git` folder is bare and whose checkouts are all worktrees, a vault's folder, your own `~/.claude` folder, and a repo whose `.claude` or `.claude/agents` is a link to somewhere else.
+### How work is done in the folder
+
+All three agents get the same text on how work is done. The way that fits what SessionsAI finds in the folder is offered first:
+
+| Way | What happens to an item | Offered first in |
+|---|---|---|
+| **Pull requests** | It gets a branch and a Git worktree of its own, and ends in a pull request. The orchestrator merges it after your yes. | a repo with a remote |
+| **Local branches** | It gets a branch and a Git worktree of its own on this computer. The orchestrator merges the branch into your base branch after your yes. Nothing is pushed, even if the repo has a remote. | a repo with no remote |
+| **In the folder** | The worker changes the files where they are, one worker at a time. There is no branch and no pull request. If the folder has Git, the worker commits its own files there. | a folder without Git, or a repo with no commit yet |
+
+Pull requests and local branches need a Git repository with at least one commit. If you choose one of them where that is missing, SessionsAI says what to do first and lets you choose again.
+
+**Pull requests without a GitHub remote, or without the GitHub CLI (`gh`):** a worker stops at a commit on its own branch and names it in its handoff. The orchestrator then gives you the commands to merge it.
+
+**Workers in the folder of a repo:** Start a Worker doesn't use the saved `"worktree": false` yet, so it still makes a worktree for such a worker. Turn `claudeSessions.agentVault.workerWorktree` off before you start one. This turns worktrees off for the workers of all your projects.
+
+### Changes outside the folder
+
+Some work changes more than files: a server, a database, the settings of something that is running. For local branches and work in the folder, you choose what agents may do there:
+
+| Choice | What it means |
+|---|---|
+| **Ask before each change** | The agent only reads there. It writes the exact command, a check and a way back on the item, and the change is made after your yes. |
+| **Leave it to Claude Code's permission mode** | The agent makes the changes its item asks for by itself. **You may not be asked at all**: in **Auto**, Claude Code's own check decides, and it can let a change through, even a permanent delete. The agent notes each change on the item first, with a way back. A change that has no way back waits for your yes. |
+
+Both are instructions to the agents, and nothing enforces them. If a wrong change would do real harm, choose the first one, and give the agents a login that can only read.
+
+To choose differently later, delete the three files and run the command again. First copy anything you changed in them.
 
 ### What keeps the agents from merging by themselves
 
@@ -72,9 +101,9 @@ The worker and the reviewer are told never to merge, release or publish. The orc
 
 #### The rules that ask
 
-After it adds the agents, **Add Agents to a Repo…** shows the rules it would add to the repo's `.claude/settings.json`, and whether Git tracks that file. **Add Rules** adds them. **Not Now** leaves the file alone, and the agents stay added. To get the offer again, run the command again.
+After it adds the agents, **Add Agents to a Repo…** shows the rules it would add to the folder's `.claude/settings.json`, and whether Git tracks that file. **Add Rules** adds them. **Not Now** leaves the file alone, and the agents stay added. To get the offer again, run the command again.
 
-Each command gets a rule for Claude Code's Bash tool and one for its PowerShell tool. Merging (`gh pr merge`) and releasing (`gh release create`) are always in the list. The publish commands depend on what is at the repo's root:
+Each command gets a rule for Claude Code's Bash tool and one for its PowerShell tool. Merging (`gh pr merge`) is in the list if the repo has a remote, and releasing (`gh release create`) if the folder has Git. If nothing fits, as in a folder of notes without Git, no rules are offered. The publish commands depend on what is at the folder's root:
 
 | At the root | Commands |
 |---|---|

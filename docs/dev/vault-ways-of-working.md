@@ -7,7 +7,7 @@ three starting points. This page has the draft texts, and what came of trying th
 
 **Built since:** the texts and the protocol's changes (SA-863). What ships is in `templates/`, and has changed from the
 drafts here, which stay as they were tried. [`vault-integration.md`](vault-integration.md) says how the files are put
-together. The questions in Add Agents, and all after them, are not built yet.
+together. The questions in Add Agents are built too (SA-864). All after them is not built yet.
 
 *Add Agents* and *Start a Worker* are SessionsAI's commands of those names. *Tailor* is a planned one: a Claude Code
 session that fits the part to a folder by asking the user a few questions. The *protocol* is the vault's `PROTOCOL.md`,

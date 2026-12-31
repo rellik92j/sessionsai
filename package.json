@@ -871,6 +871,10 @@
               "agent": {
                 "type": "string",
                 "description": "The Claude Code agent its workers start as (claude --agent)."
+              },
+              "worktree": {
+                "const": false,
+                "description": "false when this project's work is done in the folder itself, with no worktree for a worker. Add Agents to a Repo… saves it for In the folder."
               }
             }
           },

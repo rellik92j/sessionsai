@@ -1,7 +1,7 @@
 ## How work is done here
 
-**Local branches.** Each item gets a branch and a git worktree of its own on this computer. There is no remote and no
-pull request: don't look for one, and don't set one up. The branch is merged into {{BASE}} on the user's yes.
+**Local branches.** Each item gets a branch and a git worktree of its own on this computer. There is no pull request, and
+nothing is pushed: don't look for a remote, and don't set one up. The branch is merged into {{BASE}} on the user's yes.
 
 - **Base branch:** {{BASE}}
 - **Tests:** {{TESTS}}
@@ -40,7 +40,8 @@ the same. Its handoff says that there is no commit, and is all that you hand ove
 ### Reviewing
 
 If the handoff says that there is no commit, stay in the folder you were started in, and review the change as **Changes
-outside the folder** says. Otherwise:
+outside the folder** says. If there is a commit, check it as below. If the item has such a change as well, check both:
+the change as that part says, and the commit as below.
 
 1. Work only in the folder you were started in. Check out the commit without its branch
    (`git switch --detach <commit>`). The worker may still have the branch open.

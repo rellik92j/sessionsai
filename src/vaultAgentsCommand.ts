@@ -3,7 +3,7 @@ import * as path from 'path';
 import * as vscode from 'vscode';
 import { listAgents } from './agents';
 import { normalizePath } from './format';
-import { baseProblem, Blanks, checkRepo, RepoDefaults, repoDefaults, RepoState, repoState, Role, ROLES, roleFiles, roleTexts, writeRoles } from './vaultAgents';
+import { baseProblem, Blanks, checkRepo, HowWork, Live, Place, RepoDefaults, repoDefaults, RepoState, repoState, Role, ROLES, roleFiles, roleTexts, Way, waysFor, writeRoles } from './vaultAgents';
 import { addRules, Refusal, RuleOffer, ruleOffer, rulesJson } from './vaultAgentRules';
 import type { AgentVaultHost } from './vaultHost';
 import { FolderProbe, GIVE_TO_SESSIONS_SETTING, VAULT_FOLDER_SETTING } from './vaultServer';
@@ -16,11 +16,24 @@ export const ADD_AGENTS_COMMAND = 'claudeSessions.vault.addAgents';
 const TITLE = 'Add Agents to a Repo';
 const ADD = 'Add';
 const ANOTHER = 'Pick Another Folder';
+const ANOTHER_WAY = 'Choose Another Way';
 const WORKER: Role = 'worker';
 const ADD_RULES = 'Add Rules';
 const COPY_RULES = 'Copy Rules';
-/** What the rules are for, in every message about them. */
-const RULES = 'The rules that ask before a merge, release or publish';
+/** What the rules for `place` ask before: only what can be done from there. */
+const askedBefore = (place: Pick<Place, 'git' | 'remote'>) => (place.remote ? 'a merge, release or publish' : place.git === 'none' ? 'a publish' : 'a release or publish');
+
+/** The ways of working as the question has them. */
+const WAY_ROWS: Record<Way, { label: string; detail: string }> = {
+  'pull-requests': { label: 'Pull requests', detail: 'Each item gets a branch and a worktree of its own, and ends in a pull request. It is merged after your yes.' },
+  'local-branches': { label: 'Local branches', detail: 'Each item gets a branch and a worktree of its own on this computer. It is merged after your yes, and nothing is pushed.' },
+  'in-the-folder': { label: 'In the folder', detail: 'Agents change the files in the folder itself, one worker at a time. No branch, no pull request, and Git is not needed.' },
+};
+/** What an agent may do to a live system, as the question has it: the first is the safer one. */
+const LIVE_ROWS: ReadonlyArray<{ label: string; detail: string; live: Live }> = [
+  { live: 'ask', label: 'Ask before each change', detail: 'The agent prepares the exact command, a check and a way back, and waits for your yes.' },
+  { live: 'auto', label: "Leave it to Claude Code's permission mode", detail: 'The agent makes the changes its item asks for by itself. Claude Code may ask you nothing, as in Auto mode.' },
+];
 
 const message = (err: unknown) => (err instanceof Error ? err.message : String(err));
 const config = () => vscode.workspace.getConfiguration('claudeSessions');
@@ -29,56 +42,74 @@ const vaultSetting = () => (config().get<string>(VAULT_FOLDER_SETTING, '') ?? ''
 const list = (words: readonly string[]) => [words.slice(0, -1).join(', '), words.at(-1)].filter(Boolean).join(' and ');
 const fileNames = (paths: readonly string[]) => list(paths.map((p) => path.basename(p)));
 
+/** What the chosen way means in this folder, in words. `gh` as in `confirmation`. */
+function wayMeans(how: HowWork, place: Place, base: string, gh: boolean): string {
+  const chosen = `How work is done here: ${WAY_ROWS[how.way].label}.`;
+  if (how.way === 'pull-requests') {
+    const missing = !place.remote ? 'The repo has no remote' : gh ? '' : 'The GitHub CLI (gh) did not answer';
+    return `${chosen} Each item gets a branch from ${base} and a pull request into it. ${missing ? `${missing}, and without it a worker stops at a commit on its own branch, and you merge it.` : 'It is merged after your yes.'}`;
+  }
+  const work =
+    how.way === 'local-branches'
+      ? `Each item gets a branch from ${base} on this computer, and is merged into ${base} after your yes. ${place.remote ? "Nothing is pushed to the repo's remote." : 'Nothing is pushed.'}`
+      : `Agents change the files in ${place.repo} directly, one worker at a time. ${place.git === 'none' ? 'The folder has no Git, so no earlier version of a file is kept.' : 'They commit their own files on the branch that is checked out there.'}`;
+  const live =
+    how.live === 'ask'
+      ? 'Before each change to anything outside the folder, such as a server or a database, they ask you.'
+      : "They change things outside the folder, such as a server or a database, when an item says so. Claude Code's permission mode decides whether you are asked first, and you may not be. Only a change with no way back waits for your yes.";
+  return `${chosen} ${work}\n\n${live}`;
+}
+
 /** Everything the user should know before Add, in words. */
 export function confirmation(o: {
   blanks: Blanks;
+  how: HowWork;
+  place: Place;
   state: RepoState;
-  repo: string;
-  remote: boolean;
-  /** Whether the GitHub CLI answered. Only asked of a repo with a remote. */
+  /** Whether the GitHub CLI answered. Only asked for Pull requests in a repo with a remote. */
   gh: boolean;
   /** Whether the vault has a PROTOCOL.md. */
   protocol: boolean;
   giveToSessions: boolean;
 }): string {
-  const { state, blanks } = o;
+  const { state, blanks, how, place } = o;
+  const inFolder = how.way === 'in-the-folder';
+  const where = place.git === 'none' ? 'folder' : 'repo';
   const added = state.files.filter((f) => !f.exists).map((f) => f.role);
   const { roles: ignored, rule } = state.ignored;
   const by = rule ? ` (${rule})` : '';
   const allIgnored = ignored.length === added.length;
-  const inRepo = (file: string) => path.relative(o.repo, file).replace(/\\/g, '/');
+  const inRepo = (file: string) => path.relative(place.repo, file).replace(/\\/g, '/');
   const git = !ignored.length
     ? 'Git will show the new files. Commit them to share them: everyone who has the repo then gets them.'
     : allIgnored
       ? `Git ignores the new files${by}, so they stay on this computer.`
       : `Git ignores ${list(ignored.map((r) => `${r}.md`))}${by}, and will show the rest as new files.`;
   const notes = [
-    ...(state.agentsInGit
+    ...(place.git === 'none' ? [] : [git]),
+    ...(state.files.some((f) => f.exists) ? ['A file that is already there keeps its own text on how work is done. Check that it says the same.'] : []),
+    // A worktree has only what is committed. In the folder, a worker reads the files as they are.
+    ...(state.agentsInGit && !inFolder
       ? [`The repo has agents in Git already, and a worker then finds only the ones that are committed. Commit these before you start a worker${ignored.length ? ', with git add -f for the ignored ones' : ''}.`]
       : []),
-    ...state.elsewhere.map((e) => `The repo already has an agent named ${e.role}, in ${inRepo(e.file)}. Claude Code uses only one of two agents with the same name, so rename one.`),
+    ...state.elsewhere.map((e) => `The ${where} already has an agent named ${e.role}, in ${inRepo(e.file)}. Claude Code uses only one of two agents with the same name, so rename one.`),
     ...state.otherName.filter((r) => !state.elsewhere.some((e) => e.role === r)).map((r) => `The ${r}.md that is there holds no agent named ${r}.`),
-    ...(state.hides.length ? [`In this repo, ${state.hides.length > 1 ? 'these take' : 'this takes'} the place of your own ${list(state.hides)} agent${state.hides.length > 1 ? 's' : ''}.`] : []),
-    ...(!o.remote
-      ? ['The repo has no remote, so a worker stops at a commit on its own branch, and you merge it.']
-      : o.gh
-        ? []
-        : ['The GitHub CLI (gh) did not answer, and without it a worker stops at a commit on its own branch, and you merge it.']),
+    ...(state.hides.length ? [`In this ${where}, ${state.hides.length > 1 ? 'these take' : 'this takes'} the place of your own ${list(state.hides)} agent${state.hides.length > 1 ? 's' : ''}.`] : []),
     ...(o.protocol ? [] : ['The agent vault has no PROTOCOL.md, so the agents get no rules for how to work in it.']),
     ...(o.giveToSessions ? [] : ['Sessions SessionsAI starts are not given the agent vault yet, and the agents need it. Start a Worker offers to turn that on.']),
   ];
   return [
     ...state.files.map((f) => `• ${f.path} (${f.exists ? 'already there, stays as it is' : 'new'})`),
     '',
-    `They work on the vault's project ${blanks.key}, start from the branch ${blanks.base}, and ${blanks.tests ? `test with ${blanks.tests}` : "look for the tests in the repo's own instructions"}.`,
+    `They work on the vault's project ${blanks.key}, and ${blanks.tests ? `${inFolder ? 'check' : 'test'} with ${blanks.tests}` : inFolder ? 'say in the item what they ran or compared' : "look for the tests in the repo's own instructions"}.`,
     '',
-    git,
+    wayMeans(how, place, blanks.base, o.gh),
     ...notes.flatMap((n) => ['', n]),
   ].join('\n');
 }
 
 /** Everything the user should know before Add Rules, in words. */
-export function ruleConfirmation(offer: RuleOffer): string {
+export function ruleConfirmation(offer: RuleOffer, place: Pick<Place, 'git' | 'remote'>): string {
   // One line a command, naming both of its rules, or the one that is missing.
   const lines = new Map<string, string[]>();
   for (const rule of offer.missing) {
@@ -86,12 +117,16 @@ export function ruleConfirmation(offer: RuleOffer): string {
     lines.set(command, [...(lines.get(command) ?? []), rule]);
   }
   const { git } = offer;
+  const noGit = place.git === 'none';
+  const where = noGit ? 'folder' : 'repo';
   const inGit =
     git.kind === 'tracked'
       ? 'Git tracks this file. Once you commit the change, everyone who has the repo gets the rules.'
       : git.kind === 'untracked'
         ? 'Git will show it as a new file. If you commit it, everyone who has the repo gets the rules.'
-        : `Git ignores this file${git.rule ? ` (${git.rule})` : ''}, so the rules stay on this computer.`;
+        : git.kind === 'ignored'
+          ? `Git ignores this file${git.rule ? ` (${git.rule})` : ''}, so the rules stay on this computer.`
+          : 'The folder has no Git, so nobody else gets the rules from it.';
   return [
     'The agents are told to leave these to you, but nothing enforces that. These rules would go under permissions.ask in',
     `${offer.file} (${offer.isNew ? 'new file' : 'only these lines are added'})`,
@@ -99,11 +134,11 @@ export function ruleConfirmation(offer: RuleOffer): string {
     ...[...lines.values()].map((rules) => `• ${rules.join(' and ')}`),
     '',
     ...(offer.publishes ? [] : ["Nothing at the repo's root says how it publishes, so there is no rule for that.", '']),
-    'Claude Code then asks before it runs a command that starts like one of these in this repo, in every permission mode and in your own sessions too. Where it can\'t ask, it refuses.',
+    `Claude Code then asks before it runs a command that starts like one of these in this ${where}, in every permission mode and in your own sessions too. Where it can't ask, it refuses.`,
     '',
     inGit,
     '',
-    `The same thing written another way gets past them: inside sh -c "…", by the full path of gh, through gh api, or in a script such as npm run release.${offer.publishes ? ' The list may not have every way this repo publishes.' : ''}`,
+    `The same thing written another way gets past them: inside sh -c "…"${noGit ? '' : ', by the full path of gh, through gh api'}, or in a script such as npm run release.${offer.publishes ? ` The list may not have every way this ${where} publishes.` : ''}`,
   ].join('\n');
 }
 
@@ -156,28 +191,31 @@ export class AgentAdder {
     }
     const { repo, dir } = place;
     if (roleFiles(dir).every((f) => f.exists)) {
-      const rules = await this.offerRules(repo, root, 'Nothing was added: the agents are there already.');
+      const rules = await this.offerRules(place, root, 'Nothing was added: the agents are there already.');
       void vscode.window.showInformationMessage(
-        `${dir} already has ${list(ROLES.map((r) => `${r}.md`))}, so nothing was added. For a fresh copy of one, rename or delete it and run ${TITLE}… again.${rules ?? ` The repo's settings have the rules that ask before a merge, release or publish.`}`,
+        `${dir} already has ${list(ROLES.map((r) => `${r}.md`))}, so nothing was added. For a fresh copy of one, rename or delete it and run ${TITLE}… again.${rules ?? ` The ${place.git === 'none' ? 'folder' : 'repo'}'s settings have the rules that ask before ${askedBefore(place)}.`}`,
       );
       return;
     }
-    const defaults = await repoDefaults(repo);
-    const blanks = await askBlanks(project, defaults);
+    const how = await askHow(place);
+    if (!how) {
+      return;
+    }
+    const blanks = await askBlanks(project, how.way, await repoDefaults(place));
     if (!blanks) {
       return;
     }
-    const texts = await roleTexts(this.deps.extensionRoot, blanks, { way: 'pull-requests' });
-    const [state, gh] = await Promise.all([repoState(repo, dir, this.deps.userAgents()), defaults.remote ? this.deps.gh(['--version'], repo).then(() => true, () => false) : false]);
+    const texts = await roleTexts(this.deps.extensionRoot, blanks, how);
+    const [state, gh] = await Promise.all([repoState(place, this.deps.userAgents()), how.way === 'pull-requests' && place.remote ? this.deps.gh(['--version'], repo).then(() => true, () => false) : false]);
     const answer = await vscode.window.showInformationMessage(
       `Add agents for ${project} to ${repo}?`,
       {
         modal: true,
         detail: confirmation({
           blanks,
+          how,
+          place,
           state,
-          repo,
-          remote: defaults.remote,
           gh,
           protocol: this.deps.probe.isFile(path.join(root, 'PROTOCOL.md')),
           giveToSessions: config().get<boolean>(GIVE_TO_SESSIONS_SETTING, false) === true,
@@ -190,8 +228,8 @@ export class AgentAdder {
     }
     // The boxes can stay open for as long as the user likes.
     const now = await this.check(repo, root);
-    if (vaultSetting() !== setting || 'refused' in now || now.dir !== dir) {
-      throw new Error('The repo or the agent vault folder setting changed in the meantime. Nothing was added.');
+    if (vaultSetting() !== setting || 'refused' in now || !samePlace(now, place) || (how.way !== 'in-the-folder' && now.noBranches)) {
+      throw new Error('The folder or the agent vault folder setting changed in the meantime. Nothing was added.');
     }
     const roles = state.files.filter((f) => !f.exists).map((f) => f.role);
     const done = await writeRoles(dir, roles, texts);
@@ -207,9 +245,9 @@ export class AgentAdder {
       void vscode.window.showErrorMessage(`${added}${kept} ${path.basename(done.failed.file)} could not be written: ${done.failed.reason}.${left} ${again}`);
       return;
     }
-    const commit = done.added.length && state.agentsInGit ? ' Commit them before you start a worker.' : '';
-    const rules = (await this.offerRules(repo, root, done.added.length ? 'The agents are added.' : 'Nothing was added: the agents were there by then.')) ?? '';
-    void this.offerWorker(`${added}${kept}${commit}${rules}`, project, repo, setting).catch((err) => {
+    const commit = done.added.length && state.agentsInGit && how.way !== 'in-the-folder' ? ' Commit them before you start a worker.' : '';
+    const rules = (await this.offerRules(place, root, done.added.length ? 'The agents are added.' : 'Nothing was added: the agents were there by then.')) ?? '';
+    void this.offerWorker(`${added}${kept}${commit}${rules}`, project, place, how.way, setting).catch((err) => {
       this.deps.log(`Add agents: ${message(err)}`);
       void vscode.window.showErrorMessage(`The claudeSessions.${WORKER_PROJECTS_SETTING} setting could not be changed: ${message(err)}`);
     });
@@ -218,22 +256,24 @@ export class AgentAdder {
   /**
    * Offers the rules that have Claude Code ask before a merge, release or publish (SA-600), if the repo's settings don't
    * have them all. `before` is what became of the agents, which the box says first. What came of it, for the command's
-   * last message: '' after Not Now, undefined when there is nothing to add. Never fails: the agents are there by now.
+   * last message: '' after Not Now or where no rule fits, undefined when they are all there. Never fails: the agents are
+   * there by now.
    */
-  private async offerRules(repo: string, vault: string, before: string): Promise<string | undefined> {
+  private async offerRules(place: Place, vault: string, before: string): Promise<string | undefined> {
+    const RULES = `The rules that ask before ${askedBefore(place)}`;
     try {
       const unsaved = (file: string) => vscode.workspace.textDocuments.some((d) => d.isDirty && d.uri.scheme === 'file' && normalizePath(d.uri.fsPath) === normalizePath(file));
-      const offer = await ruleOffer(repo, unsaved);
+      const offer = await ruleOffer(place, unsaved);
       const { file, missing } = offer;
       if (!missing.length) {
-        return undefined;
+        return offer.wanted ? undefined : '';
       }
       if (offer.refused) {
-        return await this.rulesByHand(offer, offer.refused, before);
+        return await this.rulesByHand(offer, offer.refused, before, RULES);
       }
       const answer = await vscode.window.showInformationMessage(
-        `${before} Also have Claude Code ask before a merge, release or publish?`,
-        { modal: true, detail: ruleConfirmation(offer) },
+        `${before} Also have Claude Code ask before ${askedBefore(place)}?`,
+        { modal: true, detail: ruleConfirmation(offer, place) },
         { title: ADD_RULES },
         // In place of VS Code's own Cancel, which could read as undoing the agents.
         { title: 'Not Now', isCloseAffordance: true },
@@ -242,13 +282,12 @@ export class AgentAdder {
         return '';
       }
       // The box can stay open for as long as the user likes.
-      const now = await this.check(repo, vault);
-      if ('refused' in now || normalizePath(now.repo) !== normalizePath(repo)) {
-        throw new Error('The repo changed in the meantime.');
+      if (!samePlace(await this.check(place.repo, vault), place)) {
+        throw new Error('The folder changed in the meantime.');
       }
       const done = await addRules(file, missing, unsaved);
       if ('why' in done) {
-        return await this.rulesByHand(offer, done, before);
+        return await this.rulesByHand(offer, done, before, RULES);
       }
       const n = done.added.length;
       this.deps.log(`Add agents: ${file}: added ${done.added.join(', ') || 'no rules, they were there by then'}`);
@@ -260,7 +299,7 @@ export class AgentAdder {
   }
 
   /** Says why the settings file is left as it is, and gives the rules to paste. */
-  private async rulesByHand(offer: RuleOffer, refusal: Refusal, before: string): Promise<string> {
+  private async rulesByHand(offer: RuleOffer, refusal: Refusal, before: string, RULES: string): Promise<string> {
     this.deps.log(`Add agents: ${offer.file} ${refusal.why}, so no rules were added`);
     const json = rulesJson(offer.missing);
     const detail = [
@@ -311,7 +350,7 @@ export class AgentAdder {
   }
 
   /** Start a Worker's folder picker, with the project's saved folder first, again after a folder that can't be used. */
-  private async pickRepo(project: string, vault: string): Promise<{ repo: string; dir: string } | undefined> {
+  private async pickRepo(project: string, vault: string): Promise<Place | undefined> {
     const saved = projectEntry(config().get<unknown>(WORKER_PROJECTS_SETTING), project).folder;
     for (;;) {
       const picked = await pickRepoFolder(
@@ -339,9 +378,12 @@ export class AgentAdder {
   }
 
   /** Says `done`, and offers to start the project's workers as the new agent, unless they are already. Only the click saves that. */
-  private async offerWorker(done: string, project: string, repo: string, setting: string): Promise<void> {
+  private async offerWorker(done: string, project: string, { repo, git }: Place, way: Way, setting: string): Promise<void> {
+    // Work in the folder gets no worktree, whatever the setting for every project says.
+    const entry = { folder: repo, agent: WORKER, ...(way === 'in-the-folder' ? { worktree: false as const } : {}) };
     const now = projectEntry(config().get<unknown>(WORKER_PROJECTS_SETTING), project);
-    const saved = now.agent === WORKER && !!now.folder && normalizePath(now.folder) === normalizePath(repo);
+    const elsewhere = !!now.folder && normalizePath(now.folder) !== normalizePath(repo);
+    const saved = now.agent === WORKER && !!now.folder && !elsewhere && now.worktree === entry.worktree;
     // A worker.md that was there may hold an agent of another name.
     const there = (await listAgents(repo, this.deps.userAgents())).some((a) => a.scope === 'project' && a.name === WORKER);
     if (saved || !there) {
@@ -349,8 +391,8 @@ export class AgentAdder {
       return;
     }
     const USE = `Use for ${project}'s Workers`;
-    const before = now.agent ? ` in place of ${now.agent}${now.folder && normalizePath(now.folder) !== normalizePath(repo) ? ` in ${now.folder}` : ''}` : now.folder && normalizePath(now.folder) !== normalizePath(repo) ? ` in place of ${now.folder}` : '';
-    if ((await vscode.window.showInformationMessage(`${done} Start ${project}'s workers in this repo as ${WORKER} from now on${before}?`, USE)) !== USE) {
+    const before = now.agent && (elsewhere || now.agent !== WORKER) ? ` in place of ${now.agent}${elsewhere ? ` in ${now.folder}` : ''}` : elsewhere ? ` in place of ${now.folder}` : '';
+    if ((await vscode.window.showInformationMessage(`${done} Start ${project}'s workers in this ${git === 'none' ? 'folder' : 'repo'} as ${WORKER} from now on${before}?`, USE)) !== USE) {
       return;
     }
     if (vaultSetting() !== setting) {
@@ -358,25 +400,65 @@ export class AgentAdder {
       void vscode.window.showWarningMessage('Nothing was saved: the agent vault folder setting has changed since.');
       return;
     }
-    await config().update(WORKER_PROJECTS_SETTING, withProjectEntry(config().get<unknown>(WORKER_PROJECTS_SETTING), project, { folder: repo, agent: WORKER }), vscode.ConfigurationTarget.Global);
+    await config().update(WORKER_PROJECTS_SETTING, withProjectEntry(config().get<unknown>(WORKER_PROJECTS_SETTING), project, entry), vscode.ConfigurationTarget.Global);
   }
 }
 
-/** The base branch and the test command. Undefined when either box is left. */
-async function askBlanks(key: string, defaults: RepoDefaults): Promise<Blanks | undefined> {
-  const base = await vscode.window.showInputBox({
-    title: `${TITLE}: base branch`,
-    prompt: 'The branch workers start from, and their pull requests go into.',
-    value: defaults.base,
+/** Whether a folder checked again is still the `place` it was: the same one, and with Git only if it had it. */
+const samePlace = (now: Awaited<ReturnType<typeof checkRepo>>, place: Place) =>
+  !('refused' in now) && normalizePath(now.dir) === normalizePath(place.dir) && (now.git === 'none') === (place.git === 'none');
+
+/** How work is done in `place`, and what an agent may do outside it. Undefined when either question is left. */
+async function askHow(place: Place): Promise<HowWork | undefined> {
+  let way: Way;
+  for (;;) {
+    const picked = await vscode.window.showQuickPick(
+      waysFor(place).map((w, i) => ({ way: w, ...WAY_ROWS[w], ...(i ? {} : { description: 'fits this folder' }) })),
+      { title: `${TITLE}: how work is done`, placeHolder: `How is work done in ${path.basename(place.repo) || place.repo}?`, ignoreFocusOut: true },
+    );
+    if (!picked) {
+      return undefined;
+    }
+    way = picked.way;
+    if (way === 'in-the-folder' || !place.noBranches) {
+      break;
+    }
+    const detail = `${place.noBranches} Or choose In the folder. Nothing was changed.`;
+    if ((await vscode.window.showWarningMessage(`${picked.label} can't be used in ${place.repo}.`, { modal: true, detail }, ANOTHER_WAY)) !== ANOTHER_WAY) {
+      return undefined;
+    }
+  }
+  if (way === 'pull-requests') {
+    return { way };
+  }
+  const live = await vscode.window.showQuickPick(LIVE_ROWS, {
+    title: `${TITLE}: changes outside the folder`,
+    placeHolder: 'What may an agent do to a server, a database or anything else outside the folder?',
     ignoreFocusOut: true,
-    validateInput: (v) => baseProblem(v, defaults.branches),
   });
+  return live && { way, live: live.live };
+}
+
+/** The base branch, where there are branches, and the test command. Undefined when either box is left. */
+async function askBlanks(key: string, way: Way, defaults: RepoDefaults): Promise<Blanks | undefined> {
+  const inFolder = way === 'in-the-folder';
+  const base = inFolder
+    ? ''
+    : await vscode.window.showInputBox({
+        title: `${TITLE}: base branch`,
+        prompt: way === 'pull-requests' ? 'The branch workers start from, and their pull requests go into.' : 'The branch workers start from, and their finished branches are merged into.',
+        value: defaults.base,
+        ignoreFocusOut: true,
+        validateInput: (v) => baseProblem(v, defaults.branches),
+      });
   if (base === undefined) {
     return undefined;
   }
   const tests = await vscode.window.showInputBox({
-    title: `${TITLE}: test command`,
-    prompt: "The command that runs the repo's tests. Leave it empty to have the agents look in the repo's own instructions.",
+    title: `${TITLE}: ${inFolder ? 'checks' : 'test command'}`,
+    prompt: inFolder
+      ? 'A command that checks the work, if there is one. Leave it empty to have the agents say what they ran or compared.'
+      : "The command that runs the repo's tests. Leave it empty to have the agents look in the repo's own instructions.",
     placeHolder: 'npm test',
     value: defaults.tests,
     ignoreFocusOut: true,

@@ -9,8 +9,8 @@ import { FolderProbe, realFolder, vaultFolderState } from './vaultServer';
 import { codeSpan, mainCheckoutFrom } from './vaultWorker';
 
 /**
- * Adding the generic orchestrator, worker and reviewer agents to a repo (SA-500): which repo they may go in, what is
- * filled in, and the writes. The questions are vaultAgentsCommand.ts's. No vscode import, so the tests run it as it is.
+ * Adding the generic orchestrator, worker and reviewer agents to a repo (SA-500), or to a folder without Git (SA-864):
+ * where they may go, what is filled in, and the writes. The questions are vaultAgentsCommand.ts's. No vscode import, so the tests run it as it is.
  *
  * A file that is there is never written over, not even after a yes: Git may ignore it, and then nothing has its old text.
  */
@@ -60,8 +60,22 @@ export const taken = (p: string): boolean => lstatSync(p, { throwIfNoEntry: fals
 
 // ------------------------------------------------------------------ the repo
 
-/** A repo the agents can go in: its main checkout, and the agents folder there. Or why a folder is in none. */
-export type RepoCheck = { repo: string; dir: string } | { refused: string };
+/** Where the agents can go. */
+export interface Place {
+  /** The repo's main checkout, or the folder itself without Git. */
+  repo: string;
+  /** The agents folder there. */
+  dir: string;
+  /** No Git, a repo with no commit yet, or one with commits. Without Git, nothing here may ask Git about the folder. */
+  git: 'none' | 'empty' | 'commits';
+  /** Whether the repo has a remote to push to. */
+  remote: boolean;
+  /** Why no item can have a branch and a worktree here, which every way but In the folder needs. */
+  noBranches?: string;
+}
+
+/** A place for the agents, or why a folder is none. */
+export type RepoCheck = Place | { refused: string };
 
 export interface RepoLimits {
   probe: FolderProbe;
@@ -71,6 +85,18 @@ export interface RepoLimits {
   userAgents: string;
 }
 
+/** Whether `dir` or a folder above it has a `.git`. For when Git itself can't be asked. */
+function gitAbove(dir: string): boolean {
+  for (let at = path.resolve(dir); ; at = path.dirname(at)) {
+    if (taken(path.join(at, '.git'))) {
+      return true;
+    }
+    if (at === path.dirname(at)) {
+      return false;
+    }
+  }
+}
+
 /** What `picked` is to the agents. A folder in a repo, or a worktree of one, stands for the repo's main checkout, where Start a Worker looks. Reads only. */
 export async function checkRepo(picked: string, limits: RepoLimits): Promise<RepoCheck> {
   const isVault = (p: string) => vaultFolderState(p, limits.probe) === 'ok' || isInside(real(p), real(limits.vault));
@@ -78,20 +104,20 @@ export async function checkRepo(picked: string, limits: RepoLimits): Promise<Rep
   if (isVault(picked)) {
     return VAULT;
   }
-  let repo: string;
-  let checkedOut: boolean;
+  let repo = path.resolve(picked);
+  let checkedOut = true;
+  let noGit: string | undefined;
   try {
     repo = mainCheckoutFrom(await git(['rev-parse', '--path-format=absolute', '--git-common-dir', '--show-toplevel'], picked), picked);
     checkedOut = (await git(['rev-parse', '--is-inside-work-tree'], repo)).trim() === 'true';
   } catch (err) {
-    if (typeof (err as { code?: unknown }).code === 'string') {
-      return { refused: `Git could not be run (${message(err)}). Is it installed and on the PATH?` };
+    const notRun = typeof (err as { code?: unknown }).code === 'string';
+    const why = notRun ? `Git could not be run (${message(err)}). Is it installed and on the PATH?` : `Git could not read it: ${message(err)}`;
+    // With a bracket after it only when there is no .git at all. A .git file that leads nowhere is another message.
+    if (notRun ? gitAbove(picked) : !/not a git repository \(/i.test(message(err))) {
+      return { refused: why };
     }
-    return {
-      refused: /not a git repository/i.test(message(err))
-        ? 'It is in no Git repository. Each worker works in a Git worktree of its own, so the agents need one: run git init there, and make a first commit.'
-        : `Git could not read it: ${message(err)}`,
-    };
+    noGit = notRun ? why : 'It is in no Git repository. Each worker works in a Git worktree of its own, so the agents need one: run git init there, and make a first commit.';
   }
   if (isVault(repo)) {
     return VAULT;
@@ -110,10 +136,23 @@ export async function checkRepo(picked: string, limits: RepoLimits): Promise<Rep
   if (linked) {
     return { refused: `${linked} is a link${realFolder(linked) ? ` to ${real(linked)}` : ' to nothing'}, so the files would not go into the repo.` };
   }
-  if (!(await gitOr(['rev-parse', '-q', '--verify', 'HEAD^{commit}'], repo))) {
-    return { refused: 'It has no commit yet, and a worker starts from one. Make a first commit there.' };
+  if (noGit) {
+    return { repo, dir, git: 'none', remote: false, noBranches: noGit };
   }
-  return { repo, dir };
+  const [commit, remotes] = await Promise.all([gitOr(['rev-parse', '-q', '--verify', 'HEAD^{commit}'], repo), gitOr(['remote'], repo)]);
+  return {
+    repo,
+    dir,
+    git: commit ? 'commits' : 'empty',
+    remote: !!remotes,
+    ...(commit ? {} : { noBranches: 'It has no commit yet, and a worker starts from one. Make a first commit there.' }),
+  };
+}
+
+/** The ways in the order they are offered: first the one that fits what `place` shows, which is never one that can't be used there. */
+export function waysFor(place: Place): Way[] {
+  const first: Way = place.noBranches ? 'in-the-folder' : place.remote ? 'pull-requests' : 'local-branches';
+  return [first, ...WAYS.filter((w) => w !== first)];
 }
 
 /** What the questions start with, and what the base branch is checked against. */
@@ -124,11 +163,12 @@ export interface RepoDefaults {
   base: string;
   /** `npm test` when package.json has a test script of its own, else ''. */
   tests: string;
-  /** Whether the repo has a remote to push to. */
-  remote: boolean;
 }
 
-export async function repoDefaults(repo: string): Promise<RepoDefaults> {
+export async function repoDefaults({ repo, git: has }: Place): Promise<RepoDefaults> {
+  if (has === 'none') {
+    return { branches: new Set(), base: '', tests: await testCommand(repo) };
+  }
   const [refs, remoteList, originHead, head] = await Promise.all([
     gitOr(['for-each-ref', '--format=%(refname)', 'refs/heads', 'refs/remotes'], repo),
     gitOr(['remote'], repo),
@@ -149,7 +189,7 @@ export async function repoDefaults(repo: string): Promise<RepoDefaults> {
     }),
   );
   const base = [originHead.replace(/^origin\//, ''), head].find((b) => branches.has(b)) ?? '';
-  return { branches, base, tests: await testCommand(repo), remote: remotes.length > 0 };
+  return { branches, base, tests: await testCommand(repo) };
 }
 
 async function testCommand(repo: string): Promise<string> {
@@ -255,13 +295,13 @@ export async function ignoredPaths(paths: string[], repo: string): Promise<{ nam
   return { names, ...(source && line ? { rule: `${source}, line ${line}` } : {}) };
 }
 
-export async function repoState(repo: string, dir: string, userAgents: string): Promise<RepoState> {
+export async function repoState({ repo, dir, git: has }: Place, userAgents: string): Promise<RepoState> {
   const files = roleFiles(dir);
   const added = files.filter((f) => !f.exists);
   const inRepo = (f: RoleFile) => `.claude/agents/${path.basename(f.path)}`;
-  const { names, rule } = await ignoredPaths(added.map(inRepo), repo);
+  const { names, rule } = has === 'none' ? { names: new Set<string>() } : await ignoredPaths(added.map(inRepo), repo);
   const ignored = added.filter((f) => names.has(inRepo(f)));
-  const [inGit, agents] = await Promise.all([gitOr(['ls-tree', '-r', '--name-only', 'HEAD', '--', '.claude/agents'], repo), listAgents(repo, userAgents)]);
+  const [inGit, agents] = await Promise.all([has === 'commits' ? gitOr(['ls-tree', '-r', '--name-only', 'HEAD', '--', '.claude/agents'], repo) : '', listAgents(repo, userAgents)]);
   const at = (f: RoleFile) => agents.filter((a) => a.name === f.role);
   const inFile = (f: RoleFile) => at(f).some((a) => normalizePath(a.filePath) === normalizePath(f.path));
   return {

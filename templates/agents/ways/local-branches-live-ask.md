@@ -12,8 +12,9 @@ running, a file somewhere else, a message that gets sent. A merge changes none o
   - how things are now, from a read you just made;
   - the check that will show it worked;
   - the way back, as an exact command, or "there is no way back".
-- A copy of live data, made as a way back, isn't committed. Say in the handoff where it is, that the user decides when
-  it goes, and that it is lost if its worktree is removed.
+- A copy of live data, made as a way back, isn't committed. One in your worktree is lost with the worktree, so it is no
+  way back: put it somewhere that outlasts the worktree, outside the repo. That copy is the one file you may make outside
+  the folder without a yes. Say in the handoff where it is, and that the user decides when it goes.
 - Then the item goes to `in_review`, and the user is asked. That is finished work, not a failure.
 
 **To review one,** read how things are now. Would the command do what the handoff says and nothing else? Would the check
