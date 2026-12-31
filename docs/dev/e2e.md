@@ -10,7 +10,7 @@ It is local and opt-in. It is not part of `npm test` or of the `test` CI check, 
 ## Running it
 
 ```
-npm run test:e2e                      # every area, about three minutes after the first run
+npm run test:e2e                      # every area, about 55 minutes after the first run
 npm run test:e2e -- --area chat       # only the chat area; --area chat,sidebar for several
 npm run test:e2e -- --only stream     # one scenario, by its exact name (comma-separate for several)
 npm run test:e2e -- stop permission   # only scenarios whose name contains one of the words
