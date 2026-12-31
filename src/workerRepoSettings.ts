@@ -3,7 +3,7 @@ import type { ManagedSettings } from './defaultsProbe';
 import { isInside, normalizePath } from './format';
 import type { WorkerSettingsFiles, WorkerSettingsHandle } from './vaultWorkerFiles';
 import { carriedSettings, Carried, CarryInput, leftOutLine, lostRules, MaybeSettings, needsManaged, refusedKeys, refusedNotice } from './workerSettings';
-import { namedLikeOurs, samePath, WorkerWorktreeRecord } from './workerWorktrees';
+import { namedLikeOurs, samePath, workerFolderKey, WorkerWorktreeRecord } from './workerWorktrees';
 
 /**
  * The `--settings` of every Claude Code process SessionsAI starts in a worktree it made for a worker (SA-604): the first
@@ -11,9 +11,10 @@ import { namedLikeOurs, samePath, WorkerWorktreeRecord } from './workerWorktrees
  * decides, so a new session in such a worktree gets them too. No vscode import, so the tests drive it with fakes.
  *
  * A folder counts when a record Start a Worker wrote names a worktree it is in (workerWorktrees.ts), with no other
- * worktree or repo between the two, and the worktree's `.git` still leads to the recorded repo. A folder that is in no such
- * worktree starts as if this were not here. What is passed goes through `carriedSettings`, and only a file's path is
- * put on a command line (vaultWorkerFiles.ts).
+ * worktree or repo between the two, and the worktree's `.git` still leads to the recorded repo. In one that looks like a
+ * worker's but has no record that can be used, nothing is passed, since only the record proves that SessionsAI made it, and
+ * the user is told when that leaves something out (SA-853). A folder in no such worktree starts as if this were not here.
+ * What is passed goes through `carriedSettings`, and only a file's path is put on a command line (vaultWorkerFiles.ts).
  *
  * Some starts put their arguments together at once, and whether `settings.local.json` is the user's own takes git
  * (`askLocal`). So a start waits for `prepare` first, and the answer counts only for the text git was asked about: with
@@ -70,8 +71,11 @@ export interface WorkerRepoSettingsHandle extends WorkerSettingsHandle {
   refused(response: unknown, file: string, stopped: boolean): string | undefined;
 }
 
-/** Settings that can't be passed on: those of `of`, a repo or one of its files, and why; or the whole text when it isn't all of them. */
-type Problem = { of: string; why: string } | { text: string };
+/** Settings that can't be passed on: those of `of`, a repo or one of its files, and why, and what the user can do; or the whole text when it isn't all of them. */
+type Problem = { of: string; why: string; then?: string } | { text: string };
+
+/** Whose settings a problem or a log line is about: the item's key and the worktree. */
+type Worker = Pick<WorkerWorktreeRecord, 'key' | 'path'>;
 
 /** What `carriedSettings` takes, but for the managed settings, as it is on disk now. */
 interface Input {
@@ -79,12 +83,16 @@ interface Input {
   problems: Problem[];
   /** The two files. */
   paths: string[];
+  /** Which of `FILES` are there, also one that can't be read. */
+  there: string[];
 }
 
 interface Read {
   rec: WorkerWorktreeRecord;
   carried?: Carried;
   problems: Problem[];
+  /** Which of the two files are there; undefined when they were not looked at. */
+  there?: string[];
 }
 
 const FILES = ['settings.json', 'settings.local.json'] as const;
@@ -101,6 +109,8 @@ export class WorkerRepoSettings {
   private managedKnown = false;
   /** Per worktree and kind of start, the last line logged of what is left out, so it is logged once. */
   private readonly logged = new Map<string, string>();
+  /** Per worktree and kind of start, the last line logged of what its processes are given. */
+  private readonly given = new Map<string, string>();
   /** What the user was told can't be passed on, once per worktree and reason in this window. */
   private readonly told = new Set<string>();
 
@@ -149,6 +159,11 @@ export class WorkerRepoSettings {
         const args = held.args();
         const { read, json } = now;
         if (!read) {
+          const at = folder();
+          const lost = at === undefined ? undefined : this.unrecorded(at);
+          if (lost) {
+            this.tell(lost.worker, lost.problem, start.quiet);
+          }
           return args;
         }
         const { rec } = read;
@@ -161,6 +176,7 @@ export class WorkerRepoSettings {
           this.tell(rec, { of: rec.repo, why: refused }, start.quiet);
           return [];
         }
+        this.logGiven(read, !!args.length, start.terminal);
         return args;
       },
       refused: (response, file, stopped) => {
@@ -181,8 +197,70 @@ export class WorkerRepoSettings {
     };
   }
 
-  private tell(rec: WorkerWorktreeRecord, p: Problem, quiet = false): void {
-    const text = 'text' in p ? p.text : `The hooks and permission rules of ${p.of} could not be passed to the Claude Code session in ${rec.path}: ${p.why}. The session runs without the ones that are not committed.`;
+  /** Says in the log, once per worktree until it changes, what the start is given, so a later report can be read from there. */
+  private logGiven({ rec, there }: Read, given: boolean, terminal: boolean): void {
+    if (!there) {
+      return;
+    }
+    const files = there.map((f) => `.claude/${f}`).join(' and ');
+    const line = !there.length
+      ? `${rec.repo} has no .claude settings files to pass to ${rec.path}.`
+      : given
+        ? `the settings of ${rec.repo} are passed to ${rec.path}, from ${files}.`
+        : `nothing in ${files} of ${rec.repo} is passed to ${rec.path}.`;
+    const key = `${terminal ? 'terminal' : 'chat'}\0${normalizePath(rec.path)}`;
+    if (line !== this.given.get(key)) {
+      this.given.set(key, line);
+      this.deps.log(`Worker on ${rec.key}: ${line}`);
+    }
+  }
+
+  /**
+   * For a folder `worktreeOf` finds no record for: the worktree it is in, when that is named and placed as Start a Worker
+   * does it, still belongs to the repo above it, and lacks settings that repo has. Undefined in any other folder.
+   */
+  private unrecorded(folder: string): { worker: Worker; problem: Problem } | undefined {
+    const d = this.deps;
+    const real = d.realFolder(folder);
+    // The path as given counts only when the real one can't be told: a link in a worktree may lead out of it.
+    let root = path.resolve(real ?? folder);
+    while (!d.isThere(path.join(root, '.git'))) {
+      const up = path.dirname(root);
+      if (up === root) {
+        return undefined;
+      }
+      root = up;
+    }
+    const key = workerFolderKey(root);
+    const repo = path.resolve(root, '..', '..', '..');
+    if (!key) {
+      return undefined;
+    }
+    const [ours, theirs] = [this.commonGitDir(root), this.commonGitDir(repo)];
+    if (real !== undefined && (ours === undefined || theirs === undefined || !samePath(ours, theirs))) {
+      return undefined;
+    }
+    // One that is the same in the worktree, as a committed one is, Claude Code reads there itself.
+    const lacks = FILES.some((f) => {
+      const text = d.readFile(path.join(repo, '.claude', f));
+      return text === null || (!!text?.trim() && text !== d.readFile(path.join(root, '.claude', f)));
+    });
+    if (!lacks) {
+      return undefined;
+    }
+    const recorded = d.records().some((r) => namedLikeOurs(r) && samePath(r.path, root));
+    return {
+      worker: { key, path: root },
+      problem: {
+        of: repo,
+        why: recorded ? "it can't be told which folder that is" : 'SessionsAI has no record that it made that worktree',
+        then: `To have them, start a new worker on ${key}, or commit the settings to the repo and bring that commit into the worktree.`,
+      },
+    };
+  }
+
+  private tell(rec: Worker, p: Problem, quiet = false): void {
+    const text = 'text' in p ? p.text : `The hooks and permission rules of ${p.of} could not be passed to the Claude Code session in ${rec.path}: ${p.why}. The session runs without the ones that are not committed.${p.then ? ` ${p.then}` : ''}`;
     if (quiet || this.told.has(text)) {
       this.deps.log(`Worker on ${rec.key}: ${text}`);
       return;
@@ -257,7 +335,7 @@ export class WorkerRepoSettings {
       return { rec, problems: [at.problem] };
     }
     const d = this.deps;
-    const { input, problems, paths } = this.input(folder, at, terminal);
+    const { input, problems, paths, there } = this.input(folder, at, terminal);
     const managed = this.managedKnown ? d.managed() : undefined;
     // When they can't change what is passed on, they are no reason for what is left out, and nothing is asked.
     const unknown = managed === undefined && needsManaged(input);
@@ -283,7 +361,7 @@ export class WorkerRepoSettings {
       d.log(`Worker on ${rec.key}: ${line}`);
     }
     this.logged.set(key, line);
-    return { rec, carried, problems };
+    return { rec, carried, problems, there };
   }
 
   /** The repo's two settings files and all that decides what of them is passed on, but for the managed settings, read now. */
@@ -332,6 +410,7 @@ export class WorkerRepoSettings {
       },
       problems,
       paths,
+      there: FILES.filter((_, i) => texts[i] !== undefined),
     };
   }
 

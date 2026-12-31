@@ -65,7 +65,7 @@ import { WorkerStarter } from './vaultWorkerStart';
 import { WorkerRepoSettings } from './workerRepoSettings';
 import { discardUnusedWorktree } from './workerWorktrees';
 import { readIfThere, repoTrusted } from './workerSettings';
-import { gh, recordedWorktrees, registerWorkerWorktrees, workerGit } from './workerWorktreesWiring';
+import { gh, registerWorkerWorktrees, workerGit, worktreeRecords } from './workerWorktreesWiring';
 import { OPEN_VAULT_ITEM_COMMAND, VAULT_ROW_MENU } from './vaultRowMenu';
 import { ADD_AGENTS_COMMAND, AgentAdder } from './vaultAgentsCommand';
 import { CREATE_VAULT_COMMAND, VaultCreator } from './vaultCreateCommand';
@@ -499,8 +499,9 @@ export function activate(context: vscode.ExtensionContext): void {
   // folders get them, at the first start and each later one, is decided in one place (SA-604).
   const workerSettingsDir = context.globalStorageUri && path.join(context.globalStorageUri.fsPath, 'worker-settings');
   const workerFiles = new WorkerSettingsFiles(workerSettingsDir, logChat);
+  const workerRecords = worktreeRecords(context, logChat);
   const workerSettings = new WorkerRepoSettings({
-    records: () => recordedWorktrees(context),
+    records: workerRecords.all,
     files: workerFiles,
     readFile: (p) => readIfThere(p),
     isThere,
@@ -1365,8 +1366,9 @@ export function activate(context: vscode.ExtensionContext): void {
   });
   const workerHost = agentVaultHost;
   // The worktrees it makes, offered for removal once their items close, and the settings files' sweep (SA-459).
-  const worktreeCleaner = registerWorkerWorktrees(context, {
+  registerWorkerWorktrees(context, {
     host: workerHost,
+    records: workerRecords,
     git: workerGit,
     openFolders: () => transcripts.openFolders(),
     sessions: () => model.allSessions.map((s) => ({ folder: projectPath(s), lastTime: sortTime(s) })),
@@ -1492,8 +1494,8 @@ export function activate(context: vscode.ExtensionContext): void {
     now: () => Date.now(),
     randomHex: () => randomBytes(3).toString('hex'),
     record: e2eRecord,
-    worktreeMade: (rec) => worktreeCleaner.add({ ...rec, createdAt: Date.now() }),
-    worktreeGone: (dir) => worktreeCleaner.drop(dir),
+    worktreeMade: (rec) => workerRecords.add({ ...rec, createdAt: Date.now() }),
+    worktreeGone: (dir) => workerRecords.drop([dir]),
     discardWorktree: (repo, dir) => discardUnusedWorktree(repo, dir, workerGit),
     discarding: (title, done) => void vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title }, () => done),
   });

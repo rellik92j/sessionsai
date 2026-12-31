@@ -586,7 +586,16 @@ does it for all of them: a chat, a terminal, a typed `claude --resume`, a keep-w
 which asks Git, and Claude Code when the managed settings matter (SA-610), then makes its arguments with a `handle`, which reads the
 files and trust again. The worktree must be one
 SessionsAI recorded when it made it, and its `.git` must still lead to the recorded repo, since a folder at that path could by
-now be another repo's. When the settings can't be passed, the session starts without them and a warning says so once.
+now be another repo's. When the settings can't be passed, the session starts without them and a warning says so once. The log
+says once per worktree which files are passed.
+
+**A record is a file of its own** (SA-853), `worker-worktrees/<worktree>-<hash>.json` under the extension's global storage, written
+before the settings are first read and read from disk each time (`src/workerWorktreeRecords.ts`), so every window has it at once,
+whatever else is saved. If it can't be written, the worktree is given back and no worker starts. Keep anything a start depends on
+in a file, not in `globalState`. The records an older version kept there still count, and get their file when they are read.
+
+A worktree named and placed as a worker's that has no record is given nothing, since only the record proves that SessionsAI made
+it. When the repo has settings that the worktree lacks, a warning says so, with what to do.
 
 **The wait for Git comes before the checks that nothing else has the session.** Two processes on one session fork its log, so
 nothing new may wait between those checks and the start. Starts that wait at the same time also go on side by side, and each

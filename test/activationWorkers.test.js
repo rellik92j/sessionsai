@@ -16,6 +16,7 @@ const {
   sessionStarts,
   messagePlaces,
 } = require('./helpers/activation');
+const { sharedGlobalState, wait } = require('./helpers/globalState');
 
 /** Whether what is started is Git, which is given by its full path. */
 const isGit = (file) => path.parse(file).name === 'git';
@@ -24,9 +25,9 @@ const isGit = (file) => path.parse(file).name === 'git';
  * SA-604: a repo with a worker's worktree that Start a Worker made in a terminal, a session logged in it, and one in a
  * worktree made by hand; then the window closed and opened again, with only its globalState left. `body` gets the ways to
  * start Claude Code in each session's folder. The settings files are in no commit. `startEnv` gives variables to have in the
- * environment while the worker starts.
+ * environment while the worker starts, and `window` what is to be there before the first window opens, given its state.
  */
-async function withContinuedWorker(storageName, body, startEnv) {
+async function withContinuedWorker(storageName, body, startEnv, window) {
   const { execFileSync } = require('child_process');
   const f = vaultFlagFixture('claude-sessions-continued-worker-', storageName);
   const cp = require('child_process');
@@ -84,6 +85,7 @@ setInterval(() => {}, 1000);
       reuseTranscriptTab: false,
     });
     state.pick = (items) => items.find((i) => i.value === undefined) ?? items[0];
+    await window?.(state);
     await activateWithSidebar(state);
     const added = startEnv?.(f.root) ?? {};
     const before = Object.fromEntries(Object.keys(added).map((name) => [name, process.env[name]]));
@@ -96,7 +98,8 @@ setInterval(() => {}, 1000);
         else process.env[name] = value;
       }
     }
-    const [rec] = state.memento['agentVault.workerWorktrees'] ?? [];
+    const worktrees = path.join(dotClaude, 'worktrees');
+    const [rec] = (fs.existsSync(worktrees) ? fs.readdirSync(worktrees) : []).map((name) => ({ path: path.join(worktrees, name) }));
     const first = state.terminals.pop();
     await deactivateBundle();
 
@@ -261,6 +264,78 @@ test("a worker's session gets its repo's settings from every place that continue
     assert.match(warnings[0], /that folder is no longer a worktree of /);
   });
 });
+
+/** The files that record the worktrees Start a Worker made. */
+const recordFiles = (state) => {
+  const dir = path.join(state.globalStorage, 'worker-worktrees');
+  return fs.existsSync(dir) ? fs.readdirSync(dir).map((n) => path.join(dir, n)) : [];
+};
+
+/**
+ * The window's values are kept as VS Code keeps them (test/helpers/globalState.js), and another one is saved `before` ms
+ * before the worktree is there. Git's first answer about the settings is held until that one has come back, so the settings
+ * are read then. `more`: a further value is saved at that moment.
+ */
+for (const [when, { before, more }] of Object.entries({
+  'another value first': { before: 300 },
+  'another value at the same time': { before: 0 },
+  'another value first, and one more during the start': { before: 300, more: true },
+})) {
+  test(`a worker gets its repo's settings, now and after a restart, whatever else is saved then: ${when}`, async () => {
+    const cp = require('child_process');
+    const realExecFile = cp.execFile;
+    const shared = sharedGlobalState({ echoMs: 40, flushMs: 100, storeMs: 400 });
+    let window = shared.window();
+    let held;
+    try {
+      await withContinuedWorker(
+        'storage',
+        async ({ state, first, worker, ways, warnings }) => {
+          cp.execFile = realExecFile;
+          assert.ok(held, 'git was asked about the settings');
+          const both = { permissions: { ask: ['Bash(synthetic-shared *)'], allow: ['Bash(synthetic-local *)'] } };
+          assert.deepEqual(settingsGiven(first.shellArgs), both, 'the first start');
+          await shared.settled();
+          assert.deepEqual(settingsGiven(await ways.Resume(worker)), both, 'once everything is saved');
+          assert.equal(recordFiles(state).length, 1);
+          await deactivateBundle();
+          window = shared.window();
+          Object.assign(state, { providers: {}, commands: {}, panels: [], terminals: [], terminalClosed: [], infos: [] });
+          await activateWithSidebar(state);
+          assert.deepEqual(settingsGiven(await ways.Resume(worker)), both, 'after a restart');
+          assert.deepEqual(warnings, []);
+        },
+        undefined,
+        (state) => {
+          Object.defineProperty(state, 'memento', { get: () => window.value });
+          state.mementoUpdate = (key, value) => window.update(key, value);
+          cp.execFile = (file, args, opts, done) => {
+            if (isGit(file) && args.includes('worktree') && args.includes('add')) {
+              const save = async () => {
+                void window.update('synthetic', 1);
+                await wait(before);
+              };
+              return realExecFile(file, args, opts, (...answer) => void save().then(() => done(...answer)));
+            }
+            if (!isGit(file) || !(args.includes('index.lock') || args.includes('ls-files'))) {
+              return realExecFile(file, args, opts, done);
+            }
+            held ??= (async () => {
+              const loads = window.loads;
+              for (const end = Date.now() + 5000; window.loads === loads && Date.now() < end; ) await wait(2);
+              if (more) await window.update('synthetic-2', 1);
+            })();
+            // As git would: about where its lock would be, then that it tracks no settings.local.json.
+            void held.then(() => done(null, args.includes('index.lock') ? path.join(opts.cwd, 'no-such-index.lock') : '', ''));
+            return { on() {} };
+          };
+        },
+      );
+    } finally {
+      cp.execFile = realExecFile;
+    }
+  });
+}
 
 test("a worker's folder and its terminal are its own repo's while VS Code's environment names another (SA-788)", async () => {
   const { execFileSync } = require('child_process');
