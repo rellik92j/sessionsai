@@ -46,9 +46,10 @@ the `~/.copilot/logs/process-*.log` files the runs wrote, all deleted afterwards
   (see "Approval cards"). Assisted does the same, but lets Copilot CLI's judge answer first (see "Assisted"). In the other
   three: reads inside the folder always; writes inside the folder in Allow edits and
   Allow all tools; shell commands whose `possiblePaths` are all inside the folder, MCP, custom tools and memory in Allow all
-  tools. URLs, hooks, extensions, unknown kinds and anything with `managedApprovalRequired` are declined in all three, and
-  so is a request to leave the sandbox, whatever its kind (see "The sandbox"). A mode change therefore applies to the next
-  request, even mid-turn.
+  tools. A hook's question is a card in Allow all tools (SA-888), as in Ask me, and declined in the other two. URLs,
+  extensions, unknown kinds and anything else with `managedApprovalRequired` are declined in all three, and so is a request
+  to leave the sandbox, whatever its kind (see "The sandbox"). A mode change therefore applies to the next request, even
+  mid-turn.
 - **Declining.** Answering `{ kind: "reject" }` with no `feedback` **aborts the whole turn** (the tool's error code
   `rejected`, then an `abort` record and `session.idle` with `aborted: true`). Answering `{ kind: "user-not-available"
   }` is logged as `denied-no-approval-rule-and-could-not-request-from-user` with error code `denied`, and the model
@@ -1661,7 +1662,7 @@ offered:
   role's text. In real runs `claude-haiku-5.5` and `gpt-6-luna` kept to it, and `claude-haiku-4.5` did not.
 - A worktree is a repository's root of its own to Copilot CLI, so agents that Git ignores are not found from there.
 - Copilot CLI doesn't follow `permissions.ask` and `deny` in `.claude/settings.json`: under `--allow-all-tools`, `git merge`
-  and `git tag` ran (SA-888).
+  and `git tag` ran. Add Agents offers a hook in their place (see "The hook that asks").
 - In Claude Code, the extra names and fields change nothing: the same tools for each role, as a main session and as a
   subagent, and the orchestrator can start only the other two.
 
@@ -1675,6 +1676,46 @@ from PowerShell 5.1, cmd and Git Bash.
 
 **Not checked:** macOS and Linux; Copilot CLI installed as an npm `.cmd` script; agents from plugins and organizations; agent
 files that are links themselves; the Opus models; answering No to the trust question.
+
+### The hook that asks (SA-888)
+
+Copilot CLI has no ask rules that a repo can set: `copilot help permissions` says they come from an organization's policy. So
+Add Agents offers a [`preToolUse` hook](https://docs.github.com/en/copilot/reference/hooks-reference) that answers `ask` for the
+commands Claude Code's rules ask about. `src/vaultCopilotHook.ts` writes it to `.github/hooks/sessionsai-ask-first.json`: a file
+of its own, so nothing of the user's is edited, and one Claude Code doesn't read. In `.claude/settings.json` both would run it.
+
+**What a question does** (1.0.129 on Windows, a stand-in model and judge):
+
+| Where | What happens |
+|---|---|
+| Terminal, Manual or Allow all | one question, also for a subagent's command |
+| Terminal, Assisted | the judge first: its yes runs the command, its no shows the question |
+| Terminal, Autopilot; `copilot -p`, a subagent's command too | refused |
+| `copilot -p --assisted-approval` | the judge decides |
+| The runtime in `manual` and `assisted` | `permission.requested` of kind `hook`, before the tool's own request |
+
+- **A yes is the only question.** After it the runtime sends no request for the tool, not even for a path outside the folder. It
+  doesn't let a command out of the sandbox: a detached one failed there all the same.
+- **Where the hook doesn't run:** in a folder that isn't trusted, and in a worktree that lacks the file. It does run from a
+  subfolder, and in a folder with no Git.
+- **A hook that fails refuses the command; one that runs out of time lets it run.** So the time is 60 s, not the default 30,
+  and the search has no pattern that takes long on a long command (`between`).
+- **`matcher`** has to match the whole tool name. `write_powershell` and `write_bash` type into a shell that runs, so they are in
+  it: a merge typed that way ran past a hook for `powershell` alone.
+- **No double quote in the PowerShell command.** With the sandbox on, Copilot CLI on Windows takes them out. A hook that prints
+  its JSON in quotes then prints something else, and the command runs, even on a `deny`.
+- **What it searches** is the call's text after `toolArgs`, or all of it if that name isn't there. A `\n` in the JSON becomes a
+  blank first. `test/vaultCopilotHook.test.js` runs it in the computer's own shells on 59 ways to write a command that it has to
+  catch and 20 it has to leave alone. It asks where a command is only mentioned in quotes as well.
+- **The checksum** in its `env` says whether anyone changed the file. Unchanged, it is written again with the old and new
+  commands, or by a newer SessionsAI. Changed, it is the user's.
+
+`node scripts/check-copilot-ask-first.mjs` runs the hook in a real `copilot`, with a stand-in model, and looks in the repo
+whether the branch was merged. It costs nothing. Run it when a new Copilot CLI is out: if the form of a hook's answer changes,
+nothing asks, and nothing says so.
+
+**Not checked:** macOS and Linux with a real Copilot CLI (the bash command ran in Git Bash only); Copilot's cloud agent and VS
+Code's Copilot sessions, which read the file too, by their documentation; the real judge's answer to such a question.
 
 ## The agent vault server (SA-431)
 

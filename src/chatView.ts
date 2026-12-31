@@ -84,8 +84,8 @@ export const COPILOT_MODE_LABELS: Record<CopilotMode, { label: string; title: st
   },
   all: {
     label: 'Allow all tools',
-    title: `Every tool runs without asking, shell commands included (--allow-all-tools). Paths stay limited to the session folder, apart from what you had Copilot CLI remember. Requests to leave Copilot CLI's sandbox are declined. ${REMEMBERED}`,
-    note: 'every tool runs without asking, shell commands included.',
+    title: `Every tool runs without asking, shell commands included (--allow-all-tools), unless a hook asks: that shows a card here. Paths stay limited to the session folder, apart from what you had Copilot CLI remember. Requests to leave Copilot CLI's sandbox are declined. ${REMEMBERED}`,
+    note: 'every tool runs without asking, shell commands included, unless a hook asks.',
   },
 };
 

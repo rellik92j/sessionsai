@@ -16,6 +16,7 @@ const { AGENT_TEMPLATES_PATH, baseProblem, checkRepo, fillIn, howWorkIn, LIVE_CH
 const { AgentVaultHost, BUNDLED_HOST_PATH, BUNDLED_RULES_PATH } = require('../out/vaultHost');
 const { agentVaultEntry, SERVER_MAIN_PATH } = require('../out/vaultServer');
 const { namedRules } = require('../out/vaultAgentRules');
+const { readHook } = require('../out/vaultCopilotHook');
 const { defaultAgent } = require('../out/vaultWorker');
 
 const EXT = path.join(__dirname, '..');
@@ -646,7 +647,8 @@ test.after(() => Promise.all(hosts.map((h) => h.dispose())));
  * The command with a fake VS Code, on the vault `vault`. `ui.picks` answers the pickers in turn (a function of the rows,
  * or undefined to leave), `ui.folders` the folder dialog, `ui.inputs` the boxes (undefined leaves one, KEEP takes what is
  * in it) and `ui.answers` the messages with buttons. `ui.rules` answers the box about the rules (SA-600), which Escape
- * leaves when it is not set. `ui.way` and `ui.live` are what the two questions about how work is done get: Pull requests
+ * leaves when it is not set, and 'Add Rules' stands for 'Add for Both' where the box asks for the hook too (SA-888). `ui.hook`
+ * answers a box about the hook alone. `ui.way` and `ui.live` are what the two questions about how work is done get: Pull requests
  * when not set, the first choice of the second, and null leaves one. `ui.commands` is typed in the box about the user's own
  * commands (SA-866), nothing when not set, and null leaves it. `ui.whose` answers whose agents go in the folder (SA-833),
  * by a row's label: the first project when not set, and null leaves it. `ui.sessions` are the folders sessions ran in, and
@@ -654,7 +656,8 @@ test.after(() => Promise.all(hosts.map((h) => h.dispose())));
  */
 const KEEP = Symbol('keep');
 const COMMANDS_BOX = 'Add Agents to a Repo: commands to ask about';
-const aboutRules = /Also have Claude Code ask before|(publish|command you named) can't be added\.$/;
+const aboutRules = /Also have Claude Code (and Copilot CLI )?ask before|(publish|command you named) can't be added\.$/;
+const aboutHook = /Also have Copilot CLI ask before|hook that has Copilot CLI ask can't be added\.$/;
 function adder(ui, { vault, settings = {}, candidates = [], gh = async () => 'gh version', userAgents = NO_USER } = {}) {
   Object.assign(ui, { asked: [], tailored: [], updates: [], logs: [], copied: [], unsaved: [], handedOn: [], settings: { 'agentVault.folder': vault, 'agentVault.giveToSessions': true, ...settings }, ...ui });
   const next = (list) => {
@@ -667,7 +670,9 @@ function adder(ui, { vault, settings = {}, candidates = [], gh = async () => 'gh
     const all = given.map((b) => b.title ?? b);
     ui.asked.push({ kind, text, detail: modal ? options.detail : undefined, buttons: all });
     if (!all.length) return undefined;
-    const answer = aboutRules.test(text) ? (typeof ui.rules === 'function' ? ui.rules() : ui.rules) : next(ui.answers);
+    const now = (v) => (typeof v === 'function' ? v() : v);
+    const rules = () => ((v) => (v === 'Add Rules' && all.includes('Add for Both') ? 'Add for Both' : v))(now(ui.rules));
+    const answer = aboutRules.test(text) ? rules() : aboutHook.test(text) ? now(ui.hook) : next(ui.answers);
     assert.ok(answer === undefined || all.includes(answer), `"${text}" has no ${answer}: ${all}`);
     // Escape gives the button that stands for closing the box, if it has one.
     return answer === undefined ? given.find((b) => b.isCloseAffordance) : given[all.indexOf(answer)];
@@ -1019,8 +1024,8 @@ test('the command run again while it asks something does nothing', async () => {
 // ------------------------------------------------------------------ the rules that ask (SA-600)
 
 const settingsFile = (repo) => path.join(repo, '.claude', 'settings.json');
-const offered = (ui) => ui.asked.find((a) => /Also have Claude Code ask before/.test(a.text ?? ''));
-const refusal = (ui) => ui.asked.find((a) => /can't be added\.$/.test(a.text ?? ''));
+const offered = (ui) => ui.asked.find((a) => /Also have Claude Code (and Copilot CLI )?ask before/.test(a.text ?? ''));
+const refusal = (ui) => ui.asked.find((a) => /^(?!.*hook).* can't be added\.$/.test(a.text ?? ''));
 const ORIGIN = ['remote', 'add', 'origin', 'https://example.com/none.git'];
 const NPM_RULES = ['gh pr merge', 'gh release create', 'npm publish'].flatMap((c) => [`Bash(${c} *)`, `PowerShell(${c} *)`]);
 /** Adds the agents to `repo`, with a remote so that every rule fits, or finds them there, up to the last message. */
@@ -1040,24 +1045,25 @@ test('the rules: offered once the agents are written, with the path, each rule, 
   assert.ok(before.some(([f]) => f.endsWith('orchestrator.md')), 'the agents were not there yet');
   assert.ok(!before.some(([f]) => f.endsWith('settings.json')), 'something was written before the yes');
   const { text, detail, buttons } = offered(ui);
-  assert.equal(text, 'The agents are added. Also have Claude Code ask before a merge, release or publish?');
-  assert.deepEqual(buttons, ['Add Rules', 'Not Now']);
+  assert.equal(text, 'The agents are added. Also have Claude Code and Copilot CLI ask before a merge, release or publish?');
+  assert.deepEqual(buttons, ['Add for Both', 'Only Claude Code', 'Not Now']);
   for (const part of [
     `${settingsFile(repo)} (new file)`,
     '• Bash(gh pr merge *) and PowerShell(gh pr merge *)\n• Bash(gh release create *) and PowerShell(gh release create *)\n• Bash(npm publish *) and PowerShell(npm publish *)\n',
-    "in every permission mode and in your own sessions too. Where it can't ask, it refuses. GitHub Copilot CLI doesn't follow these rules.",
+    "in every permission mode and in your own sessions too. Where it can't ask, it refuses.\n",
+    "GitHub Copilot CLI doesn't follow Claude Code's rules, so it would get a hook",
     'Git will show it as a new file. If you commit it, everyone who has the repo gets the rules.',
     'written another way gets past them: inside sh -c',
     'may not have every way this repo publishes',
   ]) assert.ok(detail.includes(part), `the offer doesn't say ${part}: ${detail}`);
   assert.deepEqual(JSON.parse(fs.readFileSync(settingsFile(repo), 'utf8')), { permissions: { ask: NPM_RULES } });
-  assert.match(told(ui), /^Added worker\.md, reviewer\.md and orchestrator\.md to .+ Added 6 rules to .+settings\.json\. Start APP's workers in this repo as worker from now on\?$/);
+  assert.match(told(ui), /^Added worker\.md, reviewer\.md and orchestrator\.md to .+ Added 6 rules to \S+settings\.json\. Added the hook that has Copilot CLI ask: \S+sessionsai-ask-first\.json\. Start APP's workers in this repo as worker from now on\?$/);
 
   // With the agents and the rules there, nothing is offered, and it says both.
   const all = everything(repo);
   const again = await addTo(repo, { answers: [] }, vault);
   assert.equal(again.asked.length, 2);
-  assert.match(told(again), /so nothing was added\. .+ The repo's settings have the rules that ask before a merge, release or publish\.$/);
+  assert.match(told(again), /so nothing was added\. .+ The repo's settings have the rules that ask before a merge, release or publish, and Copilot CLI has its hook for them\.$/);
   assert.deepEqual(everything(repo), all);
 });
 
@@ -1073,11 +1079,11 @@ test('no to the rules leaves the agents added and no settings file; the command 
 
     put(repo, { '.claude/settings.json': '{\n  "permissions": {\n    "ask": ["Bash(gh pr merge:*)"],\n    "allow": ["Bash(gh pr merge *)"]\n  }\n}\n', '.gitignore': '.claude/\n' });
     const again = await addTo(repo, { rules: 'Add Rules', answers: [] }, vault);
-    assert.equal(offered(again).text, 'Nothing was added: the agents are there already. Also have Claude Code ask before a merge, release or publish?');
+    assert.equal(offered(again).text, 'Nothing was added: the agents are there already. Also have Claude Code and Copilot CLI ask before a merge, release or publish?');
     for (const part of ['settings.json (only these lines are added)', '• PowerShell(gh pr merge *)\n• Bash(gh release create *) and', 'Git ignores this file (.gitignore, line 1), so the rules stay on this computer.']) {
       assert.ok(offered(again).detail.includes(part), `the offer doesn't say ${part}: ${offered(again).detail}`);
     }
-    assert.match(told(again), /so nothing was added\. .+ Added 3 rules to .+settings\.json\.$/);
+    assert.match(told(again), /so nothing was added\. .+ Added 3 rules to \S+settings\.json\. Added the hook that has Copilot CLI ask: \S+sessionsai-ask-first\.json\.$/);
     assert.equal(fs.readFileSync(settingsFile(repo), 'utf8'), '{\n  "permissions": {\n    "ask": ["Bash(gh pr merge:*)", "PowerShell(gh pr merge *)", "Bash(gh release create *)", "PowerShell(gh release create *)"],\n    "allow": ["Bash(gh pr merge *)"]\n  }\n}\n');
   }
 });
@@ -1134,11 +1140,11 @@ test('what goes wrong after Add Rules is said, and never hides that the agents w
   };
   const broken = await once((repo) => put(repo, { '.claude/settings.json': '{,}' }))();
   assert.match(refusal(broken.ui).detail, /is not plain JSON/);
-  assert.match(told(broken.ui), /^Added worker\.md, .+ were not added\. Start APP's/);
+  assert.match(told(broken.ui), /^Added worker\.md, .+ were not added\. Added the hook that has Copilot CLI ask: \S+sessionsai-ask-first\.json\. Start APP's/);
   assert.equal(fs.readFileSync(settingsFile(broken.repo), 'utf8'), '{,}');
 
   const there = await run((repo) => put(repo, { '.claude/settings.json': JSON.stringify({ permissions: { ask: NPM_RULES } }) }));
-  assert.match(told(there.ui), /^Added worker\.md, .+ The rules that ask before a merge, release or publish were in .+settings\.json by then\. Start APP's/);
+  assert.match(told(there.ui), /^Added worker\.md, .+ The rules that ask before a merge, release or publish were in \S+settings\.json by then\. Added the hook that has Copilot CLI ask: \S+ Start APP's/);
 
   const gone = await run((repo) => fs.renameSync(path.join(repo, '.git'), path.join(repo, 'git-gone')));
   assert.match(last(gone.ui).text, /^Added worker\.md, .+ were not added: The folder changed in the meantime\./);
@@ -1149,8 +1155,109 @@ test('what goes wrong after Add Rules is said, and never hides that the agents w
   const locked = await once(() => undefined)();
   mocked.mock.restore();
   assert.match(refusal(locked.ui).detail, /settings\.json could not be written: a synthetic lock\. It was left as it is\./);
-  assert.match(told(locked.ui), /^Added worker\.md, .+ were not added\. Start APP's/);
+  assert.match(told(locked.ui), /^Added worker\.md, .+ were not added\. Added the hook that has Copilot CLI ask: \S+sessionsai-ask-first\.json\. Start APP's/);
   assert.deepEqual(fs.readdirSync(path.join(locked.repo, '.claude')), ['agents']);
+});
+
+// ------------------------------------------------------------------ the hook for Copilot CLI (SA-888)
+
+const hookFile = (repo) => path.join(repo, '.github', 'hooks', 'sessionsai-ask-first.json');
+const hookBox = (ui) => ui.asked.find((a) => aboutHook.test(a.text ?? ''));
+const commandsIn = (repo) => (({ own, named, unchanged }) => ({ own, named, unchanged }))(readHook(fs.readFileSync(hookFile(repo), 'utf8')));
+const HUB = ['gh pr merge', 'gh release create'];
+
+test("the hook: in the same box as the rules, saying what it is and isn't; Only Claude Code leaves it out, and the next run offers it alone", async () => {
+  const vault = await makeVault();
+  const repo = repoWith();
+  const ui = await addTo(repo, { rules: 'Only Claude Code' }, vault);
+  const { detail } = offered(ui);
+  for (const part of [
+    `a small script that it runs before each shell command. It would go in\n${hookFile(repo)} (new file)\n\n• gh pr merge, gh release create\n`,
+    'when all tools are allowed',
+    "Where it can't ask, it refuses.",
+    'about 0.4 seconds',
+    "If you commit it, everyone who has the repo gets the hook. So does Copilot's cloud agent on GitHub, which then refuses these commands.",
+    "It asks nothing in a folder you haven't trusted in Copilot CLI, nor in a worktree without the file.",
+    'In Copilot CLI\'s Assisted mode in a terminal, a model may answer yes for you.',
+  ]) assert.ok(detail.includes(part), `the offer doesn't say ${part}: ${detail}`);
+  assert.ok(fs.existsSync(settingsFile(repo)) && !fs.existsSync(path.join(repo, '.github')), 'it wrote something else than the rules');
+  assert.equal(hookBox(ui), undefined, 'the hook was offered again after a no');
+  assert.match(told(ui), /Added 4 rules to \S+settings\.json\. Start APP's/);
+
+  for (const hook of ['Not Now', undefined]) {
+    const no = await addTo(repo, { hook, answers: [] }, vault);
+    assert.equal(offered(no), undefined);
+    assert.deepEqual([hookBox(no).text, hookBox(no).buttons], ['Nothing was added: the agents are there already. Also have Copilot CLI ask before a merge, release or publish?', ['Add Hook', 'Not Now']]);
+    assert.ok(!fs.existsSync(path.join(repo, '.github')));
+    assert.match(told(no), /again\.$/, 'it claims a hook that is not there');
+  }
+  const rules = fs.readFileSync(settingsFile(repo), 'utf8');
+  const yes = await addTo(repo, { hook: 'Add Hook', answers: [] }, vault);
+  assert.match(told(yes), / again\. Added the hook that has Copilot CLI ask: \S+sessionsai-ask-first\.json\.$/);
+  assert.deepEqual(commandsIn(repo), { own: HUB, named: [], unchanged: true });
+  assert.equal(fs.readFileSync(settingsFile(repo), 'utf8'), rules);
+});
+
+test('the hook that is there gets the new commands and keeps the old ones, and one changed by hand or by another is left alone', async () => {
+  const vault = await makeVault();
+  const repo = repoWith();
+  const inFolder = { way: 'In the folder', commands: 'desk set', rules: 'Add for Both' };
+  await addIn(repo, inFolder, vault);
+  assert.deepEqual(commandsIn(repo), { own: ['gh release create'], named: ['desk set'], unchanged: true });
+  // A remote and another command since then.
+  git(repo, ...ORIGIN);
+  const more = { picks: [theFirst], commands: 'psql', rules: 'Add for Both' };
+  await adder(more, { vault, candidates: [repo] }).run();
+  assert.ok(offered(more).detail.includes(`${hookFile(repo)} (SessionsAI wrote it, and writes it again)\n\n• gh release create, gh pr merge, desk set, psql\n`), offered(more).detail);
+  assert.deepEqual(commandsIn(repo), { own: [...HUB].reverse(), named: ['desk set', 'psql'], unchanged: true });
+
+  const theirs = fs.readFileSync(hookFile(repo), 'utf8').replace('"timeoutSec": 60', '"timeoutSec": 20');
+  for (const [text, why] of [[theirs, 'was changed since SessionsAI wrote it'], ['{ "version": 1, "hooks": {} }', 'is there already, and is not as SessionsAI writes it']]) {
+    put(repo, { '.github/hooks/sessionsai-ask-first.json': text });
+    for (const hook of ['Copy Hook', undefined]) {
+      const ui = { picks: [theFirst], commands: 'desk purge', rules: 'Not Now', hook };
+      await adder(ui, { vault, candidates: [repo] }).run();
+      if (offered(ui)) {
+        // Not Now to the rules is a no to both.
+        assert.deepEqual([offered(ui).buttons, hookBox(ui)], [['Add Rules', 'Not Now'], undefined]);
+        assert.match(offered(ui).detail, /GitHub Copilot CLI doesn't follow these rules\.\n/);
+      }
+      const yes = { picks: [theFirst], commands: 'desk purge', rules: 'Add Rules', hook };
+      await adder(yes, { vault, candidates: [repo] }).run();
+      const { text: said, detail, buttons } = hookBox(yes);
+      assert.deepEqual([said, buttons], ["Nothing was added: the agents are there already. The hook that has Copilot CLI ask can't be added.", ['Copy Hook']]);
+      assert.ok(detail.startsWith(`${hookFile(repo)} ${why}. It was left as it is.`), detail);
+      assert.equal(fs.readFileSync(hookFile(repo), 'utf8'), text);
+      assert.match(told(yes), / The hook for Copilot CLI was not added\.$/);
+      if (hook) assert.ok(readHook(yes.copied[0]).unchanged && readHook(yes.copied[0]).named.includes('desk purge'), yes.copied[0]);
+      else assert.deepEqual(yes.copied, []);
+    }
+  }
+});
+
+test('the hook is offered alone where the rules can not be added, and what goes wrong with it is said beside what came of the rules', async (t) => {
+  const vault = await makeVault();
+  const repo = repoWith();
+  put(repo, { '.claude/settings.json': '{ // mine\n}', '.gitignore': '.github/\n' });
+  const ui = await addTo(repo, { hook: 'Add Hook' }, vault);
+  assert.equal(offered(ui), undefined);
+  assert.ok(hookBox(ui).detail.includes("Git ignores this file (.gitignore, line 1), so the hook stays on this computer. A worktree you start Copilot CLI in doesn't have it.") && !/cloud agent/.test(hookBox(ui).detail), hookBox(ui).detail);
+  assert.match(told(ui), / were not added\. Added the hook that has Copilot CLI ask: /);
+  assert.ok(commandsIn(repo).unchanged);
+
+  const { rename } = fsp;
+  const mocked = t.mock.method(fsp, 'rename', (from, to) => (path.basename(to) === 'sessionsai-ask-first.json' ? Promise.reject(new Error('a synthetic lock')) : rename(from, to)));
+  const locked = repoWith();
+  const failed = await addTo(locked, { rules: 'Add for Both' }, vault);
+  mocked.mock.restore();
+  assert.match(hookBox(failed).detail, /sessionsai-ask-first\.json could not be written: a synthetic lock\. It was left as it is\./);
+  assert.match(told(failed), /Added 4 rules to \S+settings\.json\. The hook for Copilot CLI was not added\. Start/);
+  assert.deepEqual(fs.readdirSync(path.join(locked, '.github', 'hooks')), []);
+
+  const gone = repoWith();
+  const moved = await addTo(gone, { rules: () => (fs.renameSync(path.join(gone, '.git'), path.join(gone, 'git-gone')), 'Add for Both') }, vault);
+  assert.match(last(moved).text, /were not added: The folder changed in the meantime\./);
+  assert.ok(!fs.existsSync(path.join(gone, '.github')) && !fs.existsSync(settingsFile(gone)));
 });
 
 // ------------------------------------------------------------------ how work is done (SA-864)
@@ -1190,7 +1297,7 @@ test('each way can be chosen, with either text about live systems, asks only wha
     if (how.way !== 'pull-requests') assert.doesNotMatch(detail, /no remote|pull request|GitHub CLI/);
     // Without a remote there is no pull request to merge. Local branches merges with Git (SA-866).
     const local = how.way === 'local-branches';
-    assert.equal(offered(ui).text, `The agents are added. Also have Claude Code ask before a ${local ? 'merge, ' : ''}release or publish?`);
+    assert.equal(offered(ui).text, `The agents are added. Also have Claude Code and Copilot CLI ask before a ${local ? 'merge, ' : ''}release or publish?`);
     assert.doesNotMatch(offered(ui).detail, /gh pr merge|\(\*|\* in front/);
     assert.deepEqual([/Bash\(git merge \*\) and PowerShell\(git merge \*\)/.test(offered(ui).detail), /git -C <folder> merge/.test(offered(ui).detail)], [local, local]);
     assert.match(offered(ui).detail, /gh release create/);
@@ -1247,7 +1354,7 @@ test('commands the user names (SA-866): asked for with ask first only, and their
   await addIn(repo, ui, vault);
   assert.deepEqual(steps(ui), ['folder', 'project', 'how work is done', 'changes outside the folder', 'commands to ask about', 'base branch', 'test command']);
   const { text, detail } = offered(ui);
-  assert.equal(text, 'The agents are added. Also have Claude Code ask before a merge, release, publish or command you named?');
+  assert.equal(text, 'The agents are added. Also have Claude Code and Copilot CLI ask before a merge, release, publish or command you named?');
   for (const part of [
     '• Bash(git merge *) and PowerShell(git merge *)\n• Bash(gh release create *)',
     '• Bash(*kubectl* apply *) and PowerShell(*kubectl* apply *)\n• Bash(*kubectl* apply) and PowerShell(*kubectl* apply)\n• Bash(*psql*) and PowerShell(*psql*)\n',
@@ -1259,7 +1366,7 @@ test('commands the user names (SA-866): asked for with ask first only, and their
   assert.doesNotMatch(detail, /guarantee/);
   const rules = [...['git merge', 'gh release create', 'npm publish'].flatMap((c) => [`Bash(${c} *)`, `PowerShell(${c} *)`]), ...namedRules('kubectl apply'), ...namedRules('psql')];
   assert.deepEqual(JSON.parse(fs.readFileSync(settingsFile(repo), 'utf8')), { permissions: { ask: rules } });
-  assert.match(told(ui), / Added 12 rules to .+settings\.json\. Start APP's/);
+  assert.match(told(ui), / Added 12 rules to \S+settings\.json\. Added the hook that has Copilot CLI ask: \S+sessionsai-ask-first\.json\. Start APP's/);
 
   // The agents are there, and say to ask first: another command can be named, and only its rules are new.
   const run = async (more) => {
@@ -1271,14 +1378,15 @@ test('commands the user names (SA-866): asked for with ask first only, and their
   await said(another, /so nothing was added/);
   assert.deepEqual(steps(another), ['folder', 'commands to ask about']);
   assert.match(offered(another).text, /^Nothing was added: the agents are there already\. .+ or command you named\?$/);
-  assert.doesNotMatch(offered(another).detail, /You named|no \* in front|git merge|may not have every way/, 'it tells of rules that are there already');
+  assert.ok(offered(another).detail.includes('\n• git merge, gh release create, npm publish, kubectl apply, psql, desk set\n'), offered(another).detail);
+  assert.doesNotMatch(offered(another).detail, /You named|no \* in front|\(git merge|may not have every way/, 'it tells of rules that are there already');
   rules.push(...namedRules('desk set'));
   assert.deepEqual(JSON.parse(fs.readFileSync(settingsFile(repo), 'utf8')), { permissions: { ask: rules } });
   const all = everything(repo);
   const there = await run({ commands: 'psql' });
   await said(there, /so nothing was added/);
   assert.equal(offered(there), undefined);
-  assert.match(told(there), / The repo's settings have the rules that ask before a merge, release, publish or command you named\.$/);
+  assert.match(told(there), / The repo's settings have the rules that ask before a merge, release, publish or command you named, and Copilot CLI has its hook for them\.$/);
   const left = await run({ commands: null });
   await settle(); // Leaving the box ends it, with no message.
   assert.equal(last(left).box, COMMANDS_BOX);
@@ -1302,7 +1410,7 @@ test('commands the user names, in a folder where no other rule fits, and in a se
   const dir = folder({ 'notes.md': 'v1' });
   const ui = { way: 'In the folder', commands: 'desk set', inputs: [''], rules: 'Add Rules' };
   await addIn(dir, ui, vault);
-  assert.equal(offered(ui).text, 'The agents are added. Also have Claude Code ask before a command you named?');
+  assert.equal(offered(ui).text, 'The agents are added. Also have Claude Code and Copilot CLI ask before a command you named?');
   assert.doesNotMatch(offered(ui).detail, /publish|\bgh\b|\brepo\b|sh -c|You named/);
   assert.deepEqual(JSON.parse(fs.readFileSync(settingsFile(dir), 'utf8')).permissions.ask, namedRules('desk set'));
 
@@ -1344,7 +1452,7 @@ test('a folder without Git gets agents for work in it: the other ways are refuse
   const npm = folder({ 'package.json': '{}' });
   const publishes = { way: 'In the folder', rules: 'Add Rules' };
   await addIn(npm, publishes, vault);
-  assert.equal(offered(publishes).text, 'The agents are added. Also have Claude Code ask before a publish?');
+  assert.equal(offered(publishes).text, 'The agents are added. Also have Claude Code and Copilot CLI ask before a publish?');
   assert.match(offered(publishes).detail, /The folder has no Git, so nobody else gets the rules/);
   assert.doesNotMatch(offered(publishes).detail, /\bgh\b|\brepo\b/);
   assert.deepEqual(JSON.parse(fs.readFileSync(settingsFile(npm), 'utf8')).permissions.ask, NPM_RULES.slice(4));

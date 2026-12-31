@@ -514,9 +514,9 @@ The permission button in the message box picks what Copilot may do, and whether 
 - **Assisted**: as **Ask me**, but a model checks each request first, and what it judges safe runs without a card. See [Assisted](#assisted) before you use it.
 - **Read only**: reading and searching files in the session's folder, nothing else.
 - **Allow edits** (as `--allow-tool=write`): file edits in the session's folder too, still no shell commands.
-- **Allow all tools** (as `--allow-all-tools`): shell commands too; paths stay limited to the session's folder.
+- **Allow all tools** (as `--allow-all-tools`): shell commands too; paths stay limited to the session's folder. If a hook asks for your yes, you get a card.
 
-Only **Ask me** and **Assisted** ask for your permission. In the other three, a tool call the mode does not allow is declined, with a note in the tab naming the mode that would let it run, and Copilot carries on without it. A change applies at once, to the next tool call, even while Copilot is replying. Permission cards that are waiting when you pick another mode are answered by that mode. When you pick **Ask me** or **Assisted**, they wait on for you.
+Only **Ask me** and **Assisted** ask for your permission by themselves. In the other three, a tool call the mode does not allow is declined, with a note in the tab naming the mode that would let it run, and Copilot carries on without it. A change applies at once, to the next tool call, even while Copilot is replying. Permission cards that are waiting when you pick another mode are answered by that mode. When you pick **Ask me** or **Assisted**, they wait on for you.
 
 [Copilot's own questions](#when-copilot-asks-you-a-question) aren't permissions, so they show a card in every mode.
 

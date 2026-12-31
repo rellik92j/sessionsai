@@ -6,7 +6,8 @@ import { listAgents } from './agents';
 import { lacksServer, parseCopilotAgent } from './copilotAgents';
 import { normalizePath } from './format';
 import { baseProblem, Blanks, checkRepo, HowWork, howWorkIn, keysNamed, list, Live, namedIn, Place, RepoDefaults, repoDefaults, RepoState, repoState, Role, ROLES, roleFiles, roleTexts, RoleWork, Way, waysFor, workByRole, writeRoles } from './vaultAgents';
-import { addRules, commandsProblem, namedRules, Refusal, RuleOffer, ruleOffer, rulesJson, typedCommands } from './vaultAgentRules';
+import { addRules, commandsProblem, InGit, namedRules, Refusal, RuleOffer, ruleOffer, rulesJson, typedCommands, Unsaved } from './vaultAgentRules';
+import { HookOffer, hookOffer, writeHook } from './vaultCopilotHook';
 import { aboutFolder, agentsFor, fileNames as roleFileNames, FolderRow, FolderUses, VaultProject } from './vaultFolderUse';
 import type { AgentVaultHost } from './vaultHost';
 import { AGENT_VAULT_SERVER, FolderProbe, GIVE_TO_SESSIONS_SETTING, VAULT_FOLDER_SETTING } from './vaultServer';
@@ -28,6 +29,12 @@ const TAILOR = 'Tailor with Claude…';
 const WORKER: Role = 'worker';
 const ADD_RULES = 'Add Rules';
 const COPY_RULES = 'Copy Rules';
+const ADD_BOTH = 'Add for Both';
+const ONLY_CLAUDE = 'Only Claude Code';
+const ADD_HOOK = 'Add Hook';
+const COPY_HOOK = 'Copy Hook';
+/** In place of VS Code's own Cancel, which could read as undoing the agents. */
+const NOT_NOW: vscode.MessageItem = { title: 'Not Now', isCloseAffordance: true };
 /** What the rules of `offer` ask before: only what can be done from `place`. */
 function askedBefore({ merges, publishes, named }: RuleOffer, { git }: Pick<Place, 'git'>): string {
   const words = [...(merges ? ['merge'] : []), ...(git === 'none' ? [] : ['release']), ...(git === 'none' && !publishes ? [] : ['publish']), ...(named.length ? ['command you named'] : [])];
@@ -186,9 +193,37 @@ export function confirmation(o: {
   ].join('\n');
 }
 
-/** Everything the user should know before Add Rules, in words. */
-export function ruleConfirmation(offer: RuleOffer, place: Pick<Place, 'git' | 'remote'>): string {
-  const { git, missing } = offer;
+/** What Git does with a file of the offer: `what` is in it, and `kept` is said of a file that stays on this computer. */
+function gitMeans(git: InGit, what: string, kept = ''): string {
+  return git.kind === 'tracked'
+    ? `Git tracks this file. Once you commit the change, everyone who has the repo gets the ${what}.`
+    : git.kind === 'untracked'
+      ? `Git will show it as a new file. If you commit it, everyone who has the repo gets the ${what}.`
+      : git.kind === 'ignored'
+        ? `Git ignores this file${git.rule ? ` (${git.rule})` : ''}, so the ${what} stay${what.endsWith('s') ? '' : 's'} on this computer.${kept}`
+        : `The folder has no Git, so nobody else gets the ${what} from it.`;
+}
+
+/** Everything the user should know before the hook for Copilot CLI is added, in words (SA-888). */
+export function hookConfirmation({ file, isNew, commands, git }: HookOffer): string {
+  const shared = git.kind === 'tracked' || git.kind === 'untracked';
+  return [
+    "GitHub Copilot CLI doesn't follow Claude Code's rules, so it would get a hook: a small script that it runs before each shell command. It would go in",
+    `${file} (${isNew ? 'new file' : 'SessionsAI wrote it, and writes it again'})`,
+    '',
+    `• ${[...commands.own, ...commands.named].join(', ')}`,
+    '',
+    "Copilot CLI then asks before it runs one of these, also with options between the words, when all tools are allowed, and in your own sessions. Where it can't ask, it refuses. On Windows, the hook takes about 0.4 seconds before each shell command.",
+    '',
+    `${gitMeans(git, 'hook', " A worktree you start Copilot CLI in doesn't have it.")}${shared ? " So does Copilot's cloud agent on GitHub, which then refuses these commands." : ''}`,
+    '',
+    `It asks nothing in a folder you haven't trusted in Copilot CLI${git.kind === 'none' ? '' : ', nor in a worktree without the file'}. In Copilot CLI's Assisted mode in a terminal, a model may answer yes for you. A script file${git.kind === 'none' ? '' : ', gh api'} or npm run gets past it.`,
+  ].join('\n');
+}
+
+/** Everything the user should know before Add Rules, in words. `hook`: whether Copilot CLI's hook is offered next to them, or there already. */
+export function ruleConfirmation(offer: RuleOffer, place: Pick<Place, 'git' | 'remote'>, hook?: 'offered' | 'there'): string {
+  const { missing } = offer;
   // One line a command, naming both of its rules, or the one that is missing.
   const lines = new Map<string, string[]>();
   for (const rule of missing) {
@@ -207,14 +242,6 @@ export function ruleConfirmation(offer: RuleOffer, place: Pick<Place, 'git' | 'r
     ...(anywhere ? ["No rule sees what a command doesn't say: a change made by a script file, by npm run or by another program."] : []),
     ...(starts && offer.publishes ? [`The list may not have every way this ${where} publishes.`] : []),
   ];
-  const inGit =
-    git.kind === 'tracked'
-      ? 'Git tracks this file. Once you commit the change, everyone who has the repo gets the rules.'
-      : git.kind === 'untracked'
-        ? 'Git will show it as a new file. If you commit it, everyone who has the repo gets the rules.'
-        : git.kind === 'ignored'
-          ? `Git ignores this file${git.rule ? ` (${git.rule})` : ''}, so the rules stay on this computer.`
-          : 'The folder has no Git, so nobody else gets the rules from it.';
   return [
     'The agents are told to leave these to you, but nothing enforces that. These rules would go under permissions.ask in',
     `${offer.file} (${offer.isNew ? 'new file' : 'only these lines are added'})`,
@@ -222,7 +249,7 @@ export function ruleConfirmation(offer: RuleOffer, place: Pick<Place, 'git' | 'r
     ...[...lines.values()].map((rules) => `• ${rules.join(' and ')}`),
     '',
     ...(offer.publishes || noGit ? [] : ["Nothing at the repo's root says how it publishes, so there is no rule for that.", '']),
-    `Claude Code then asks before it runs a command that ${anywhere ? 'one of these matches' : 'starts like one of these'} in this ${where}, in every permission mode and in your own sessions too. Where it can't ask, it refuses. GitHub Copilot CLI doesn't follow these rules.`,
+    `Claude Code then asks before it runs a command that ${anywhere ? 'one of these matches' : 'starts like one of these'} in this ${where}, in every permission mode and in your own sessions too. Where it can't ask, it refuses.${hook === 'offered' ? '' : ` GitHub Copilot CLI doesn't follow these rules${hook ? ', but has its hook for them already' : ''}.`}`,
     '',
     ...(anywhere
       ? [
@@ -232,7 +259,7 @@ export function ruleConfirmation(offer: RuleOffer, place: Pick<Place, 'git' | 'r
           '',
         ]
       : []),
-    inGit,
+    gitMeans(offer.git, 'rules'),
     '',
     gaps.join(' '),
   ].join('\n');
@@ -614,50 +641,105 @@ export class AgentAdder {
   }
 
   /**
-   * Offers the rules that have Claude Code ask before a merge, release or publish (SA-600), and before the commands the
-   * user named (SA-866), if the repo's settings don't have them all. `before` is what became of the agents, which the box
-   * says first. What came of it, for the command's last message: '' after Not Now or where no rule fits, and when they are
-   * all there, unless `sayThere`. Never fails: the agents are there by now.
+   * Offers what asks before a merge, release or publish (SA-600), and before the commands the user named (SA-866): Claude
+   * Code's rules in the repo's settings, and Copilot CLI's hook in a file of its own (SA-888), each only if it isn't all
+   * there. One box asks for both, and lets the user leave out the hook. `before` is what became of the agents, which the box
+   * says first. What came of it, for the command's last message: '' after Not Now or where nothing fits, and when it is all
+   * there, unless `sayThere`. Never fails: the agents are there by now.
    */
   private async offerRules(place: Place, vault: string, what: { way?: Way; named: string[] }, before: string, sayThere = false): Promise<string> {
     let RULES = 'The rules that ask first';
     try {
       const unsaved = (file: string) => vscode.workspace.textDocuments.some((d) => d.isDirty && d.uri.scheme === 'file' && normalizePath(d.uri.fsPath) === normalizePath(file));
       const offer = await ruleOffer(place, unsaved, what);
-      const { file, missing } = offer;
+      const hook = await hookOffer(place, offer, unsaved);
       const asks = askedBefore(offer, place);
       RULES = `The rules that ask before ${asks}`;
-      if (!missing.length) {
-        return offer.wanted && sayThere ? ` The ${place.git === 'none' ? 'folder' : 'repo'}'s settings have the rules that ask before ${asks}.` : '';
+      const rules = offer.missing.length > 0;
+      const addsHook = !!hook && !hook.there && !hook.refused;
+      if (!rules && (!hook || hook.there)) {
+        return offer.wanted && sayThere ? ` The ${place.git === 'none' ? 'folder' : 'repo'}'s settings have the rules that ask before ${asks}, and Copilot CLI has its hook for them.` : '';
       }
-      if (offer.refused) {
-        return await this.rulesByHand(offer, offer.refused, before, RULES);
+      let said = '';
+      let withHook = false;
+      if (rules && offer.refused) {
+        said = await this.rulesByHand(offer, offer.refused, before, RULES);
+      } else if (rules) {
+        const both = addsHook ? `\n\n${hookConfirmation(hook)}` : '';
+        const answer = await vscode.window.showInformationMessage(
+          `${before} Also have Claude Code ${both ? 'and Copilot CLI ' : ''}ask before ${asks}?`,
+          { modal: true, detail: `${ruleConfirmation(offer, place, both ? 'offered' : hook?.there ? 'there' : undefined)}${both}` },
+          ...(both ? [{ title: ADD_BOTH }, { title: ONLY_CLAUDE }] : [{ title: ADD_RULES }]),
+          NOT_NOW,
+        );
+        if (!answer || answer.title === NOT_NOW.title) {
+          return '';
+        }
+        await this.stillThere(place, vault);
+        withHook = answer.title === ADD_BOTH;
+        said = await this.addRules(offer, unsaved, before, RULES);
+        if (both && !withHook) {
+          return said;
+        }
       }
-      const answer = await vscode.window.showInformationMessage(
-        `${before} Also have Claude Code ask before ${asks}?`,
-        { modal: true, detail: ruleConfirmation(offer, place) },
-        { title: ADD_RULES },
-        // In place of VS Code's own Cancel, which could read as undoing the agents.
-        { title: 'Not Now', isCloseAffordance: true },
-      );
-      if (answer?.title !== ADD_RULES) {
-        return '';
+      if (addsHook && !withHook) {
+        // On its own: the rules are there, or can't be added.
+        const answer = await vscode.window.showInformationMessage(`${before} Also have Copilot CLI ask before ${asks}?`, { modal: true, detail: hookConfirmation(hook) }, { title: ADD_HOOK }, NOT_NOW);
+        if (answer?.title !== ADD_HOOK) {
+          return said;
+        }
+        await this.stillThere(place, vault);
       }
-      // The box can stay open for as long as the user likes.
-      if (!samePlace(await this.check(place.repo, vault), place)) {
-        throw new Error('The folder changed in the meantime.');
+      RULES = 'The hook for Copilot CLI';
+      try {
+        return said + (hook && !hook.there ? await this.addHook(place, hook, unsaved, before) : '');
+      } catch (err) {
+        // What came of the rules is said all the same.
+        return said + this.notAdded(RULES, err);
       }
-      const done = await addRules(file, missing, unsaved);
-      if ('why' in done) {
-        return await this.rulesByHand(offer, done, before, RULES);
-      }
-      const n = done.added.length;
-      this.deps.log(`Add agents: ${file}: added ${done.added.join(', ') || 'no rules, they were there by then'}`);
-      return n ? ` Added ${n} rule${n > 1 ? 's' : ''} to ${file}.` : ` ${RULES} were in ${file} by then.`;
     } catch (err) {
-      this.deps.log(`Add agents: the rules: ${message(err)}`);
-      return ` ${RULES} were not added: ${message(err).replace(/\.$/, '')}.`;
+      return this.notAdded(RULES, err);
     }
+  }
+
+  private notAdded(what: string, err: unknown): string {
+    this.deps.log(`Add agents: ${what}: ${message(err)}`);
+    return ` ${what} ${what.startsWith('The rules') ? 'were' : 'was'} not added: ${message(err).replace(/\.$/, '')}.`;
+  }
+
+  /** Throws when `place` is another folder by now: a box can stay open for as long as the user likes. */
+  private async stillThere(place: Place, vault: string): Promise<void> {
+    if (!samePlace(await this.check(place.repo, vault), place)) {
+      throw new Error('The folder changed in the meantime.');
+    }
+  }
+
+  private async addRules(offer: RuleOffer, unsaved: Unsaved, before: string, RULES: string): Promise<string> {
+    const { file, missing } = offer;
+    const done = await addRules(file, missing, unsaved);
+    if ('why' in done) {
+      return this.rulesByHand(offer, done, before, RULES);
+    }
+    const n = done.added.length;
+    this.deps.log(`Add agents: ${file}: added ${done.added.join(', ') || 'no rules, they were there by then'}`);
+    return n ? ` Added ${n} rule${n > 1 ? 's' : ''} to ${file}.` : ` ${RULES} were in ${file} by then.`;
+  }
+
+  /** Writes the hook, or says why its file is left as it is, and gives the text. */
+  private async addHook({ repo }: Place, offer: HookOffer, unsaved: Unsaved, before: string): Promise<string> {
+    const { file } = offer;
+    const refusal = offer.refused ?? (await writeHook(repo, offer, unsaved));
+    if (!refusal) {
+      this.deps.log(`Add agents: wrote ${file}`);
+      return ` Added the hook that has Copilot CLI ask: ${file}.`;
+    }
+    this.deps.log(`Add agents: ${file} ${refusal.why}, so no hook was added`);
+    const commands = [...offer.commands.own, ...offer.commands.named].join(', ');
+    const detail = [`${file} ${refusal.why}. It was left as it is.`, `To have GitHub Copilot CLI ask before ${commands}, make a file of the hook yourself, in ${path.dirname(file)}. Any name that ends in .json will do.`].join('\n\n');
+    if ((await vscode.window.showWarningMessage(`${before} The hook that has Copilot CLI ask can't be added.`, { modal: true, detail }, COPY_HOOK)) === COPY_HOOK) {
+      await vscode.env.clipboard.writeText(offer.text);
+    }
+    return ' The hook for Copilot CLI was not added.';
   }
 
   /** Says why the settings file is left as it is, and gives the rules to paste. */
@@ -818,7 +900,7 @@ async function askCommands(): Promise<string[] | undefined> {
   const typed = await vscode.window.showInputBox({
     title: `${TITLE}: commands to ask about`,
     prompt:
-      'Which commands change something outside this folder? Claude Code can then ask before each. Name the part that makes the change too: psql alone asks before every read as well. ' +
+      'Which commands change something outside this folder? Claude Code and Copilot CLI can then ask before each. Name the part that makes the change too: psql alone asks before every read as well. ' +
       'Put no server name or password here, since others may get the file. Leave it empty for none.',
     placeHolder: 'kubectl apply, psql',
     ignoreFocusOut: true,

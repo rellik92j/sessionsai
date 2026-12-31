@@ -3368,9 +3368,9 @@ export class CopilotChat implements SessionChat {
   /**
    * Answers a permission request by the mode the chat is in now (permissionAnswer). In Ask me the user answers it, on a
    * card (SA-390), unless "Allow for this session" covers it. So it is in Assisted, unless Copilot CLI says that its
-   * judge's yes may be used (judgeAllows), which it never may for a hook's question. Nobody is there to answer once the
-   * chat has ended, so it is declined then. One that arrives while the turn is being stopped is rejected with it, in
-   * every mode.
+   * judge's yes may be used (judgeAllows), which it never may for a hook's question. That one gets a card in Allow all
+   * tools too (SA-888). Nobody is there to answer once the chat has ended, so it is declined then. One that arrives while
+   * the turn is being stopped is rejected with it, in every mode.
    */
   private answerPermission(sessionId: string | undefined, data: Record<string, unknown> | undefined, subagent: boolean): void {
     const requestId = str(data?.requestId);

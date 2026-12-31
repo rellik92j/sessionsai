@@ -119,9 +119,13 @@ test('each mode that does not ask answers as its per-message flags allowed, insi
   assert.deepEqual(['read', 'edits', 'all'].map((m) => ask(m, shell)), [no, no, yes]);
   assert.equal(ask('all', shellOut), no);
   assert.deepEqual(['read', 'edits', 'all'].map((m) => ask(m, { kind: 'mcp' })), [no, no, yes]);
-  for (const kind of ['url', 'hook', 'extension-launch', 'something-new', undefined]) {
+  for (const kind of ['url', 'extension-launch', 'something-new', undefined]) {
     assert.equal(ask('all', { kind }), no, String(kind));
   }
+  // A hook that asks wants a person: Allow all tools has a card for it (SA-888), and the two that allow less decline it.
+  const hook = { kind: 'hook', toolName: 'bash' };
+  assert.deepEqual(['read', 'edits'].map((m) => ask(m, hook)), [no, no]);
+  for (const req of [hook, { ...hook, managedApprovalRequired: true }]) assert.equal(permissionAnswer('all', req, inFolder), 'ask');
   assert.equal(ask('all', { ...read, managedApprovalRequired: true }), no);
   // One write can change several files: one of them outside the folder is enough to decline it.
   const twoFiles = { ...write, fileEdits: [{ after: { path: 'out.txt', content: 'a' } }, { after: { path: path.resolve('/elsewhere/b.txt'), content: 'b' } }] };
@@ -1822,6 +1826,38 @@ test('Stop, End chat and Copilot CLI exiting each close a waiting card, answerin
   assert.match(cards(died.chat)[0].why, /exited/);
   assert.equal(died.chat.status.awaiting, undefined);
   assert.equal(died.chat.answer('w', true), false);
+});
+
+test("Allow all tools: a hook's question is a card, answered in the hook's words, and declined when the chat stops, ends or gets a mode that allows less (SA-888)", async () => {
+  const hook = (toolCallId) => ({ kind: 'hook', toolCallId, toolName: 'bash', toolArgs: { command: 'git merge side' }, hookMessage: 'This folder asks before a merge.' });
+  const waits = async () => {
+    const made = await asking({ mode: 'all' });
+    made.child.event(request('sh', echo('c0')));
+    made.child.event(request('h', hook('c1')));
+    await settle();
+    assert.deepEqual([waiting(made.chat), answersOf(made.child)], [['h'], [['sh', { kind: 'approve-once' }]]]);
+    return made;
+  };
+  for (const [what, act, result] of [
+    ['Allow', (chat) => chat.answer('h', true), { kind: 'approved' }],
+    ['Deny', (chat) => chat.answer('h', false), { kind: 'denied-interactively-by-user', feedback: COPILOT_DENY_FEEDBACK }],
+    ['Stop', (chat) => chat.interrupt(), { kind: 'denied-interactively-by-user' }],
+    ['End chat', (chat) => void chat.end(), { kind: 'denied-interactively-by-user', feedback: ENDED_DENY_MESSAGE }],
+    ['Allow edits', (chat) => chat.setMode('edits'), { kind: 'user-not-available' }],
+  ]) {
+    const { chat, child } = await waits();
+    act(chat);
+    await settle();
+    assert.deepEqual([waiting(chat), answersOf(child).slice(1)], [[], [['h', result]]], what);
+  }
+  const { chat, child } = await waits();
+  for (const mode of ['ask', 'all']) chat.setMode(mode);
+  await settle();
+  assert.deepEqual([waiting(chat), answersOf(child).length], [['h'], 1], 'it waits on in a mode that asks too');
+  chat.end();
+  child.event(request('late', hook('c2')));
+  await settle();
+  assert.deepEqual(answersOf(child).at(-1), ['late', { kind: 'user-not-available' }], 'nobody is left to ask');
 });
 
 test('a request settled some other way than on its card closes the card; one a hook has settled gets none', async () => {

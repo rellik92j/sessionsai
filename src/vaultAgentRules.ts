@@ -314,7 +314,7 @@ export function withRules(text: string, rules: readonly string[]): { text: strin
 export type Unsaved = (file: string) => boolean;
 
 /** The text of `file`; undefined when it isn't there. Or why it can't be changed. */
-async function read(file: string, unsaved: Unsaved): Promise<{ text?: string } | Refusal> {
+export async function readOwn(file: string, unsaved: Unsaved): Promise<{ text?: string } | Refusal> {
   const stat = await fs.lstat(file).catch((err: NodeJS.ErrnoException) => {
     if (err.code === 'ENOENT') {
       return undefined;
@@ -350,19 +350,20 @@ async function read(file: string, unsaved: Unsaved): Promise<{ text?: string } |
   }
 }
 
-/** What Git does with the settings file, for the offer. `rule` is where the one that ignores it is. */
+/** What Git does with a file of the offer. `rule` is where the one that ignores it is. */
 export interface InGit {
   kind: 'tracked' | 'untracked' | 'ignored' | 'none';
   rule?: string;
 }
 
-async function inGit(repo: string): Promise<InGit> {
+/** The same for `file`, relative to `repo` and with `/`. */
+export async function inGit(repo: string, file: string): Promise<InGit> {
   // First: a rule that matches a tracked file does nothing.
-  if ((await git(['ls-files', '--', SETTINGS], repo)).trim()) {
+  if ((await git(['ls-files', '--', file], repo)).trim()) {
     return { kind: 'tracked' };
   }
-  const { names, rule } = await ignoredPaths([SETTINGS], repo);
-  return names.has(SETTINGS) ? { kind: 'ignored', ...(rule ? { rule } : {}) } : { kind: 'untracked' };
+  const { names, rule } = await ignoredPaths([file], repo);
+  return names.has(file) ? { kind: 'ignored', ...(rule ? { rule } : {}) } : { kind: 'untracked' };
 }
 
 /** What there is to offer. `missing` are the rules in neither of the repo's two settings files; none: there is nothing to add. */
@@ -377,6 +378,8 @@ export interface RuleOffer {
   publishes: boolean;
   /** Whether a rule for a merge is among those that fit. */
   merges: boolean;
+  /** The commands that fit this place, there already or not. */
+  own: readonly string[];
   /** The commands the user named, as `typedCommands` gives them. */
   named: readonly string[];
   git: InGit;
@@ -394,14 +397,15 @@ export async function ruleOffer(place: Pick<Place, 'repo' | 'git' | 'remote'>, u
   const shared = parsed(await textOf(file));
   // With Local branches the orchestrator merges with Git itself.
   const merge = way === 'local-branches' ? ['git merge'] : [];
+  const own = [...merge, ...githubCommands(place), ...publish];
   // Each once: `/delete` and `//delete`, both named, have two rules in common.
-  const wanted = [...new Set([...[...merge, ...githubCommands(place), ...publish].flatMap(rulesFor), ...named.flatMap(namedRules)])];
+  const wanted = [...new Set([...own.flatMap(rulesFor), ...named.flatMap(namedRules)])];
   const missing = missingFrom(shared, missingFrom(local, wanted));
-  const offer: RuleOffer = { file, wanted: wanted.length, isNew: !taken(file), missing, publishes: publish.length > 0, merges: merge.length > 0 || place.remote, named, git: place.git === 'none' ? { kind: 'none' } : await inGit(repo) };
+  const offer: RuleOffer = { file, wanted: wanted.length, isNew: !taken(file), missing, publishes: publish.length > 0, merges: merge.length > 0 || place.remote, own, named, git: place.git === 'none' ? { kind: 'none' } : await inGit(repo, SETTINGS) };
   if (!missing.length) {
     return offer;
   }
-  const found = await read(file, unsaved);
+  const found = await readOwn(file, unsaved);
   const edit = 'why' in found ? found : found.text === undefined ? undefined : withRules(found.text, missing);
   return edit && 'why' in edit ? { ...offer, refused: edit } : offer;
 }
@@ -412,7 +416,7 @@ export async function ruleOffer(place: Pick<Place, 'repo' | 'git' | 'remote'>, u
  * milliseconds between the read and the rename is lost: Claude Code takes no lock on this file that could be waited for.
  */
 export async function addRules(file: string, rules: readonly string[], unsaved: Unsaved): Promise<{ added: string[] } | Refusal> {
-  const found = await read(file, unsaved);
+  const found = await readOwn(file, unsaved);
   if ('why' in found) {
     return found;
   }
@@ -424,11 +428,16 @@ export async function addRules(file: string, rules: readonly string[], unsaved: 
   if ('why' in edit) {
     return edit;
   }
+  return (await writeWhole(file, edit.text, found.text !== undefined)) ?? { added };
+}
+
+/** Writes `text` to `file`, beside it first and then renamed over it. `there`: the file is there, and its mode stays. Or why it couldn't be. */
+export async function writeWhole(file: string, text: string, there: boolean): Promise<Refusal | undefined> {
   const tmp = `${file}.sessionsai-${process.pid}-${Date.now()}.tmp`;
   try {
     await fs.mkdir(path.dirname(file), { recursive: true });
-    await fs.writeFile(tmp, edit.text, { encoding: 'utf8', flag: 'wx' });
-    if (found.text !== undefined && process.platform !== 'win32') {
+    await fs.writeFile(tmp, text, { encoding: 'utf8', flag: 'wx' });
+    if (there && process.platform !== 'win32') {
       // The new file would otherwise get the default mode, not the one the user gave the old one.
       await fs.chmod(tmp, (await fs.stat(file)).mode & 0o7777);
     }
@@ -437,5 +446,5 @@ export async function addRules(file: string, rules: readonly string[], unsaved: 
     const stuck = await fs.rm(tmp, { force: true }).then(() => '', (e) => `, and ${tmp} is still there: ${message(e)}`);
     return { why: `could not be written: ${message(err)}${stuck}` };
   }
-  return { added };
+  return undefined;
 }

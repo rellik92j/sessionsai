@@ -35,6 +35,7 @@
 //                  with both whole texts as Copilot CLI sends them; the file changes when it is approved; then the
 //                  slow reply
 //   "run a command"  --headless only (SA-390): asks to run COMMAND (nothing is run); then the slow reply
+//   "ask by a hook"  --headless only (SA-888): as "run a command", with a hook's question in place of the tool's
 //   "leave the sandbox"  --headless only (SA-743): asks to run COMMAND detached (nothing is run), which with the session's
 //                  sandbox on is a request to leave it; then the slow reply
 //   "ask me"       --headless only (SA-746): asks FORM with ask_user, in the form version; then the slow reply. A session
@@ -74,6 +75,8 @@ const HELD_LINES = 2;
 /** How long a held reply waits for its release before it goes on anyway, so a failed scenario leaves nothing held. */
 const RELEASE_MAX_MS = 90_000;
 const MODEL = 'copilot-stand-in';
+/** What the hook of the "ask by a hook" script says. */
+const HOOK_SAYS = 'This folder asks before a <merge>.';
 /** What the "run a command" script asks to run. */
 const COMMAND = 'echo "stand-in <command>" --the-end';
 /** What the "start a build" and "start a server" scripts say they run. */
@@ -782,6 +785,8 @@ async function runtimeMain() {
     event('assistant.message', { messageId: randomUUID(), model: MODEL, content: '', toolRequests: [{ toolCallId, name, arguments: args, type: typeof args === 'string' ? 'custom' : 'function' }], interactionId, turnId: '0' });
     event('tool.execution_start', { toolCallId, toolName: name, arguments: args, turnId: '0' });
     const answer = permissions.asks() ? await ask(kind, { toolCallId, ...request }) : { kind: 'approve-once' };
+    // A hook's question is answered in words of its own, and in no others.
+    if (kind === 'hook') answer.kind = { approved: 'approve-once', 'denied-interactively-by-user': 'reject', 'user-not-available': 'user-not-available' }[answer.kind] ?? `not for a hook: ${answer.kind}`;
     const allowed = answer.kind === 'approve-once';
     const complete = (rest) => event('tool.execution_complete', { toolCallId, ...rest });
     if (allowed) {
@@ -958,6 +963,12 @@ async function runtimeMain() {
     if (/\brun a command\b/i.test(prompt)) {
       const request = { fullCommandText: COMMAND, intention: 'Print a line', commands: [{ identifier: 'echo', readOnly: true }], possiblePaths: [], possibleUrls: [], hasWriteFileRedirection: false, canOfferSessionApproval: true };
       if (!(await askedCall(interactionId, 'powershell', { command: COMMAND, description: 'Print a line' }, 'shell', request, () => 'stand-in <command> --the-end'))) {
+        return;
+      }
+    }
+    if (/\bask by a hook\b/i.test(prompt)) {
+      const args = { command: COMMAND, description: 'Print a line' };
+      if (!(await askedCall(interactionId, 'powershell', args, 'hook', { toolName: 'powershell', toolArgs: args, hookMessage: HOOK_SAYS }, () => 'stand-in <command> --the-end'))) {
         return;
       }
     }

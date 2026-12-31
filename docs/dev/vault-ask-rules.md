@@ -313,5 +313,8 @@ an MCP server with the same access. The firm protection is a login that can only
 - H in a real session. It was run on what the sessions with C had written.
 - How often an agent writes a command in a way that is missed. Seven sessions show what can happen, not how often.
 
+GitHub Copilot CLI has no such rules and gets a hook (SA-888): see
+[copilot-chat.md](copilot-chat.md#the-hook-that-asks-sa-888).
+
 GitHub Copilot CLI 1.0.129 named ways of writing the command that were missing from the first list, went through the real
 sessions' commands first, and drafted this page. The counts are the script's.
