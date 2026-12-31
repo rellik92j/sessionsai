@@ -2532,6 +2532,27 @@ test('Stop gives back a message whose record has come when the runtime takes it 
   assert.ok(!chat.live.pieces.some((p) => p.kind === 'user' && p.text === 'two'), 'its bubble is gone');
 });
 
+test('a message the runtime gave back is in the box also when Copilot CLI goes before the turn has ended', async () => {
+  for (const [what, tasks, go] of [
+    ['it exits', [], (child) => child.emit('exit', 1, null)],
+    ['it is killed, with no answer to the abort', [], (_child, fire) => fire(ABORT_WAIT_MS)],
+    ['it exits while an attached command is being ended', undefined, (child) => child.emit('exit', 1, null)],
+  ]) {
+    const { chat, child, calls, fire } = await answered(tasks, { killTrees: () => new Promise(() => undefined) }, { 'session.abort': 'hang' });
+    chat.send('two');
+    await settle();
+    chat.interrupt();
+    child.event(userRecord('u2', 'two'));
+    await settle();
+    assert.ok(chat.status.busy, what);
+    go(child, fire);
+    await settle();
+    assert.deepEqual(calls.unsent, ['two'], what);
+    assert.ok(!chat.status.busy, what);
+    assert.ok(!chat.live.pieces.some((p) => p.kind === 'user' && p.text === 'two'), `${what}: its bubble is gone`);
+  }
+});
+
 test('Stop on a turn whose message never got to run ends with the abort’s answer, since no idle follows with nothing to abort', async () => {
   const { chat, child, calls, fire } = await answered([]);
   chat.send('two');
@@ -2581,9 +2602,9 @@ test('no word on where the message is: the tab says that it may have been sent, 
  * Copilot CLI as seen with 1.0.123 and 1.0.129, one step at a time: a turn of its own still runs as 'two' goes out. It
  * handles what the chat asks in the order it was asked. A message leaves its queue some time before its record, and can be
  * taken back until the model answers. `withdrawal`: taking one back is `refused`, or `never` answered. `fails`: the earlier
- * turn ends with an error.
+ * turn ends with an error. `lateIdle`: the idle of a turn that taking its message back ended comes after the answer.
  */
-async function steppedRuntime({ attached, withdrawal, fails }) {
+async function steppedRuntime({ attached, withdrawal, fails, lateIdle }) {
   const asked = [];
   let killed;
   const later = (method) => (_p, _c, id) => (asked.push({ method, id }), 'hang');
@@ -2606,7 +2627,8 @@ async function steppedRuntime({ attached, withdrawal, fails }) {
         st.log = 0;
         st.message = 'gone';
       }
-      if (interrupted) idle(true);
+      if (interrupted && lateIdle) st.idleDue = true;
+      else if (interrupted) idle(true);
       return { removed, interrupted };
     },
     abort: () => {
@@ -2634,16 +2656,20 @@ async function steppedRuntime({ attached, withdrawal, fails }) {
     record: [() => st.message === 'started', () => ((st.message = 'recorded'), st.log++, child.event(userRecord('u2', 'two')))],
     reply: [() => st.message === 'recorded', () => ((st.message = 'answered'), child.event(said('a2', 'Two.')))],
     end: [() => st.message === 'answered', () => ((st.message = 'gone'), idle(false))],
+    'late idle': [() => st.idleDue, () => ((st.idleDue = false), idle(true))],
     'command ended': [() => !!killed, () => (killed(), (killed = undefined))],
     'not taken in time': [() => !st.waited && chat.status.busy, () => ((st.waited = true), fire(TAKEN_WAIT_MS))],
     'no answer in time': [() => !st.limited && chat.status.busy && child.methods().includes(WITHDRAW), () => ((st.limited = true), fire(WITHDRAW_WAIT_MS))],
   };
-  return { ...made, st, enabled: () => Object.keys(steps).filter((k) => steps[k][0]()), step: async (name) => (steps[name][1](), await settle(6)) };
+  const exit = () => ((st.exited = true), child.emit('exit', 1, null));
+  return { ...made, st, enabled: () => (st.exited ? [] : Object.keys(steps).filter((k) => steps[k][0]())), step: async (name) => ((name === 'exit' ? exit : steps[name][1])(), await settle(6)) };
 }
 
-test('every order of accepted, taken, Stop and the end of a turn: the message is sent once or back in the box, never both or neither', async () => {
-  for (const options of [{}, { attached: true }, { fails: true }, { withdrawal: 'refused' }, { withdrawal: 'never' }]) {
+test('every order of accepted, taken, Stop, the end of a turn and Copilot CLI exiting: the message is sent once or back in the box, never both or neither', async () => {
+  for (const options of [{}, { attached: true }, { fails: true }, { lateIdle: true }, { lateIdle: true, attached: true }, { withdrawal: 'refused' }, { withdrawal: 'never' }]) {
     // An order is the steps chosen so far; from there on the first that can come is taken, and each other one is an order too.
+    // So is an exit, which ends it, up to two steps later: Stop at the last chosen step has its message given back by then.
+    const depth = Number(process.env.DEPTH ?? 5);
     const orders = [[]];
     let ran = 0;
     while (orders.length) {
@@ -2652,8 +2678,11 @@ test('every order of accepted, taken, Stop and the end of a turn: the message is
       const done = [];
       for (let names = r.enabled(); names.length; names = r.enabled()) {
         const at = done.length;
-        if (at >= order.length && at < Number(process.env.DEPTH ?? 5)) {
+        if (at >= order.length && at < depth) {
           orders.push(...names.slice(1).map((n) => [...done, n]));
+        }
+        if (at >= order.length && at < depth + 2) {
+          orders.push([...done, 'exit']);
         }
         done.push(order[at] ?? names[0]);
         await r.step(done[at]);

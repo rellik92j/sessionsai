@@ -3382,6 +3382,11 @@ export class CopilotChat implements SessionChat {
       this.live.notice(endedWithStopText(taken), 'info');
     }
     if (this.busy) {
+      if (this.recall === 'back') {
+        // Out of the session already, with the turn's end still to come: not sent, as in messageBack.
+        this.live.giveBack(this.rtRecordId);
+        this.taken = false;
+      }
       this.finishRuntimeTurn(!stopped, stopped);
     } else {
       this.opts.onChange();

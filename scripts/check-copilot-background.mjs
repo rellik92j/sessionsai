@@ -205,13 +205,13 @@ await run('messages and Stop', 'all', async (w) => {
   await until('the list', () => w.names() === 'node sleep.js 100 two', 5000);
   const again = await w.start(100, 'three');
   const sends = w.st.sends;
-  w.chat.send('never taken');
+  w.chat.send('SLOW never taken');
   await until('the send', () => w.st.sends > sends);
   w.chat.interrupt();
   await gone('Stop as the message goes out, the attached command', again);
   await until('that turn to end', () => !w.chat.status.busy, 5000);
   // Copilot CLI can have taken it before Stop.
-  check('the message is back in the box or in the log, once', w.st.unsent.length + w.log().split('"content":"never taken"').length - 1, 1);
+  check('the message is back in the box or in the log, once', w.st.unsent.length + w.log().split('"content":"SLOW never taken"').length - 1, 1);
   const runtime = w.st.child;
   const ended = w.chat.end();
   await gone('End chat, the detached command', detached);
