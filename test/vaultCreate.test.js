@@ -303,7 +303,7 @@ test('the PROTOCOL.md text matches the bundled server: its tools, their argument
     }
     const known = new Set([...Object.values(args).flat(), ...STATUSES, ...ITEM_TYPES, ...LINK_TYPES]);
     const reply = ['ready', 'commentsAfterHandoff', 'match'];
-    const words = ['agent-vault', 'vault_', 'me', 'user', 'orchestrator', 'umbrella', 'branch', 'PR #12', 'HANDOFF', 'Done when:', '<role>@<branch>', 'worker@search-finds-closed-items', 'claude@<branch>', 'claude'];
+    const words = ['agent-vault', 'vault_', 'me', 'user', 'orchestrator', 'umbrella', 'branch', 'PR #12', 'HANDOFF', 'Done when:', '<role>@<branch>', '<role>@<item key>', 'worker@search-finds-closed-items', 'worker@ops-12', 'claude@<branch>', 'claude@<item key>', 'claude'];
     for (const c of code) {
       const name = /^(\w+): /.exec(c)?.[1] ?? c;
       assert.ok(tools.has(c) || known.has(name) || reply.includes(name) || words.includes(c), `the text has \`${c}\`, which this test doesn't know`);

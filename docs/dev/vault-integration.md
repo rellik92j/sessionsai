@@ -515,7 +515,8 @@ be a second copy of the server for one of the two tools. **SessionsAI: Create Ag
 
 - **The `PROTOCOL.md` text is `templates/agent-vault/PROTOCOL.md`** in this repo. `test/vaultCreate.test.js` starts the bundled
   server and fails when the text names a tool, argument or status it doesn't have, or a HANDOFF shape core doesn't take,
-  so a new pin shows what has drifted. Its first line has a template number; raise it when the text changes. A vault's
+  so a new pin shows what has drifted. The HANDOFF's last line is `Where the work is:` from template 3 on, and `Branch/PR:` in
+  older vaults; `src/markdown.ts` knows both. Its first line has a template number; raise it when the text changes. A vault's
   own copy is the user's, and is never written again.
 - **A vault only goes in an empty folder outside every Git repository.** Core checks neither (tried with 0.13.1):
   `turnOnHistory` commits every file in the folder, a `.env` too, and in a folder inside a repository each vault write
@@ -534,11 +535,24 @@ be a second copy of the server for one of the two tools. **SessionsAI: Create Ag
   change Git can commit then starts the history. Until then the server still says that writes are committed.
 
 **The role files are SA-500's: SessionsAI: Add Agents to a Repo…** (`src/vaultAgents.ts` and `src/vaultAgentsCommand.ts`)
-writes `templates/agents/*.md` into a repo's `.claude/agents/`.
+writes three files into a repo's `.claude/agents/`, put together from the texts in `templates/agents/`.
 
+- **A role file is a role plus one way of working** (SA-863; tried in [`vault-ways-of-working.md`](vault-ways-of-working.md)).
+  `worker.md`, `orchestrator.md` and `reviewer.md` hold only what is the same everywhere. `roleTexts` puts the part named
+  "How work is done here" in at `{{WAY}}`, the same text in all three, so that it can move to one place in the vault later.
+  - `ways/pull-requests.md`, `ways/local-branches.md` and `ways/in-the-folder.md` are the three starting points.
+  - `ways/<way>-live-ask.md` and `ways/<way>-live-auto.md` go in at `{{LIVE}}` of the last two: a change to a live system
+    waits for the user's yes, or is left to Claude Code's permission mode. They differ by way, since in Local branches a merge
+    waits for a yes too.
+  - `{{FRONTMATTER}}` in the worker and the reviewer becomes `isolation: worktree`, or no line for In the folder: a subagent
+    with that line doesn't start where Git can't make a worktree.
+  - `{{KEY}}`, `{{BASE}}` and `{{TESTS}}` are filled in last, so what the user typed is never read as a blank.
+  - The roles name the part's headings (**Starting an item**, **Checking**, **Handing it over**, **Reviewing**, **After the
+    yes**, **What waits for the user**), so every way has each of them once.
+  - Add Agents asks nothing about this yet and always writes Pull requests.
 - **Each role calls `vault_get_protocol` first and holds only what its role adds** to PROTOCOL.md, so the vault's rules are
-  in one place. The text of a role is the user's once written. Its comment line has a template number; raise it when the text
-  changes. `test/vaultAgents.test.js` checks every tool they name against the bundled server.
+  in one place. The text of a role is the user's once written. Its comment line has a template number; raise it in all
+  three when a role or a way changes. `test/vaultAgents.test.js` checks every tool they name against the bundled server.
 - **A file that is there is never written over, not even after a yes.** Git may ignore it, and then nothing has the old text.
 - **They go in the main checkout,** where Start a Worker looks. By Claude Code's docs a worktree with a `.claude/agents` of its
   own reads only that one, so in a repo with agents in Git these have to be committed first (SA-594 refuses the start otherwise).
