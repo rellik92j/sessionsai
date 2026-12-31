@@ -152,15 +152,29 @@ interface FolderWorker {
   open?: () => boolean;
 }
 
+/** What the folder picker says when it is for something else than a project's repo (Add a Project, SA-875). */
+export interface FolderTexts {
+  placeHolder: string;
+  /** What Choose a folder… is for. */
+  choose: string;
+  /** What a candidate's row says under its path, which may be too long to have it beside it. */
+  about?: (folder: string) => string | undefined;
+  /** Rows after Choose a folder…. */
+  more?: PickRow<string>[];
+}
+
 /**
  * The folder picker: the setting's stale path named in the title, then the candidates, then Choose a folder…. With no
- * `project` it is for a folder that has agents already.
+ * `project` it is for a folder that has agents already, unless `texts` says what for.
  */
 export async function pickRepoFolder(
   d: Pick<WorkerStartDeps, 'isDirectory' | 'pick' | 'chooseFolder'> & { folderCandidates(project?: string): string[] },
   project: string | undefined,
   title: string,
   stale?: string,
+  texts: FolderTexts = project
+    ? { placeHolder: `The folder of the repo ${project} works in`, choose: 'the repo this project works in' }
+    : { placeHolder: 'The folder whose agents Claude should fit to how you work', choose: 'one that has agents' },
 ): Promise<string | undefined> {
   const seen = new Set<string>();
   const rows: PickRow<string>[] = [];
@@ -171,12 +185,13 @@ export async function pickRepoFolder(
       continue;
     }
     seen.add(k);
-    rows.push({ label: `$(root-folder) ${path.basename(main) || main}`, description: main, value: main });
+    const about = texts.about?.(f);
+    rows.push({ label: `$(root-folder) ${path.basename(main) || main}`, description: main, ...(about ? { detail: about } : {}), value: main });
   }
-  rows.push({ label: '$(folder-opened) Choose a folder…', description: project ? 'the repo this project works in' : 'one that has agents', value: CHOOSE });
+  rows.push({ label: '$(folder-opened) Choose a folder…', description: texts.choose, value: CHOOSE }, ...(texts.more ?? []));
   const picked = await d.pick(rows, {
     title: stale ? `${title}: folder (${stale} is not a folder)` : `${title}: folder`,
-    placeHolder: project ? `The folder of the repo ${project} works in` : 'The folder whose agents Claude should fit to how you work',
+    placeHolder: texts.placeHolder,
   });
   if (!picked) {
     return undefined;

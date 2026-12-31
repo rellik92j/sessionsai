@@ -128,28 +128,15 @@ export class VaultCreator {
       return;
     }
     const { root } = place.check;
-    const name = await vscode.window.showInputBox({
-      title: `${TITLE}: first project`,
-      prompt: 'The name of the project. A project holds the work on one codebase or goal, and agents can add more later.',
-      placeHolder: 'My App',
-      ignoreFocusOut: true,
-      validateInput: nameProblem,
+    const project = await askProject({
+      nameTitle: `${TITLE}: first project`,
+      about: 'A project holds the work on one codebase or goal, and you can add more later.',
+      keyTitle: `${TITLE}: project key`,
     });
-    if (name === undefined) {
+    if (!project) {
       return;
     }
-    const typed = await vscode.window.showInputBox({
-      title: `${TITLE}: project key`,
-      prompt: `The key of ${name.trim()}. Its items are numbered with it, such as APP-1 and APP-2, so it is hard to change later.`,
-      placeHolder: 'APP',
-      value: suggestKey(name),
-      ignoreFocusOut: true,
-      validateInput: keyProblem,
-    });
-    if (typed === undefined) {
-      return;
-    }
-    const key = projectKey(typed);
+    const { key, name } = project;
     const protocol = await fs.readFile(path.join(this.deps.extensionRoot, PROTOCOL_TEMPLATE_PATH), 'utf8');
     const git = await gitSetup(place.picked);
     const answer = await vscode.window.showInformationMessage(
@@ -160,7 +147,7 @@ export class VaultCreator {
           root,
           newFolder: place.check.kind === 'other-files',
           key,
-          name: name.trim(),
+          name,
           git,
           before: folderNow(),
           giveToSessions: givenToSessions(),
@@ -170,7 +157,7 @@ export class VaultCreator {
       ...(git.found ? [CREATE, NO_HISTORY] : [CREATE]),
     );
     if (answer === CREATE || answer === NO_HISTORY) {
-      await this.create({ ...place, protocol, key, name: name.trim() }, git.found && answer === CREATE);
+      await this.create({ ...place, protocol, key, name }, git.found && answer === CREATE);
     }
   }
 
@@ -337,6 +324,41 @@ export class VaultCreator {
       this.deps.addAgents();
     }
   }
+}
+
+/** The name and key of a new project. Undefined when either box is left. */
+export async function askProject(o: {
+  nameTitle: string;
+  /** What a project is, after what the box is for. */
+  about: string;
+  /** What the first box starts with. */
+  name?: string;
+  keyTitle: string;
+  /** The key to start with, and why, in place of one made from the name. */
+  key?: { value: string; why: string };
+  /** Why a key that is well formed can't be used. */
+  taken?: (key: string) => string | undefined;
+}): Promise<{ key: string; name: string } | undefined> {
+  const name = await vscode.window.showInputBox({
+    title: o.nameTitle,
+    prompt: `The name of the project. ${o.about}`,
+    placeHolder: 'My App',
+    ...(o.name === undefined ? {} : { value: o.name }),
+    ignoreFocusOut: true,
+    validateInput: nameProblem,
+  });
+  if (name === undefined) {
+    return undefined;
+  }
+  const typed = await vscode.window.showInputBox({
+    title: o.keyTitle,
+    prompt: `The key of ${name.trim()}. Its items are numbered with it, such as APP-1 and APP-2, so it is hard to change later.${o.key ? ` ${o.key.why}` : ''}`,
+    placeHolder: 'APP',
+    value: o.key?.value ?? suggestKey(name),
+    ignoreFocusOut: true,
+    validateInput: (v) => keyProblem(v) ?? o.taken?.(projectKey(v)),
+  });
+  return typed === undefined ? undefined : { key: projectKey(typed), name: name.trim() };
 }
 
 /** The name and email for a vault's commits, when Git has none. Undefined when either box is left. */

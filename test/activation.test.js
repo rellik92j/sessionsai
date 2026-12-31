@@ -658,14 +658,17 @@ test('the Agent Vault view (SA-434): its page, the vault held only while visible
     assert.equal(props['claudeSessions.agentVault.workerWorktree'].default, true);
     assert.equal(props['claudeSessions.agentVault.projects'].scope, 'machine');
     // Removing finished workers' worktrees (SA-459): registered, in the palette and the view's title menu, its setting on.
+    assert.ok(state.commands['claudeSessions.vault.addProject'], 'and its add-project command');
+    assert.equal(manifest.menus.commandPalette.find((m) => m.command === 'claudeSessions.vault.addProject')?.when, "config.claudeSessions.agentVault.folder != ''");
+    assert.equal(manifest.menus['view/title'].find((m) => m.command === 'claudeSessions.vault.addProject')?.when, "view == claudeSessions.vault && config.claudeSessions.agentVault.folder != ''");
     assert.ok(state.commands['claudeSessions.vault.addAgents'], 'and its add-agents command');
     assert.equal(manifest.menus.commandPalette.find((m) => m.command === 'claudeSessions.vault.addAgents')?.when, "config.claudeSessions.agentVault.folder != ''");
     assert.equal(manifest.menus['view/title'].find((m) => m.command === 'claudeSessions.vault.addAgents')?.when, "view == claudeSessions.vault && config.claudeSessions.agentVault.folder != ''");
     assert.ok(state.commands['claudeSessions.vault.tailorAgents'], 'and its tailor-agents command');
     assert.equal(manifest.menus.commandPalette.find((m) => m.command === 'claudeSessions.vault.tailorAgents')?.when, "config.claudeSessions.agentVault.folder != ''");
     const inMenu = manifest.menus['view/title'].filter((m) => m.group?.startsWith('1_workers@')).sort((a, b) => a.group.localeCompare(b.group));
-    assert.deepEqual(inMenu.map((m) => m.command.split('.').at(-1)), ['addAgents', 'tailorAgents', 'removeWorkerWorktrees']);
-    assert.equal(inMenu[1].when, "view == claudeSessions.vault && config.claudeSessions.agentVault.folder != ''");
+    assert.deepEqual(inMenu.map((m) => m.command.split('.').at(-1)), ['addProject', 'addAgents', 'tailorAgents', 'removeWorkerWorktrees']);
+    assert.equal(inMenu[2].when, "view == claudeSessions.vault && config.claudeSessions.agentVault.folder != ''");
     assert.ok(state.commands['claudeSessions.vault.removeWorkerWorktrees'], 'and its remove-worktrees command');
     assert.equal(manifest.menus.commandPalette.find((m) => m.command === 'claudeSessions.vault.removeWorkerWorktrees')?.when, "config.claudeSessions.agentVault.folder != ''");
     assert.equal(manifest.menus['view/title'].find((m) => m.command === 'claudeSessions.vault.removeWorkerWorktrees')?.when, 'view == claudeSessions.vault');
