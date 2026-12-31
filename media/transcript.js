@@ -1261,7 +1261,9 @@
         if (skipped.has(i)) return { options: [], skipped: true };
         const options = [...q.querySelectorAll('input[data-ask-option]:checked')].map((i) => Number(i.value));
         const text = (q.querySelector('input[data-ask-text]')?.value || '').trim();
-        return q.querySelector('input[data-ask-other]')?.checked && text ? { options, other: text } : { options };
+        // A question with a text box alone has no Other to pick.
+        const own = q.querySelector('input[data-ask-other]')?.checked ?? true;
+        return own && text ? { options, other: text } : { options };
       });
     }
 
@@ -1286,9 +1288,6 @@
       if (skip) skip.disabled = st.skipped.has(st.at);
     }
 
-    const ASK_SEND = { icon: 'send', label: 'Send answers', title: 'Send your answers to Claude, once every question is answered or skipped.' };
-    const ASK_SKIP_ALL = { icon: 'close', label: 'Skip all', title: 'Answer nothing: Claude carries on without the answers' };
-
     /**
      * Send answers is enabled once every question has an answer or is skipped. With all of them skipped there is nothing
      * to send: one at a time, the button reads Skip all and declines the call; stacked, the card has its own Skip all.
@@ -1302,12 +1301,17 @@
       const none = !!picks.length && picks.every((p) => p.skipped);
       b.disabled = !picks.length || !!missing.length || (none && !askOne());
       if (!card.matches('.ask-many')) return;
-      const say = none && askOne() ? ASK_SKIP_ALL : ASK_SEND;
+      const skipAll = none && askOne();
       const label = b.querySelector('span');
-      if (label.textContent !== say.label) {
-        label.textContent = say.label;
-        b.querySelector('.codicon').className = `codicon codicon-${say.icon}`;
-        b.title = say.title;
+      const says = skipAll ? 'Skip all' : 'Send answers';
+      if (label.textContent !== says) {
+        label.textContent = says;
+        b.querySelector('.codicon').className = `codicon codicon-${skipAll ? 'close' : 'send'}`;
+        // The tooltips are the card's own, as they name who asked: the stacked layout's Skip all has that one.
+        // media/tooltip.js moves a title to data-tip.
+        const tip = (el) => el.title || el.dataset.tip || '';
+        b.dataset.sendTitle ??= tip(b);
+        b.title = skipAll ? tip(card.querySelector('button[data-ask="skip"]')) : b.dataset.sendTitle;
       }
       // On the last question, which has Send answers: what still keeps it from being pressed.
       const { at } = askOf(card);
@@ -1350,8 +1354,10 @@
       const st = askOf(card);
       const q = card.querySelectorAll('.ask-q')[st.at];
       st.skipped.add(st.at);
-      // Nothing stays picked on it. Text typed under Other stays in its box, for coming back to it.
+      // Nothing stays picked on it. Text typed under Other stays in its box, for coming back to it; a box that is the
+      // whole question is emptied, as nothing else could pick its text again.
       q.querySelectorAll('input[data-ask-option], input[data-ask-other]').forEach((i) => (i.checked = false));
+      if (!q.querySelector('input[data-ask-other]')) q.querySelectorAll('input[data-ask-text]').forEach((i) => (i.value = ''));
       if (st.at < card.querySelectorAll('.ask-q').length - 1) {
         askGo(card, st.at + 1);
         return;
@@ -1656,7 +1662,8 @@
           const st = askOf(card);
           const i = Number(q.dataset.q);
           if (!askOne()) st.at = i;
-          if (q.querySelector('input:checked')) st.skipped.delete(i);
+          const typed = !q.querySelector('input[data-ask-other]') && q.querySelector('input[data-ask-text]')?.value.trim();
+          if (typed || q.querySelector('input:checked')) st.skipped.delete(i);
         }
         askUpdate(card);
         askSave();

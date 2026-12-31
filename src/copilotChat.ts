@@ -20,6 +20,7 @@ import { onText } from './childOutput';
 import { BackgroundTask, endedWithStopText, leftRunningText, runningTasks } from './copilotBackground';
 import { GROUP_KILL_GRACE_MS, processRunning } from './copilotProcess';
 import { isAgentMessage, isHiddenSkillMessage, refusesModel } from './copilotCliParser';
+import { ASKS_USER, COPILOT_ASK_TOOL, CopilotForm, copilotForm, formReply, FormReply } from './copilotQuestions';
 import {
   CopilotRuntime,
   outsidePath,
@@ -779,6 +780,26 @@ export class CopilotLive extends LiveChat {
     return true;
   }
 
+  /** A form for the user to fill in on a question card. False for one already carded. */
+  addQuestions(requestId: string, data: Record<string, unknown>, form: CopilotForm): boolean {
+    if (this.pieces.some((p) => p.kind === 'permission' && p.requestId === requestId)) {
+      return false;
+    }
+    this.pieces.push({
+      kind: 'permission',
+      id: this.nextId++,
+      requestId,
+      toolName: COPILOT_ASK_TOOL,
+      input: data,
+      toolUseId: str(data.toolCallId),
+      questions: form.questions,
+      message: form.message,
+      state: 'pending',
+      copilot: { kind: COPILOT_ASK_TOOL },
+    });
+    return true;
+  }
+
   /** Settles a card as allowed or denied; a denied call's row says declined at once, and stays so. */
   settleCard(card: PermissionPiece, allowed: boolean, extra: Partial<PermissionPiece> = {}): void {
     Object.assign(card, extra);
@@ -1106,6 +1127,9 @@ const NOT_TAKEN = 'Copilot CLI did not take the message. It is back in the messa
 /** The same when it did not say either whether it had the message. */
 const MAYBE_SENT = "Copilot CLI didn't say whether it took your message, so it may have been sent. If it wasn't, it comes back to the message box, at the latest when the chat ends.";
 
+/** The answer to a form: filled in, cancelled by the user, or nobody there to answer it. */
+type FormResult = { action: 'accept'; content: FormReply['content'] } | { action: 'cancel' | 'decline' };
+
 /** Why a message was not sent, in words for the tab as they are. */
 class NotSent extends Error {}
 
@@ -1315,6 +1339,8 @@ export class CopilotChat implements SessionChat {
   private abortTimer?: unknown;
   /** The requests waiting on a card (SA-390), by request id: which process and session the answer goes to. */
   private readonly asked = new Map<string, { proc: RuntimeProc; sessionId: string; ask: PermissionAsk }>();
+  /** The same for the questions waiting on a card, which no permission mode answers. */
+  private readonly questions = new Map<string, { proc: RuntimeProc; sessionId: string }>();
   /** The keys "Allow for this session" allowed (copilotRuntime.sessionApproval), until the mode changes. */
   private readonly sessionAllowed = new Set<string>();
 
@@ -1423,13 +1449,21 @@ export class CopilotChat implements SessionChat {
   /**
    * The user's answer to a card (SA-390). Allow lets the call run once. With `scope` `session` (or `true`) it also
    * covers later requests like it (sessionApproval) until the mode changes or the chat ends, and the cards already
-   * waiting that it covers. Deny rejects it with a fixed feedback, so the model hears of it and carries on. False when
-   * the card is not the one waiting.
+   * waiting that it covers. Deny rejects it with a fixed feedback, so the model hears of it and carries on. On a question
+   * card it is Skip: the form is cancelled. False when the card is not the one waiting, or is a question's to allow.
    */
   answer(requestId: string, allow: boolean, scope: AllowScope | boolean = 'once'): boolean {
     const card = this.openCard(requestId);
     if (!card) {
       return false;
+    }
+    if (card.questions) {
+      if (allow) {
+        return false;
+      }
+      this.settleQuestions(card, { action: 'cancel' });
+      this.opts.onChange();
+      return true;
     }
     const session = card.copilot?.session;
     if (!allow) {
@@ -1451,17 +1485,58 @@ export class CopilotChat implements SessionChat {
 
   /**
    * Deny with note on a card (SA-390): the note is the rejection's feedback, which the model gets. One that is empty
-   * once trimmed denies as Deny does. False when the card is not the one waiting.
+   * once trimmed denies as Deny does. False when the card is not the one waiting, or is a question card (Skip answers those).
    */
   denyWithNote(requestId: string, note: unknown): boolean {
     const card = this.openCard(requestId);
-    if (!card) {
+    if (!card || card.questions) {
       return false;
     }
     const text = typeof note === 'string' ? note.trim().slice(0, MAX_DENY_NOTE_CHARS) : '';
     this.replyCard(card, { kind: 'reject', feedback: text || COPILOT_DENY_FEEDBACK }, text ? { note: text } : {});
     this.opts.onChange();
     return true;
+  }
+
+  /**
+   * The user's answers on a question card, as the page sent them (formReply). False when the card is not the one waiting,
+   * is no question card, or they do not answer or skip every question.
+   */
+  answerQuestions(requestId: string, picks: unknown): boolean {
+    const card = this.openCard(requestId);
+    const reply = card?.questions && formReply(card.input, picks);
+    if (!card || !reply) {
+      return false;
+    }
+    this.settleQuestions(card, { action: 'accept', content: reply.content }, { answers: reply.answers, skipped: reply.skipped });
+    this.opts.onChange();
+    return true;
+  }
+
+  /**
+   * Settles a question card, and answers its form with `result`; with none, whatever ends the form does so itself. A
+   * runtime that has gone since it asked is told nothing.
+   */
+  private settleQuestions(card: PermissionPiece, result: FormResult | undefined, extra: Partial<PermissionPiece> = {}): void {
+    const from = this.questions.get(card.requestId);
+    this.questions.delete(card.requestId);
+    Object.assign(card, extra);
+    card.state = result?.action === 'accept' ? 'allowed' : 'denied';
+    if (from && result && this.proc === from.proc) {
+      this.sendFormResult(from.proc, from.sessionId, card.requestId, result);
+    }
+  }
+
+  private sendFormResult(proc: RuntimeProc, sessionId: string, requestId: string, result: FormResult): void {
+    this.opts.log(`Question: ${result.action}`);
+    proc.rt.request('session.ui.handlePendingElicitation', { sessionId, requestId, result }).then(
+      (reply) => {
+        if (obj(reply)?.success !== true) {
+          this.opts.log('Question: it was over before the answer came.');
+        }
+      },
+      (err: Error) => this.opts.log(`Question: ${err.message}`),
+    );
   }
 
   /** Answers a card's request and settles the card. A runtime that has gone since it asked is told nothing. */
@@ -1483,11 +1558,14 @@ export class CopilotChat implements SessionChat {
 
   /**
    * Answers every card still waiting with `answer`, noting `why` on each: the turn stopped, or nobody is left to answer.
-   * `subagents` false leaves those of background subagents, which go on without the turn.
+   * `subagents` false leaves those of background subagents, which go on without the turn. A question is told that nobody is
+   * there (`decline`), and nothing during Stop: the abort closes it, and an answer before that could let the model go on.
    */
   private answerWaiting(answer: PermissionAnswer, why: string, subagents = true): void {
     for (const card of this.live.pendingPermissions()) {
-      if (subagents || !card.copilot?.subagent) {
+      if (card.questions) {
+        this.settleQuestions(card, this.stopping ? undefined : { action: 'decline' }, { why });
+      } else if (subagents || !card.copilot?.subagent) {
         this.replyCard(card, answer, { why });
       }
     }
@@ -1544,7 +1622,7 @@ export class CopilotChat implements SessionChat {
    * With a process per message, applies from the next message: each turn is a new process with its own allowances.
    * There Ask me cannot work, so picking it goes to read only and says so. With the runtime, applies at once: the chat
    * answers each permission request by the mode it is in then, the cards still waiting included, and what "Allow for
-   * this session" allowed ends, as on a Claude Code card.
+   * this session" allowed ends, as on a Claude Code card. A question is no permission: its card waits on.
    */
   setMode(mode: string): void {
     if (!isCopilotMode(mode)) {
@@ -2434,7 +2512,7 @@ export class CopilotChat implements SessionChat {
     const set = { trusted, skillFolders: opening.skills.directories, sandbox: wanted.config, wanted };
     if (this.sessionId !== undefined) {
       const id = this.sessionId;
-      const reply = obj(await proc.rt.request('session.resume', { ...base, sessionId: id }));
+      const reply = obj(await this.openAsking(proc, 'session.resume', () => ({ ...base, sessionId: id })));
       const state = obj(reply?.modelState);
       this.rtSession = { id, model: str(state?.modelId)?.trim() || undefined, effort: str(state?.reasoningEffort), ...set };
       this.turnSessionModel = this.rtSession.model;
@@ -2443,12 +2521,12 @@ export class CopilotChat implements SessionChat {
     const model = this.turnModel;
     const effort = this.turnEffort;
     const reply = obj(
-      await proc.rt.request('session.create', {
+      await this.openAsking(proc, 'session.create', () => ({
         ...base,
         sessionId: randomUUID(),
         ...(model ? { model } : {}),
         ...(effort ? { inference: { reasoningEffort: effort } } : {}),
-      }),
+      })),
     );
     const id = str(reply?.sessionId)?.trim();
     if (!id) {
@@ -2464,6 +2542,23 @@ export class CopilotChat implements SessionChat {
     this.newId ??= id;
     this.bindNew();
     return id;
+  }
+
+  /**
+   * Opens the session with Copilot CLI's `ask_user` (ASKS_USER). A runtime that answers with an error is asked again
+   * without it, whatever the error says: no version is known to refuse those options, so how one would say it isn't either.
+   * Copilot then has no such tool and asks in plain text. An error that had another cause comes again.
+   */
+  private async openAsking(proc: RuntimeProc, method: 'session.create' | 'session.resume', params: () => Record<string, unknown>): Promise<unknown> {
+    try {
+      return await proc.rt.request(method, { ...params(), ...ASKS_USER });
+    } catch (err) {
+      if (proc.rt.isClosed || this.stopping) {
+        throw err;
+      }
+      this.opts.log(`${method} with question cards: ${err instanceof Error ? err.message : String(err)}. Trying without them.`);
+      return proc.rt.request(method, params());
+    }
   }
 
   /**
@@ -2716,6 +2811,10 @@ export class CopilotChat implements SessionChat {
       this.answerPermission(sessionId ?? this.rtSession?.id, obj(ev.data), !!str(ev.agentId));
     } else if (ev.type === 'permission.completed') {
       this.permissionCompleted(obj(ev.data));
+    } else if (ev.type === 'elicitation.requested') {
+      this.askUser(sessionId ?? this.rtSession?.id, obj(ev.data), !!str(ev.agentId));
+    } else if (ev.type === 'elicitation.completed') {
+      this.questionClosed(obj(ev.data));
     }
     const main = !str(ev.agentId);
     const aborted = obj(ev.data)?.aborted === true;
@@ -3138,6 +3237,51 @@ export class CopilotChat implements SessionChat {
       this.asked.delete(card.requestId);
       card.state = 'cancelled';
       card.why = str(obj(data?.result)?.kind) === 'cancelled' ? 'What asked for it was stopped first.' : 'Answered outside this chat.';
+      this.opts.onChange();
+    }
+  }
+
+  /**
+   * Shows a form of Copilot's `ask_user` on a question card, in every permission mode. Declined, which tells the model that
+   * nobody is there, once the chat has ended, and when it is not `ask_user`'s: an MCP server's own question
+   * (`elicitationSource`), one that opens a web page, or a subagent's, which has no such tool (SA-887). One that comes
+   * while the turn is being stopped is left to the abort.
+   */
+  private askUser(sessionId: string | undefined, data: Record<string, unknown> | undefined, subagent: boolean): void {
+    const requestId = str(data?.requestId);
+    const proc = this.proc;
+    if (!proc || !sessionId || !data || !requestId) {
+      return;
+    }
+    const others = subagent || data.elicitationSource !== undefined || (data.mode !== undefined && data.mode !== 'form');
+    if (this.stopping && !others) {
+      return;
+    }
+    if (others || this.disposed || proc.closing) {
+      this.sendFormResult(proc, sessionId, requestId, { action: 'decline' });
+      return;
+    }
+    const form = copilotForm(data);
+    if (!form.questions.length) {
+      // Nothing to answer. The reply can still say what its message says.
+      this.sendFormResult(proc, sessionId, requestId, { action: 'cancel' });
+      return;
+    }
+    if (this.live.addQuestions(requestId, data, form)) {
+      this.questions.set(requestId, { proc, sessionId });
+      this.opts.log('Question: asking the user');
+      this.opts.onChange();
+    }
+  }
+
+  /** A form is over. One whose card still waits was not answered on it, so the card closes, as in permissionCompleted. */
+  private questionClosed(data: Record<string, unknown> | undefined): void {
+    const requestId = str(data?.requestId);
+    const card = this.live.pendingPermissions().find((c) => !!c.questions && c.requestId === requestId);
+    if (card) {
+      this.questions.delete(card.requestId);
+      card.state = 'cancelled';
+      card.why = data?.action === 'accept' ? 'Answered outside this chat.' : 'What asked for it was stopped first.';
       this.opts.onChange();
     }
   }

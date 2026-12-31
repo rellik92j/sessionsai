@@ -500,7 +500,7 @@ You are asked once per folder. Other Copilot CLI chats on that folder use the sa
 
 ### When the long-lived mode can't be used
 
-If your Copilot CLI speaks a version of its long-lived mode that SessionsAI hasn't been tested with, or that mode doesn't start, the tab says so once and the chat carries on the way older versions of SessionsAI ran it: each message runs one `copilot --resume=<id> --output-format json` process of its own, with your message on its standard input. Everything below works the same, with four exceptions. Chat here can't ask you about a folder, so Copilot CLI's own rules for one you haven't trusted apply. Copilot CLI has no way to ask you for approval then, so **Ask me** is not available: the chat goes to **Read only**, and the tab says so. A change of permission mode applies from the next message. And between turns no process holds the session, so Resume works without ending anything.
+If your Copilot CLI speaks a version of its long-lived mode that SessionsAI hasn't been tested with, or that mode doesn't start, the tab says so once and the chat carries on the way older versions of SessionsAI ran it: each message runs one `copilot --resume=<id> --output-format json` process of its own, with your message on its standard input. Everything below works the same, with five exceptions. Chat here can't ask you about a folder, so Copilot CLI's own rules for one you haven't trusted apply. Copilot CLI has no way to ask you for approval then, so **Ask me** is not available: the chat goes to **Read only**, and the tab says so. Copilot's questions come in its reply, not on a card. A change of permission mode applies from the next message. And between turns no process holds the session, so Resume works without ending anything.
 
 Images can't be sent to a Copilot CLI session from here: pasting or dropping one shows a note in the box, and only Claude Code sessions take them.
 
@@ -515,7 +515,9 @@ The permission button in the message box picks what Copilot may do, and whether 
 - **Allow edits** (as `--allow-tool=write`): file edits in the session's folder too, still no shell commands.
 - **Allow all tools** (as `--allow-all-tools`): shell commands too; paths stay limited to the session's folder.
 
-Only **Ask me** shows cards. In the other three, a tool call the mode does not allow is declined, with a note in the tab naming the mode that would let it run, and Copilot carries on without it. A change applies at once, to the next tool call, even while Copilot is replying. Cards that are waiting when you pick another mode are answered by that mode.
+Only **Ask me** asks for your permission. In the other three, a tool call the mode does not allow is declined, with a note in the tab naming the mode that would let it run, and Copilot carries on without it. A change applies at once, to the next tool call, even while Copilot is replying. Permission cards that are waiting when you pick another mode are answered by that mode.
+
+[Copilot's own questions](#when-copilot-asks-you-a-question) aren't permissions, so they show a card in every mode.
 
 The button also decides for a session that runs with Allow All or Assisted permissions in the terminal. The tab says so once, and the terminal keeps its own setting. If Copilot CLI doesn't switch the session to the button's setting, your message isn't sent: it goes back in the box, and the tab says what to do.
 
@@ -540,6 +542,18 @@ A card shows what Copilot wants to do: the whole command, or the file with its c
 - **View diff**, on a file edit, opens a diff of the file as it is now against the file with Copilot's change, one for each file when there are several. The button is missing when Copilot CLI doesn't send the files' whole text. There is no **Edit, then allow**, because Copilot CLI doesn't take a changed version of its edit.
 
 There is no **Always allow** either: nothing you answer here is saved to your Copilot CLI settings. **Stop** while a card waits declines it and stops the turn.
+
+### When Copilot asks you a question
+
+Copilot can ask you something before it goes on, such as which of two ways you prefer. Its questions come as a card, which works as [Claude's question card](#plans-and-questions) does: one question at a time, or all at once with `claudeSessions.chatQuestionLayout` at `stacked`. **Send answers** sends them, and Copilot carries on with what you said.
+
+- **Kinds of question:** a choice, check boxes, yes or no, or only a box to type in. Choices and check boxes have **Other** for an answer of your own. An answer Copilot suggests is filled in already, and you can change it.
+- **Skip** leaves out one question of several, and Copilot gets the answers to the others. Skipping the only question, or all of them, tells Copilot you cancelled, and it may stop there instead of carrying on. Send a message to go on.
+- **In every permission mode** the card shows and Copilot waits for your answer, in **Allow all tools** too. So it can be waiting while you're away. A [notification](#notifications) tells you when the tab isn't in front.
+- **If you'd rather not be asked,** put `"askUser": false` in your Copilot CLI settings (`settings.json` in your Copilot CLI folder, normally `~/.copilot`). It counts for every chat you start after that, and in the terminal too. Copilot then decides by itself, or asks in its reply.
+- **Stop** closes the card and stops the turn. If you end the chat or close the tab instead, Copilot is told that nobody is there to answer, and finishes its turn by itself.
+
+The conversation keeps each question with your answer. Questions Copilot asked in the terminal show the same way when you open their transcript.
 
 ### Which model Copilot uses
 

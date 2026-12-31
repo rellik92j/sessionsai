@@ -37,6 +37,8 @@
 //   "run a command"  --headless only (SA-390): asks to run COMMAND (nothing is run); then the slow reply
 //   "leave the sandbox"  --headless only (SA-743): asks to run COMMAND detached (nothing is run), which with the session's
 //                  sandbox on is a request to leave it; then the slow reply
+//   "ask me"       --headless only (SA-746): asks FORM with ask_user, in the form version; then the slow reply. A session
+//                  opened without that version has no such tool, so there it is only the slow reply
 //   "start a build", "start a server"  --headless only: a command that goes on in the background, attached to Copilot CLI
 //                  or detached from it, with a small real process behind it, noted as `background` with its pid; then the
 //                  slow reply. It ends when <COPILOT_HOME>/e2e-finish-<session id> exists; the runtime then goes on by
@@ -48,7 +50,7 @@
 //
 // A permission request the --headless runtime sends is noted as `permission-asked`, and its answer on the `tool` note.
 // A `reject` with feedback is told as the user's and the turn goes on; one without ends the turn, as Copilot CLI
-// 1.0.123's did.
+// 1.0.123's did. A question is noted as `question-asked`, and what came back as `question-answered` (`action`, `content`).
 //
 // With "until released" in the message as well, a Chat here turn's reply (the --headless runtime) holds after
 // HELD_LINES lines until <COPILOT_HOME>/e2e-release-<session id> exists or the turn is aborted, noting `reply-held` and
@@ -80,6 +82,29 @@ const BACKGROUND_MAX_MS = 120_000;
 /** The "change notes" script's file, before and after. */
 const NOTES_BEFORE = 'alpha\nhelo world\nomega\n';
 const NOTES_AFTER = 'alpha\nhello world\nomega\n';
+/** What the "ask me" script asks, as the runtime sends it. */
+const FORM = {
+  message: 'Three things about the notes tool.',
+  requestedSchema: {
+    type: 'object',
+    properties: {
+      storage: { type: 'string', title: 'Where should notes be kept?', description: 'You can change it later.', oneOf: [{ const: 'json', title: 'JSON file' }, { const: 'sqlite', title: 'SQLite' }], default: 'sqlite' },
+      features: { type: 'array', title: 'Which features?', items: { anyOf: [{ const: 'tags', title: 'Tags' }, { const: 'search', title: 'Search' }] } },
+      name: { type: 'string', title: 'What is it called?' },
+    },
+  },
+};
+/** The result of a form's call, as 1.0.129 words it: `content` for the model, `detailedContent` with the titles. */
+function formResult(action, content = {}) {
+  if (action === 'cancel') return { content: 'User cancelled the request.' };
+  if (action !== 'accept') return { content: 'The user is not available to respond and will review your work later. Work autonomously and make good decisions.' };
+  const keys = Object.keys(content);
+  if (!keys.length) return { content: 'User accepted but provided no values.' };
+  const labelOf = (field, v) => [...(field.oneOf ?? []), ...(field.items?.anyOf ?? [])].find((o) => o.const === v)?.title ?? String(v);
+  const lines = keys.map((k) => `${FORM.requestedSchema.properties[k].title}: ${[content[k]].flat().map((v) => labelOf(FORM.requestedSchema.properties[k], v)).join(', ')}`);
+  const values = keys.map((k) => `${k}=${[content[k]].flat().join(', ')}`);
+  return { content: `User responded: ${keys.length > 1 ? values.join(', ') : [content[keys[0]]].flat().join(', ')}`, detailedContent: `User responded:\n${lines.join('\n')}` };
+}
 /** What `help config` lists under `model`. */
 const HELP_MODELS = ['e2e-model-one', 'e2e-model-two', 'e2e-refused'];
 /**
@@ -521,7 +546,7 @@ function sessionSandbox(home) {
  * A session has the skills its options give it, as 1.0.123's has: every one with `enableConfigDiscovery`, else the built-in
  * ones and, with `skills.directories`, the user's own, as `custom`. Records go out as `session.event`
  * notifications and to the session's events.jsonl, as in prompt mode, with the same scripts ("hold", "edit") and
- * the ones that ask ("change notes", "run a command", "leave the sandbox").
+ * the ones that ask ("change notes", "run a command", "leave the sandbox", "ask me").
  *
  * Notes: `runtime-start` (once per process), then per message `start` with `runtime: true` and `args` written as the
  * per-message flags the turn's requests amount to (`--resume=<id>` when the turn resumed the session, `--model=` and
@@ -568,6 +593,9 @@ async function runtimeMain() {
     turn = mine;
   };
   const answers = new Map();
+  /** The forms waiting for an answer, by request id, and whether the session was opened with them. */
+  const forms = new Map();
+  let asksForms = false;
   const write = (msg) => {
     const body = JSON.stringify(msg);
     process.stdout.write(`Content-Length: ${Buffer.byteLength(body)}\r\n\r\n${body}`);
@@ -741,6 +769,28 @@ async function runtimeMain() {
     return true;
   };
   /**
+   * The "ask me" script: an ask_user call that waits for the form's answer. Resolves to false when a session.abort ended it,
+   * which closes the form as cancelled and leaves the call without a result.
+   */
+  const askForm = async (interactionId) => {
+    const toolCallId = `custom_call_${randomUUID().slice(0, 8)}`;
+    const requestId = randomUUID();
+    event('assistant.message', { messageId: randomUUID(), model: MODEL, content: '', toolRequests: [{ toolCallId, name: 'ask_user', arguments: FORM, type: 'function', toolTitle: 'Asking user' }], interactionId, turnId: '0' });
+    event('tool.execution_start', { toolCallId, toolName: 'ask_user', arguments: FORM, turnId: '0', toolTitle: 'Asking user' });
+    const answered = new Promise((resolve) => forms.set(requestId, resolve));
+    note('question-asked', { requestId, session: sid });
+    event('elicitation.requested', { requestId, ...FORM, toolCallId }, { ephemeral: true });
+    const { action, content, byAbort } = await answered;
+    event('elicitation.completed', { requestId, action, ...(content ? { content } : {}) }, { ephemeral: true });
+    if (byAbort) {
+      endAborted(true);
+      return false;
+    }
+    note('question-answered', { action, content, session: sid });
+    event('tool.execution_complete', { toolCallId, success: true, interactionId, turnId: '0', result: formResult(action, content) });
+    return true;
+  };
+  /**
    * Holds the reply of an "until released" turn (SA-470) until <COPILOT_HOME>/e2e-release-<session id> exists, or the
    * turn is aborted, which ends the hold at once. Noted as `reply-held`, then `reply-released` when the file was taken
    * (it is removed, so a later held turn waits for its own), or `hold-timed-out` after RELEASE_MAX_MS. Stop It Now kills
@@ -878,6 +928,9 @@ async function runtimeMain() {
         return;
       }
     }
+    if (/\bask me\b/i.test(prompt) && asksForms && !(await askForm(interactionId))) {
+      return;
+    }
     if (/\bleave the sandbox\b/i.test(prompt)) {
       // As 1.0.123 asks for a detached command: with the sandbox on it can only run outside it.
       const leaves = sandbox.on() ? { requestSandboxBypass: true, requestSandboxBypassReason: 'Detached commands cannot run inside the sandbox.' } : {};
@@ -932,6 +985,7 @@ async function runtimeMain() {
           return fail(`Session not found for sessionId: ${p.sessionId}`);
         }
         sid = p.sessionId;
+        asksForms = p.requestElicitation === true && p.askUserVariant === 'elicitation';
         file = path.join(home, 'session-state', sid, 'events.jsonl');
         const before = modelOfLog();
         permissions.opened(readFileSync(file, 'utf8'));
@@ -946,6 +1000,7 @@ async function runtimeMain() {
       }
       case 'session.create': {
         sid = p.sessionId || randomUUID();
+        asksForms = p.requestElicitation === true && p.askUserVariant === 'elicitation';
         file = path.join(home, 'session-state', sid, 'events.jsonl');
         mkdirSync(path.dirname(file), { recursive: true });
         writeFileSync(path.join(path.dirname(file), 'workspace.yaml'), `id: ${sid}\ncwd: ${process.cwd()}\n`);
@@ -987,6 +1042,10 @@ async function runtimeMain() {
           answers.delete(requestId);
           resolve({ kind: 'reject', requestId });
         }
+        for (const [requestId, resolve] of forms) {
+          forms.delete(requestId);
+          resolve({ action: 'cancel', byAbort: true });
+        }
         return reply({ success: true });
       case 'session.tasks.list':
         return reply({ tasks });
@@ -1000,6 +1059,12 @@ async function runtimeMain() {
         const resolve = answers.get(p.requestId);
         answers.delete(p.requestId);
         resolve?.({ ...p.result, requestId: p.requestId });
+        return reply({ success: !!resolve });
+      }
+      case 'session.ui.handlePendingElicitation': {
+        const resolve = forms.get(p.requestId);
+        forms.delete(p.requestId);
+        resolve?.(p.result);
         return reply({ success: !!resolve });
       }
       case 'session.permissions.folderTrust.isTrusted':

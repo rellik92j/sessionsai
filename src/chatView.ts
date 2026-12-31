@@ -2,6 +2,7 @@
 // No VS Code imports here, so it can be unit-tested with plain Node.
 
 import {
+  askId,
   AskQuestion,
   CHAT_MODELS,
   ChatMessage,
@@ -371,13 +372,11 @@ function renderPermission(p: PermissionPiece, active: boolean, diff?: CardDiffSt
   return `<div class="chat-permission ${p.state}${active ? ' active' : ''}" data-request="${rid}"${call} role="group" aria-label="${plan ? 'Plan approval' : `Permission for ${escapeHtml(p.toolName)}`}"><div class="perm-head">${head}</div>${desc}${blocked}${body}${foot}</div>`;
 }
 
-/** Send answers' tooltip on a card with several questions; the page puts it back after Skip all (transcript.js, ASK_SEND). */
-const ASK_SEND_MANY_TITLE = 'Send your answers to Claude, once every question is answered or skipped.';
-
 /**
- * A question card (AskUserQuestion, doc section 14): each question with its options as radio buttons, or check boxes
- * when several may be picked, and an "Other" choice with a text box. Send answers stays disabled until every question
- * has an answer (the page checks); Skip declines the call. Once answered, it shows each question with the answer sent.
+ * A question card (AskUserQuestion, doc section 14, or Copilot CLI's ask_user): each question with its options as radio
+ * buttons, or check boxes when several may be picked, and an "Other" choice with a text box, or a text box alone. Send
+ * answers stays disabled until every question has an answer (the page checks); Skip declines the call. Once answered, it
+ * shows each question with the answer sent.
  *
  * A waiting card with several questions carries the controls of both layouts (claudeSessions.chatQuestionLayout), and the
  * page's `ask-stacked` body class says which show (transcript.css): one question at a time, with "1 of 3", Next and a Skip
@@ -385,7 +384,9 @@ const ASK_SEND_MANY_TITLE = 'Send your answers to Claude, once every question is
  */
 function renderQuestions(p: PermissionPiece, questions: readonly AskQuestion[], active: boolean): string {
   const rid = escapeHtml(p.requestId);
-  const head = `<i class="codicon codicon-question"></i><span>Claude has ${questions.length === 1 ? 'a question' : `${questions.length} questions`} for you</span>`;
+  const who = p.copilot ? COPILOT_SPEAKER.name : CLAUDE_SPEAKER.name;
+  const head = `<i class="codicon codicon-question"></i><span>${who} has ${questions.length === 1 ? 'a question' : `${questions.length} questions`} for you</span>`;
+  const message = p.message !== undefined ? `<div class="ask-message">${escapeHtml(p.message)}</div>` : '';
   const many = questions.length > 1;
   const pager =
     many && p.state === 'pending'
@@ -403,38 +404,45 @@ function renderQuestions(p: PermissionPiece, questions: readonly AskQuestion[], 
       .map((q, i) => {
         const type = q.multiSelect ? 'checkbox' : 'radio';
         const name = `ask-${rid}-${i}`;
+        const picked = (on?: boolean) => (on ? ' checked' : '');
+        const typed = q.preset?.other !== undefined ? ` value="${escapeHtml(q.preset.other)}"` : '';
+        const box = (what: string) => `<input type="text" class="ask-other-text" data-ask-text maxlength="${MAX_ANSWER_CHARS}"${typed} placeholder="Type your ${what}" aria-label="Your ${what}: ${escapeHtml(q.question)}"${off}>`;
         const options = q.options
           .map(
             (o, j) =>
-              `<label class="ask-option"><input type="${type}" name="${name}" value="${j}" data-ask-option${off}><span class="ask-text"><span class="ask-label">${escapeHtml(o.label)}</span>${o.description ? `<span class="ask-desc">${escapeHtml(o.description)}</span>` : ''}</span></label>`,
+              `<label class="ask-option"><input type="${type}" name="${name}" value="${j}" data-ask-option${picked(q.preset?.options.includes(j))}${off}><span class="ask-text"><span class="ask-label">${escapeHtml(o.label)}</span>${o.description ? `<span class="ask-desc">${escapeHtml(o.description)}</span>` : ''}</span></label>`,
           )
           .join('');
         const other =
-          `<div class="ask-option ask-other"><label><input type="${type}" name="${name}" value="other" data-ask-other${off}><span class="ask-label">Other</span></label>` +
-          `<input type="text" class="ask-other-text" data-ask-text maxlength="${MAX_ANSWER_CHARS}" placeholder="Type your own answer" aria-label="Your own answer: ${escapeHtml(q.question)}"${off}></div>`;
+          q.text === 'none'
+            ? ''
+            : q.text === 'only'
+              ? `<div class="ask-option ask-other">${box('answer')}</div>`
+              : `<div class="ask-option ask-other"><label><input type="${type}" name="${name}" value="other" data-ask-other${picked(!!typed)}${off}><span class="ask-label">Other</span></label>${box('own answer')}</div>`;
+        const help = q.help ? `<div class="perm-sub ask-help">${escapeHtml(q.help)}</div>` : '';
         const hint = q.multiSelect ? '<div class="perm-sub">Pick any that apply.</div>' : '';
         const skipped = many ? '<div class="perm-sub ask-skipped" hidden><i class="codicon codicon-circle-slash" aria-hidden="true"></i><span>Skipped. Pick or type an answer to answer it after all.</span></div>' : '';
-        return `<fieldset class="ask-q${many && !i ? ' ask-shown' : ''}" data-q="${i}"><legend>${legend(q)}</legend>${skipped}${hint}${options}${other}</fieldset>`;
+        return `<fieldset class="ask-q${many && !i ? ' ask-shown' : ''}" data-q="${i}"><legend>${legend(q)}</legend>${skipped}${help}${hint}${options}${other}</fieldset>`;
       })
       .join('');
     const next = many
       ? '<button class="btn primary" data-ask-nav="next" title="Go to the next question"><span>Next</span><i class="codicon codicon-arrow-right"></i></button>'
       : '';
     const skipOne = many
-      ? '<button class="btn" data-ask-skip title="Skip this question only. Claude is told you skipped it."><i class="codicon codicon-debug-step-over"></i><span>Skip</span></button>'
+      ? `<button class="btn" data-ask-skip title="Skip this question only. ${p.copilot ? 'Copilot gets the answers to the others.' : 'Claude is told you skipped it.'}"><i class="codicon codicon-debug-step-over"></i><span>Skip</span></button>`
       : '';
     foot = active
-      ? `${many ? '<div class="perm-sub ask-missing" hidden></div>' : ''}<div class="perm-actions">${next}<button class="btn primary" data-ask="submit" data-request="${rid}" disabled title="${many ? ASK_SEND_MANY_TITLE : 'Send your answers to Claude. Every question needs an answer first.'}"><i class="codicon codicon-send"></i><span>Send answers</span></button>${skipOne}<button class="btn" data-ask="skip" data-request="${rid}" title="Answer nothing: Claude carries on without the answers"><i class="codicon codicon-close"></i><span>${many ? 'Skip all' : 'Skip'}</span></button></div>`
+      ? `${many ? '<div class="perm-sub ask-missing" hidden></div>' : ''}<div class="perm-actions">${next}<button class="btn primary" data-ask="submit" data-request="${rid}" disabled title="Send your answers to ${who}${many ? ', once every question is answered or skipped.' : '. Every question needs an answer first.'}"><i class="codicon codicon-send"></i><span>Send answers</span></button>${skipOne}<button class="btn" data-ask="skip" data-request="${rid}" title="${p.copilot ? 'Answer nothing: Copilot is told you cancelled the question, and may stop there' : 'Answer nothing: Claude carries on without the answers'}"><i class="codicon codicon-close"></i><span>${many ? 'Skip all' : 'Skip'}</span></button></div>`
       : '<div class="perm-outcome waiting"><i class="codicon codicon-history"></i><span>Waiting: answer the request above first.</span></div>';
   } else {
     const answers = p.answers ?? {};
     body = questions
       .map((q) => {
-        if (p.skipped?.includes(q.question)) {
+        if (p.skipped?.includes(askId(q))) {
           // As the logged card draws it (loggedQuestions.ts), so the log's copy takes its place unchanged.
           return `<div class="ask-answered"><div>${legend(q)}</div><div class="ask-reply ask-unanswered"><i class="codicon codicon-circle-slash" aria-hidden="true"></i><span>Skipped</span></div></div>`;
         }
-        const a = answers[q.question];
+        const a = answers[askId(q)];
         return `<div class="ask-answered"><div>${legend(q)}</div>${a !== undefined ? `<div class="ask-reply">${escapeHtml(a)}</div>` : ''}</div>`;
       })
       .join('');
@@ -447,7 +455,7 @@ function renderQuestions(p: PermissionPiece, questions: readonly AskQuestion[], 
   }
   // The call's id, so the page hides the transcript's card for the same call while this one stands for it (SA-227).
   const call = p.toolUseId ? ` data-tool-use="${escapeHtml(p.toolUseId)}"` : '';
-  return `<div class="chat-permission chat-ask ${p.state}${active ? ' active' : ''}${pager ? ' ask-many' : ''}" data-request="${rid}"${call} role="group" aria-label="Questions from Claude"><div class="perm-head">${head}${pager}</div>${body}${foot}</div>`;
+  return `<div class="chat-permission chat-ask ${p.state}${active ? ' active' : ''}${pager ? ' ask-many' : ''}" data-request="${rid}"${call} role="group" aria-label="Questions from ${who}"><div class="perm-head">${head}${pager}</div>${message}${body}${foot}</div>`;
 }
 
 function renderPiece(p: LivePiece, activeRequest?: string, cardDiff?: (requestId: string) => CardDiffState | undefined): string {

@@ -36,6 +36,7 @@ import {
   skillCallLoaded,
 } from './tools';
 import { CopilotCall, CopilotUsageCollector, NANO_AIU_PER_USD } from './copilotUsage';
+import { answerCopilotAsk, COPILOT_ASK_TOOL, loggedCopilotAsk } from './copilotQuestions';
 import { copilotDenial } from './denyMessages';
 import { SubagentProgress, toolStep } from './subagentProgress';
 import { VaultCalls, copilotVaultToolName } from './vaultWork';
@@ -309,6 +310,8 @@ function mcpOf(call: any): ToolUsePart['mcp'] {
 function toolUse(id: unknown, name: unknown, args: unknown, cwd: string | undefined, call: unknown): ToolUsePart {
   const mcp = mcpOf(call);
   const input = parseArgs(args) as any;
+  // An MCP server's own tool can have the name too.
+  const ask = name === COPILOT_ASK_TOOL && !mcp ? loggedCopilotAsk(input) : undefined;
   const access = fileAccess(String(name ?? ''), input);
   // A custom tool such as `apply_patch` takes the patch itself as a string argument.
   const patched = access && access !== 'read' && !filePathOf(input) && typeof input?.arguments === 'string' ? patchFiles(input.arguments) : [];
@@ -319,6 +322,7 @@ function toolUse(id: unknown, name: unknown, args: unknown, cwd: string | undefi
     hint: toolHint(input),
     input: truncate(JSON.stringify(input, null, 2)),
     args: shortArgs(input),
+    ...(ask ? { ask } : {}),
     ...(mcp ? { mcp } : {}),
     ...(patched.length ? { files: withFileEdits(patched, undefined, cwd) } : {}),
     ...longCommand(String(name ?? ''), input),
@@ -976,6 +980,8 @@ export function parseCopilotTranscript(text: string, options: CopilotTranscriptO
     return run;
   };
   const toolUses = new Map<string, ToolUsePart>();
+  /** The arguments of the calls that ask the user, which their results are read with. */
+  const asked = new Map<ToolUsePart, unknown>();
   // Successful `skill` calls not yet paired with the `skill.invoked` record that follows them, oldest first.
   const skillCalls: ToolUsePart[] = [];
   // Prompts the user wrote, as opposed to a message the CLI wrote (`user.message` with a `source`; another agent's
@@ -1363,6 +1369,9 @@ export function parseCopilotTranscript(text: string, options: CopilotTranscriptO
           if (part.id) {
             toolUses.set(part.id, part);
           }
+          if (part.ask) {
+            asked.set(part, parseArgs(req.arguments));
+          }
           parts.push(part);
         }
         if (parts.length) {
@@ -1385,6 +1394,9 @@ export function parseCopilotTranscript(text: string, options: CopilotTranscriptO
         if (part.id) {
           toolUses.set(part.id, part);
         }
+        if (part.ask) {
+          asked.set(part, parseArgs(d.arguments));
+        }
         pushAssistant(ts, [part]);
         break;
       }
@@ -1405,6 +1417,9 @@ export function parseCopilotTranscript(text: string, options: CopilotTranscriptO
         };
         if (call) {
           call.result = result;
+          if (call.ask) {
+            answerCopilotAsk(call.ask, asked.get(call), d.result, isError, errText);
+          }
           // Only where the arguments name no file: an `edit` or `create` lists again the one it was given.
           if (!isError && Array.isArray(d.fileEdits) && !filePathOf(call.args)) {
             const files = withFileEdits(call.files ?? [], d.fileEdits, cwd);
