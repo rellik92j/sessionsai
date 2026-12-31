@@ -394,7 +394,8 @@ export async function ruleOffer(place: Pick<Place, 'repo' | 'git' | 'remote'>, u
   const shared = parsed(await textOf(file));
   // With Local branches the orchestrator merges with Git itself.
   const merge = way === 'local-branches' ? ['git merge'] : [];
-  const wanted = [...[...merge, ...githubCommands(place), ...publish].flatMap(rulesFor), ...named.flatMap(namedRules)];
+  // Each once: `/delete` and `//delete`, both named, have two rules in common.
+  const wanted = [...new Set([...[...merge, ...githubCommands(place), ...publish].flatMap(rulesFor), ...named.flatMap(namedRules)])];
   const missing = missingFrom(shared, missingFrom(local, wanted));
   const offer: RuleOffer = { file, wanted: wanted.length, isNew: !taken(file), missing, publishes: publish.length > 0, merges: merge.length > 0 || place.remote, named, git: place.git === 'none' ? { kind: 'none' } : await inGit(repo) };
   if (!missing.length) {

@@ -187,6 +187,15 @@ test('the rules for named commands: after the others, only what is missing, noth
   fs.mkdirSync(plain);
   const only = await ruleOffer({ repo: plain, git: 'none', remote: false }, saved, { way: 'in-the-folder', named: ['psql'] });
   assert.deepEqual([only.missing, only.publishes, only.merges], [namedRules('psql'), false, false]);
+
+  // An option named with one slash and with two: the rules that both have are offered, counted and written once.
+  for (const [typed, last] of [['schtasks /delete, schtasks //delete', 'PowerShell(*schtasks* //delete)'], ['schtasks //delete, schtasks /delete', 'PowerShell(*schtasks* /delete)']]) {
+    const both = await ruleOffer({ repo: plain, git: 'none', remote: false }, saved, { named: typedCommands(typed) });
+    assert.deepEqual([both.wanted, both.missing.length, new Set(both.missing).size, both.missing.at(-1)], [8, 8, 8, last], typed);
+    assert.deepEqual(await addRules(both.file, both.missing, saved), { added: both.missing });
+    assert.deepEqual(JSON.parse(fs.readFileSync(both.file, 'utf8')).permissions.ask, both.missing);
+    fs.rmSync(both.file);
+  }
 });
 
 // ------------------------------------------------------------------ the edit

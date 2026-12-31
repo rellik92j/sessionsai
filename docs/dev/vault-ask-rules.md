@@ -252,6 +252,19 @@ So with one slash the rule caught the form that fails in Git Bash, and missed th
   file still work. `commandsProblem` refuses a command whose last word ends in `\`.
 - **A `\\` in a rule matches one `\`.** Whether it also matches two that reach the program was not run.
 
+**From the review's own runs,** on the same version and stand-in. They are not in the `slashes` case:
+
+| Typed | Command | |
+| --- | --- | --- |
+| `tdeskctl delete HKLM\Software\x` | Bash: `"HKLM\\Software\\x"`, which Bash makes one `\` each | asks |
+| | Two that reach the program: `'HKLM\\Software\\x'` in Bash, `HKLM\\Software\\x` in PowerShell | **missed** |
+| `tdeskctl /delete /tn desk /f` | Bash: `//delete //tn desk //f` | asks |
+| | Bash: `//delete //tn desk /f`. The program gets `F:/` for that `/f`, so this form doesn't work as typed | **missed** |
+| `tdeskctl copy C:\old\ D:\new` | With a word after it, in both tools | asks |
+
+- **A rule with one `\` misses two that reach the program.**
+- **The Bash rules have one slash in all of the options, or two in all,** so a command that mixes them is missed.
+
 ## Is it good enough?
 
 The plan's bar, for the rules worth offering:
@@ -295,12 +308,8 @@ an MCP server with the same access. The firm protection is a login that can only
 - A real client. None was named, since a missed command really runs.
 - Bypass mode. From the docs, a rule asks there too.
 - `npx <command>`, the Monitor tool, an MCP server, and a client reached through another program such as `curl`.
-- A word with two backslashes that reach the program, such as `\\server\share`. Going by the runs above, its rule may look
-  for one and miss it.
-- A command where only some of several options have two slashes, such as `//delete /f`. Going by the pattern, it is missed:
-  the rules have one slash in all of them, or two in all.
-- A word that ends in `\` with another typed after it, as in `robocopy C:\old\ D:\new`. It is accepted, since a `\` before a
-  space matched above.
+- A rule typed with two backslashes, such as `\\server\share`, on a command where both reach the program. Going by the runs
+  above, it may look for one and miss it (SA-877).
 - H in a real session. It was run on what the sessions with C had written.
 - How often an agent writes a command in a way that is missed. Seven sessions show what can happen, not how often.
 
