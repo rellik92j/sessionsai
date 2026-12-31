@@ -7,7 +7,8 @@ const fs = require('node:fs');
 const fsp = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
-const { addRules, githubCommands, publishCommands, ruleOffer, rulesFor, rulesJson, withRules } = require('../out/vaultAgentRules');
+const { addRules, commandsProblem, githubCommands, namedRules, publishCommands, ruleOffer, rulesFor, rulesJson, typedCommands, withRules } = require('../out/vaultAgentRules');
+const { carriedSettings } = require('../out/workerSettings');
 
 const TEMP = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'sessionsai-vault-agent-rules-')));
 process.env.GIT_CONFIG_NOSYSTEM = '1';
@@ -92,6 +93,89 @@ test('a rule that is there in either settings file, also written with :*, is not
   assert.deepEqual(await missing(undefined, ask(...BASE)), []);
   // An allow rule is no ask rule, and a file that isn't JSON has none.
   assert.deepEqual(await missing(JSON.stringify({ permissions: { allow: BASE } }), '// a comment'), BASE);
+});
+
+test('a merge with Git is asked about only for Local branches, with a remote or without one', async () => {
+  const repo = repoWith();
+  const offer = (way, place) => ruleOffer({ ...at(repo), ...place }, saved, { way });
+  const merge = rulesFor('git merge');
+  assert.deepEqual(merge, ['Bash(git merge *)', 'PowerShell(git merge *)']);
+  for (const [remote, rest] of [[true, BASE], [false, BASE.slice(2)]]) {
+    const local = await offer('local-branches', { remote });
+    assert.deepEqual([local.missing, local.merges], [[...merge, ...rest], true]);
+    for (const way of ['pull-requests', 'in-the-folder', undefined]) {
+      const other = await offer(way, { remote });
+      assert.deepEqual([other.missing, other.merges], [rest, remote], way);
+    }
+  }
+});
+
+// ------------------------------------------------------------------ the commands the user names (SA-866)
+
+test('what was typed as commands, and their rules: the name anywhere, and the subcommand as a word of its own', () => {
+  assert.deepEqual(typedCommands('  kubectl   apply ,psql,, aws s3 rm,psql , '), ['kubectl apply', 'psql', 'aws s3 rm']);
+  assert.deepEqual(typedCommands('  , '), []);
+  // Windows' endings go, so that both ways to type a name give one rule. Capitals stay: a rule for Bash tells them apart.
+  assert.deepEqual(typedCommands('kubectl.exe apply, kubectl apply, Desk.CMD set, psql.exe, my.exe.tool, desk run.cmd'), ['kubectl apply', 'Desk set', 'psql', 'my.exe.tool', 'desk run.cmd']);
+  assert.deepEqual(typedCommands('Remove-ADUser').flatMap(namedRules), ['Bash(*Remove-ADUser*)', 'PowerShell(*Remove-ADUser*)']);
+  // A script by its file name: the shape that the trial caught behind node, a path and a variable.
+  assert.deepEqual(namedRules('desk.mjs delete').filter((r) => r.startsWith('Bash')), ['Bash(*desk.mjs* delete *)', 'Bash(*desk.mjs* delete)']);
+  assert.deepEqual(namedRules('psql'), ['Bash(*psql*)', 'PowerShell(*psql*)']);
+  assert.deepEqual(namedRules('kubectl apply'), ['Bash(*kubectl* apply *)', 'PowerShell(*kubectl* apply *)', 'Bash(*kubectl* apply)', 'PowerShell(*kubectl* apply)']);
+  assert.deepEqual(namedRules('aws s3 rm').slice(0, 1), ['Bash(*aws* s3 rm *)']);
+  assert.deepEqual(namedRules('python -m pip install').filter((r) => r.startsWith('Bash')), ['Bash(*python* -m pip install *)', 'Bash(*python* -m pip install)']);
+  // A Windows option, and an argument with a slash in it, stay as typed.
+  for (const [typed, words] of [
+    ['schtasks /delete', '*schtasks* /delete'],
+    ['shutdown /s', '*shutdown* /s'],
+    ['net stop spooler /y', '*net* stop spooler /y'],
+    ['kubectl delete deployment/web', '*kubectl* delete deployment/web'],
+    ['docker push registry.io/app', '*docker* push registry.io/app'],
+  ]) {
+    assert.equal(commandsProblem(typed), undefined, typed);
+    assert.deepEqual(typedCommands(typed).flatMap(namedRules), [`Bash(${words} *)`, `PowerShell(${words} *)`, `Bash(${words})`, `PowerShell(${words})`]);
+  }
+});
+
+test('what can not be a rule, or would ask about almost everything, is refused, naming it', () => {
+  for (const fine of ['', ' , ', 'psql', 'kubectl apply, psql', 'npm run db:migrate', 'git push', 'desk.mjs delete', 'kubectl.exe apply', 'python3.12 -m', 'az vm delete', 'Remove-ADUser', 'terraform apply -auto-approve', 'bash -c', 'wörk set', 'python -m pip install', 'deno run', 'npm run build.js', 'kubectl apply.sh']) assert.equal(commandsProblem(fine), undefined, fine);
+  for (const [typed, why] of [
+    ...['(', ')', '*', '"', "'", '`', '|', '&', ';', '$', '<', '=', '@', '\u0000'].map((c) => [`psql, desk de${c}lete`, `Leave out the ${c} in desk de${c}lete.`]),
+    ...['./desk', 'C:/tools/desk', 'C:\\tools\\desk', 'tools\\desk'].map((p) => [`${p} delete`, `Give ${p} without its folder, and a script without what runs it, such as desk.mjs delete.`]),
+    ...['tools/desk.mjs', 'C:/tools/desk.mjs', 'tools\\desk.mjs', './desk.mjs', 'C:\\ops\\run.ps1'].map((p) => [`psql, node ${p} delete`, `Give ${p} without its folder, and a script without what runs it, such as desk.mjs delete.`]),
+    // What runs a script goes, since the rule would want it right before the file's name, and agents write a path between.
+    ...['node desk.mjs', 'Node.exe desk.js', 'node22 desk.cjs', 'bun desk.ts', 'python desk.py', 'python3.12 desk.PY', 'bash desk.sh', 'sh desk.sh', 'pwsh desk.ps1', 'powershell desk.ps1', 'ruby desk.rb', 'perl desk.pl']
+      .map((c) => c.split(' '))
+      .flatMap(([runs, script]) => ['', ' delete'].map((then) => [`psql, ${runs} ${script}${then}`, `Leave out ${runs.replace('.exe', '')} in ${runs.replace('.exe', '')} ${script}${then}, and name the script alone: ${script}${then}.`])),
+    ['-n prod', "-n prod doesn't start with a command's name."],
+    ...['node', 'Python', 'bash', 'git', 'npm', 'cmd.exe', 'python3', 'python3.12', 'Python3.12.exe', 'pip3', 'node22', 'bash-5.2'].map((c) => [`kubectl apply, ${c}`, `${c.replace('.exe', '')} alone would ask about almost everything.`]),
+    ['gh', 'gh alone is inside many other words'],
+    ['gh.exe', 'gh alone is inside many other words'],
+  ]) {
+    assert.ok(commandsProblem(typed)?.startsWith(why), `${typed}: ${commandsProblem(typed)}`);
+  }
+});
+
+test('the rules for named commands: after the others, only what is missing, nothing else in the file changed, and a worker gets them', async () => {
+  const text = '{\r\n    "model": "opus",\r\n    "permissions": {\r\n        "allow": ["Read"],\r\n        "ask": [\r\n            "Bash(*psql*)"\r\n        ]\r\n    }\r\n}\r\n';
+  const repo = repoWith(undefined, { [SETTINGS]: text, '.claude/settings.local.json': JSON.stringify({ permissions: { ask: BASE } }) });
+  const named = ['kubectl apply', 'psql'];
+  const wanted = [...namedRules('kubectl apply'), 'PowerShell(*psql*)'];
+  const offer = await ruleOffer(at(repo), saved, { named });
+  assert.deepEqual([offer.missing, offer.named, offer.wanted], [wanted, named, BASE.length + 6]);
+  assert.deepEqual(await addRules(offer.file, offer.missing, saved), { added: wanted });
+  const after = fs.readFileSync(offer.file, 'utf8');
+  assert.equal(after, text.replace('"Bash(*psql*)"', ['Bash(*psql*)', ...wanted].map((r) => JSON.stringify(r)).join(',\r\n            ')));
+  assert.deepEqual((await ruleOffer(at(repo), saved, { named })).missing, []);
+  // A worker in a worktree is given them, trusted or not (docs/dev/vault-ask-rules.md says that they then ask).
+  const passed = carriedSettings({ shared: JSON.parse(after), trusted: false, localIsOwn: false, terminal: false, home: TEMP, worktree: [] });
+  assert.deepEqual(passed.settings.permissions.ask, ['Bash(*psql*)', ...wanted]);
+
+  // Without Git and with nothing that publishes, they are all there is.
+  const plain = path.join(TEMP, `r${++made}`);
+  fs.mkdirSync(plain);
+  const only = await ruleOffer({ repo: plain, git: 'none', remote: false }, saved, { way: 'in-the-folder', named: ['psql'] });
+  assert.deepEqual([only.missing, only.publishes, only.merges], [namedRules('psql'), false, false]);
 });
 
 // ------------------------------------------------------------------ the edit

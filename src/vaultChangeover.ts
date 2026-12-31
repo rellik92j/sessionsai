@@ -1,7 +1,7 @@
 import * as fs from 'fs/promises';
 import * as path from 'path';
 import { normalizePath } from './format';
-import { AGENT_TEMPLATES_PATH, list, NO_TESTS, Role, ROLES, taken, wayParts, writeRoles } from './vaultAgents';
+import { AGENT_TEMPLATES_PATH, list, NO_TESTS, Role, ROLES, taken, wayNamed, wayParts, writeRoles } from './vaultAgents';
 import type { OlderAgent } from './vaultTailor';
 import { codeSpan, projectEntry } from './vaultWorker';
 
@@ -129,7 +129,7 @@ export async function earlierStart(extensionRoot: string, dir: string, roles: re
     texts.push(lf(now));
   }
   const key = texts.map((t) => /`([A-Z][A-Z0-9]{1,9})` project of the agent vault/.exec(t)?.[1]).find(Boolean);
-  const way = texts.map((t) => /^\*\*(Pull requests|Local branches|In the folder)\.\*\*/m.exec(wayParts(t)[0])?.[1]).find(Boolean);
+  const way = texts.map((t) => wayNamed(wayParts(t)[0])).find(Boolean);
   // The session is told to leave that line as it is. The orchestrator never has one.
   const isolated = roles.flatMap((role, i) => (role === 'orchestrator' ? [] : [/^isolation: worktree$/m.test(/^---\n([\s\S]*?)\n---$/m.exec(texts[i])?.[1] ?? '')]));
   const inFolder = isolated.length ? !isolated.includes(true) : way ? way === 'In the folder' : undefined;

@@ -3,8 +3,8 @@ import * as path from 'path';
 import * as vscode from 'vscode';
 import { listAgents } from './agents';
 import { normalizePath } from './format';
-import { baseProblem, Blanks, checkRepo, HowWork, list, Live, Place, RepoDefaults, repoDefaults, RepoState, repoState, Role, ROLES, roleFiles, roleTexts, Way, waysFor, writeRoles } from './vaultAgents';
-import { addRules, Refusal, RuleOffer, ruleOffer, rulesJson } from './vaultAgentRules';
+import { baseProblem, Blanks, checkRepo, HowWork, howWorkIn, list, Live, Place, RepoDefaults, repoDefaults, RepoState, repoState, Role, ROLES, roleFiles, roleTexts, Way, waysFor, writeRoles } from './vaultAgents';
+import { addRules, commandsProblem, namedRules, Refusal, RuleOffer, ruleOffer, rulesJson, typedCommands } from './vaultAgentRules';
 import type { AgentVaultHost } from './vaultHost';
 import { FolderProbe, GIVE_TO_SESSIONS_SETTING, VAULT_FOLDER_SETTING } from './vaultServer';
 import { readAgents } from './vaultTailor';
@@ -22,8 +22,11 @@ const TAILOR = 'Tailor with Claude…';
 const WORKER: Role = 'worker';
 const ADD_RULES = 'Add Rules';
 const COPY_RULES = 'Copy Rules';
-/** What the rules for `place` ask before: only what can be done from there. */
-const askedBefore = (place: Pick<Place, 'git' | 'remote'>) => (place.remote ? 'a merge, release or publish' : place.git === 'none' ? 'a publish' : 'a release or publish');
+/** What the rules of `offer` ask before: only what can be done from `place`. */
+function askedBefore({ merges, publishes, named }: RuleOffer, { git }: Pick<Place, 'git'>): string {
+  const words = [...(merges ? ['merge'] : []), ...(git === 'none' ? [] : ['release']), ...(git === 'none' && !publishes ? [] : ['publish']), ...(named.length ? ['command you named'] : [])];
+  return `a ${[words.slice(0, -1).join(', '), words.at(-1)].filter(Boolean).join(' or ')}`;
+}
 
 /** The ways of working as the question has them. */
 const WAY_ROWS: Record<Way, { label: string; detail: string }> = {
@@ -115,15 +118,25 @@ export function confirmation(o: {
 
 /** Everything the user should know before Add Rules, in words. */
 export function ruleConfirmation(offer: RuleOffer, place: Pick<Place, 'git' | 'remote'>): string {
+  const { git, missing } = offer;
   // One line a command, naming both of its rules, or the one that is missing.
   const lines = new Map<string, string[]>();
-  for (const rule of offer.missing) {
+  for (const rule of missing) {
     const command = rule.slice(rule.indexOf('('));
     lines.set(command, [...(lines.get(command) ?? []), rule]);
   }
-  const { git } = offer;
   const noGit = place.git === 'none';
   const where = noGit ? 'folder' : 'repo';
+  // The rules for the commands the user named match anywhere in a command, the others only its start.
+  const anywhere = missing.some((r) => r.includes('(*'));
+  const starts = missing.some((r) => !r.includes('(*'));
+  const alone = offer.named.filter((c) => !c.includes(' ') && namedRules(c).some((r) => missing.includes(r)));
+  const ways = ['inside sh -c "…"', ...(missing.some((r) => r.includes('(git merge ')) ? ['as git -C <folder> merge'] : []), ...(noGit ? [] : ['by the full path of gh', 'through gh api'])];
+  const gaps = [
+    ...(starts ? [`The same thing written another way gets past ${anywhere ? 'the rules with no * in front' : 'them'}: ${ways.join(', ')}, or in a script such as npm run release.`] : []),
+    ...(anywhere ? ["No rule sees what a command doesn't say: a change made by a script file, by npm run or by another program."] : []),
+    ...(starts && offer.publishes ? [`The list may not have every way this ${where} publishes.`] : []),
+  ];
   const inGit =
     git.kind === 'tracked'
       ? 'Git tracks this file. Once you commit the change, everyone who has the repo gets the rules.'
@@ -138,12 +151,20 @@ export function ruleConfirmation(offer: RuleOffer, place: Pick<Place, 'git' | 'r
     '',
     ...[...lines.values()].map((rules) => `• ${rules.join(' and ')}`),
     '',
-    ...(offer.publishes ? [] : ["Nothing at the repo's root says how it publishes, so there is no rule for that.", '']),
-    `Claude Code then asks before it runs a command that starts like one of these in this ${where}, in every permission mode and in your own sessions too. Where it can't ask, it refuses.`,
+    ...(offer.publishes || noGit ? [] : ["Nothing at the repo's root says how it publishes, so there is no rule for that.", '']),
+    `Claude Code then asks before it runs a command that ${anywhere ? 'one of these matches' : 'starts like one of these'} in this ${where}, in every permission mode and in your own sessions too. Where it can't ask, it refuses.`,
     '',
+    ...(anywhere
+      ? [
+          `A rule with * in front finds its words anywhere in a command, so it also asks where they are only mentioned, as in a commit message.${
+            alone.length ? ` You named ${list(alone)} without the part that makes a change, so it asks before every command with ${alone.length > 1 ? 'one of those names' : 'that name'} in it: also one that only reads, or has it inside another word or a folder's path.` : ''
+          }`,
+          '',
+        ]
+      : []),
     inGit,
     '',
-    `The same thing written another way gets past them: inside sh -c "…"${noGit ? '' : ', by the full path of gh, through gh api'}, or in a script such as npm run release.${offer.publishes ? ` The list may not have every way this ${where} publishes.` : ''}`,
+    gaps.join(' '),
   ].join('\n');
 }
 
@@ -243,13 +264,23 @@ export class AgentAdder {
     }
     const { repo, dir } = place;
     if (roleFiles(dir).every((f) => f.exists)) {
-      const rules = await this.offerRules(place, root, 'Nothing was added: the agents are there already.');
-      const there = `${dir} already has ${list(ROLES.map((r) => `${r}.md`))}, so nothing was added. For a fresh copy of one, rename or delete it and run ${TITLE}… again.${rules ?? ` The ${place.git === 'none' ? 'folder' : 'repo'}'s settings have the rules that ask before ${askedBefore(place)}.`}`;
+      const { way, live } = await howWorkIn(dir);
+      const named = live === 'ask' ? await askCommands() : [];
+      if (!named) {
+        return;
+      }
+      const rules = await this.offerRules(place, root, { way, named }, 'Nothing was added: the agents are there already.', true);
+      const there = `${dir} already has ${list(ROLES.map((r) => `${r}.md`))}, so nothing was added. For a fresh copy of one, rename or delete it and run ${TITLE}… again.${rules}`;
       await this.offer(place, there);
       return;
     }
     const how = await askHow(TITLE, place);
     if (!how) {
+      return;
+    }
+    // Not for the other choice: a rule asks in every mode, and would undo it.
+    const named = 'live' in how && how.live === 'ask' ? await askCommands() : [];
+    if (!named) {
       return;
     }
     const blanks = await askBlanks(TITLE, project, how.way, await repoDefaults(place, how.way));
@@ -297,30 +328,32 @@ export class AgentAdder {
       return;
     }
     const commit = done.added.length && state.agentsInGit && how.way !== 'in-the-folder' ? ' Commit them before you start a worker.' : '';
-    const rules = (await this.offerRules(place, root, done.added.length ? 'The agents are added.' : 'Nothing was added: the agents were there by then.')) ?? '';
+    const rules = await this.offerRules(place, root, { way: how.way, named }, done.added.length ? 'The agents are added.' : 'Nothing was added: the agents were there by then.');
     await this.offer(place, `${added}${kept}${commit}${rules}`, await this.workerOffer(project, place, how.way, setting));
   }
 
   /**
-   * Offers the rules that have Claude Code ask before a merge, release or publish (SA-600), if the repo's settings don't
-   * have them all. `before` is what became of the agents, which the box says first. What came of it, for the command's
-   * last message: '' after Not Now or where no rule fits, undefined when they are all there. Never fails: the agents are
-   * there by now.
+   * Offers the rules that have Claude Code ask before a merge, release or publish (SA-600), and before the commands the
+   * user named (SA-866), if the repo's settings don't have them all. `before` is what became of the agents, which the box
+   * says first. What came of it, for the command's last message: '' after Not Now or where no rule fits, and when they are
+   * all there, unless `sayThere`. Never fails: the agents are there by now.
    */
-  private async offerRules(place: Place, vault: string, before: string): Promise<string | undefined> {
-    const RULES = `The rules that ask before ${askedBefore(place)}`;
+  private async offerRules(place: Place, vault: string, what: { way?: Way; named: string[] }, before: string, sayThere = false): Promise<string> {
+    let RULES = 'The rules that ask first';
     try {
       const unsaved = (file: string) => vscode.workspace.textDocuments.some((d) => d.isDirty && d.uri.scheme === 'file' && normalizePath(d.uri.fsPath) === normalizePath(file));
-      const offer = await ruleOffer(place, unsaved);
+      const offer = await ruleOffer(place, unsaved, what);
       const { file, missing } = offer;
+      const asks = askedBefore(offer, place);
+      RULES = `The rules that ask before ${asks}`;
       if (!missing.length) {
-        return offer.wanted ? undefined : '';
+        return offer.wanted && sayThere ? ` The ${place.git === 'none' ? 'folder' : 'repo'}'s settings have the rules that ask before ${asks}.` : '';
       }
       if (offer.refused) {
         return await this.rulesByHand(offer, offer.refused, before, RULES);
       }
       const answer = await vscode.window.showInformationMessage(
-        `${before} Also have Claude Code ask before ${askedBefore(place)}?`,
+        `${before} Also have Claude Code ask before ${asks}?`,
         { modal: true, detail: ruleConfirmation(offer, place) },
         { title: ADD_RULES },
         // In place of VS Code's own Cancel, which could read as undoing the agents.
@@ -509,6 +542,20 @@ export async function askHow(title: string, place: Place): Promise<HowWork | und
     ignoreFocusOut: true,
   });
   return live && { way, live: live.live };
+}
+
+/** The commands that change something outside the folder, for the rules that ask before them. Undefined when the box is left. */
+async function askCommands(): Promise<string[] | undefined> {
+  const typed = await vscode.window.showInputBox({
+    title: `${TITLE}: commands to ask about`,
+    prompt:
+      'Which commands change something outside this folder? Claude Code can then ask before each. Name the part that makes the change too: psql alone asks before every read as well. ' +
+      'Put no server name or password here, since others may get the file. Leave it empty for none.',
+    placeHolder: 'kubectl apply, psql',
+    ignoreFocusOut: true,
+    validateInput: commandsProblem,
+  });
+  return typed === undefined ? undefined : typedCommands(typed);
 }
 
 /** The base branch, where there are branches, and the test command, for the command titled `title`. Undefined when either box is left. */

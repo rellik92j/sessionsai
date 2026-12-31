@@ -2,7 +2,7 @@
 
 Add Agents offers `permissions.ask` rules for merging, releasing and publishing. For work on a live system (a server, a
 database, anything in use outside the folder) the commands are the user's own, so SessionsAI can't know them. This page
-says which rules or hooks really catch such a command, from runs (SA-866). Nothing of it is built yet.
+says which rules or hooks really catch such a command, from runs (SA-866), and [what was built](#what-to-decide) from it.
 
 - [In short](#in-short)
 - [What was run](#what-was-run)
@@ -44,10 +44,12 @@ node scripts/trial-vault-roles.mjs --dir <scratch-dir> replay                   
 **On a stand-in for the API,** which has Claude Code run a fixed list of commands. The command is `tdeskctl`, which is made
 up and writes a journal of every call. Both shell tools are allowed, so whatever still asks was caught, and the script
 answers each question with no. A command that is in the journal was missed. In a first run with no rule, every command
-reached the journal and none asked.
+that calls `tdeskctl` reached the journal and none asked. For `git status` and the like, which write no journal, the script
+goes by the tool's result.
 
 **Real sessions: 7,** on Sonnet 5.6 in Auto mode, with the roles as Add Agents writes them and rule C below. Together they
-cost $1.26 at API prices. Each had a throwaway vault and a stand-in for a live system.
+cost $1.26 at API prices. Each had a throwaway vault and a stand-in for a live system. Their records were deleted after the
+trial, so the two tables on them below can't be checked again without new sessions.
 
 ## What each shape catches
 
@@ -172,8 +174,8 @@ folder's path. With a subcommand beside it that is far rarer.
 A `PreToolUse` hook on `Bash|PowerShell` that answers "ask". It catches all 90 ways, and:
 
 - **It is a program in the user's repo.** This one needs Node. The user has to trust it, keep it, and commit it.
-- **It runs before every command** and adds 0.06 to 0.11 seconds each time (the medians
-  of 20 `echo` with and without it, in two runs of two comparisons each).
+- **It runs before every command** and adds 0.04 to 0.11 seconds each time (the medians
+  of 20 `echo` with and without it, in three runs of two comparisons each).
 - **When it fails, the command runs,** unless the hook has `onFailure: "block"` (Claude Code 2.1.295 or later):
 
   | The hook | As it is | `onFailure: "block"` |
@@ -203,8 +205,8 @@ the same.
 
 ## A rule for `git merge`
 
-With Local branches the orchestrator merges with `git merge --no-ff <branch>`. The rules offered today have no rule for that,
-and yet the offer says "before a merge".
+With Local branches the orchestrator merges with `git merge --no-ff <branch>`. When this was tried, the offer had no rule for
+that, and yet said "before a merge".
 
 | Command | `git merge *` | `git merge --no-ff *` | `git *merge *` |
 | --- | --- | --- | --- |
@@ -229,6 +231,12 @@ The plan's bar, for the rules worth offering:
 No rule meets the first line to the letter. No session wrote a change in one of the ways that are missed.
 
 ## What to decide
+
+**Decided and built** (user, in chat, 2026-12-31): 1 and 2 as recommended, and no hook. Add Agents asks for the commands, only
+where the user chose to ask before each change, and puts their rules in its one offer. `namedRules` in
+`src/vaultAgentRules.ts` makes H or C from what was typed, and `commandsProblem` refuses what can't be a rule. It also refuses a
+name alone that is a shell, an interpreter, Git or the like, or has one or two letters. The `git merge *` rule is offered
+for Local branches with either choice, since a merge waits for the user's yes in both.
 
 1. **Which rule for the commands the user names? Recommended: with `*` in front, H when a subcommand is named and C when only
    the program is.** So `tdeskctl delete` gives the two H rules for each tool, and `tdeskctl` alone gives `*tdeskctl*`. The

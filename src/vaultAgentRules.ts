@@ -2,12 +2,12 @@ import { constants } from 'fs';
 import * as fs from 'fs/promises';
 import * as path from 'path';
 import { isDeepStrictEqual } from 'util';
-import { git, ignoredPaths, Place, taken } from './vaultAgents';
+import { git, ignoredPaths, Place, taken, Way } from './vaultAgents';
 
 /**
- * The permission rules that have Claude Code ask before a merge, release or publish (SA-600): which ones a repo gets, and
- * adding them to its `.claude/settings.json`. The offer is vaultAgentsCommand.ts's. No vscode import, so the tests run it
- * as it is.
+ * The permission rules that have Claude Code ask before a merge, release or publish (SA-600), and before the commands the
+ * user names (SA-866): which ones a repo gets, and adding them to its `.claude/settings.json`. The offer is vaultAgentsCommand.ts's.
+ * No vscode import, so the tests run it as it is.
  *
  * The file is the user's: rules are only ever put in, and no other byte of it changes.
  */
@@ -70,6 +70,76 @@ export async function publishCommands(repo: string): Promise<string[]> {
     out.push('twine upload', 'uv publish', 'poetry publish');
   }
   return out;
+}
+
+/**
+ * The commands in what the user typed, each once. They are separated by commas. A program's `.exe` or `.cmd` goes: agents
+ * leave it out, and the rule for the bare name matches both. Capitals stay as typed: a rule for Bash tells them apart, so
+ * in lower case it would miss a name that has some, such as `powershell -Command "Remove-ADUser …"`.
+ */
+export const typedCommands = (typed: string): string[] => [
+  ...new Set(typed.split(',').map((c) => c.trim().replace(/\s+/g, ' ').replace(/^([^ ]+)\.(?:exe|cmd)(?= |$)/i, '$1')).filter(Boolean)),
+];
+
+/** Programs that run a file given to them: the shells and the interpreters. */
+const RUNS_A_FILE = new Set('bash cmd dash fish ksh powershell pwsh sh zsh bun deno dotnet java node perl php py python ruby'.split(' '));
+
+/** A file that one of those runs, going by its ending. */
+const SCRIPT = /\.(?:[cm]?[jt]s|[jt]sx|pyw?|sh|bash|zsh|fish|ksh|ps1|bat|cmd|rb|pl|php|jar|dll)$/i;
+
+/** Those, and everyday programs: a rule on such a name alone asks about most of what an agent does. */
+const TOO_BROAD = new Set([
+  ...RUNS_A_FILE,
+  ...(
+    'bunx cargo make npm npx pip pnpm poetry uv uvx yarn ' +
+    'cat cd cp dir echo env exec find git grep head ls mkdir mv rm sed sudo tail'
+  ).split(' '),
+]);
+
+/** Why what the user typed can't be made into rules, or undefined. Nothing typed is fine: no command, no rule. */
+export function commandsProblem(typed: string): string | undefined {
+  for (const command of typedCommands(typed)) {
+    // Brackets and `*` mean something in a rule, and Claude Code takes a command apart at `|`, `&`, `;` and quotes. A `=`
+    // or `@` is more likely a password or a server than a part of the command's name.
+    const odd = /[^\p{L}\p{N}_.:/\\+ -]/u.exec(command)?.[0];
+    if (odd) {
+      return `Leave out the ${odd} in ${command}. Give only the command's own words, such as kubectl apply.`;
+    }
+    const [name, ...rest] = command.split(' ');
+    // Agents write a path in full, in quotes or in a variable, and a rule with a folder in it, or with `node` before the
+    // script, misses all of those. After the name, only a script is a path to refuse: `/delete` and `deployment/web` are
+    // a Windows option and an argument, and without the slash their rule would miss the command.
+    const folder = /[:/\\]/.test(name) ? name : rest.find((word) => /[/\\]/.test(word) && SCRIPT.test(word));
+    if (folder) {
+      return `Give ${folder} without its folder, and a script without what runs it, such as desk.mjs delete. The rule finds the name behind any path.`;
+    }
+    if (!/^[\p{L}\p{N}_]/u.test(name)) {
+      return `${command} doesn't start with a command's name.`;
+    }
+    // `python3.12` is `python` here.
+    const program = name.toLowerCase().replace(/-?\d[\d.]*$/, '');
+    if (RUNS_A_FILE.has(program) && SCRIPT.test(rest[0] ?? '')) {
+      return `Leave out ${name} in ${command}, and name the script alone: ${rest.join(' ')}. The rule finds it behind any path.`;
+    }
+    if (!rest.length && TOO_BROAD.has(program)) {
+      return `${name} alone would ask about almost everything. Name the part that changes things too.`;
+    }
+    if (!rest.length && name.length < 3) {
+      return `${name} alone is inside many other words, and would ask about those too. Name the part that changes things too.`;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * The rules for a command that the user named. The `*` in front has them match the name anywhere in a call: agents also
+ * write a path, a variable or `sh -c` before it, which a rule on the start misses (docs/dev/vault-ask-rules.md, C and H).
+ * With a subcommand there are two for each tool: with another `*` in the rule, a ` *` at the end needs something after it.
+ */
+export function namedRules(command: string): string[] {
+  const [name, ...rest] = command.split(' ');
+  const words = [`*${name}*`, ...rest].join(' ');
+  return (rest.length ? [`${words} *`, words] : [words]).flatMap((w) => [`Bash(${w})`, `PowerShell(${w})`]);
 }
 
 /** Those of `rules` that `settings` doesn't ask about yet. `Bash(x:*)` is another way to write `Bash(x *)`. */
@@ -296,22 +366,28 @@ export interface RuleOffer {
   missing: string[];
   /** Whether something at the repo's root says how it publishes. */
   publishes: boolean;
+  /** Whether a rule for a merge is among those that fit. */
+  merges: boolean;
+  /** The commands the user named, as `typedCommands` gives them. */
+  named: readonly string[];
   git: InGit;
   /** The file can't be changed, and why. */
   refused?: Refusal;
 }
 
-/** What the offer for `place` says. Reads only. */
-export async function ruleOffer(place: Pick<Place, 'repo' | 'git' | 'remote'>, unsaved: Unsaved): Promise<RuleOffer> {
+/** What the offer for `place` says, with work done there as `way` says, and `named` by the user. Reads only. */
+export async function ruleOffer(place: Pick<Place, 'repo' | 'git' | 'remote'>, unsaved: Unsaved, { way, named = [] }: { way?: Way; named?: readonly string[] } = {}): Promise<RuleOffer> {
   const { repo } = place;
   const file = path.join(repo, SETTINGS);
   const publish = await publishCommands(repo);
   // A rule the user keeps in the local file is theirs alone by choice, and works from there.
   const local = parsed(await textOf(path.join(repo, LOCAL_SETTINGS)));
   const shared = parsed(await textOf(file));
-  const wanted = [...githubCommands(place), ...publish].flatMap(rulesFor);
+  // With Local branches the orchestrator merges with Git itself.
+  const merge = way === 'local-branches' ? ['git merge'] : [];
+  const wanted = [...[...merge, ...githubCommands(place), ...publish].flatMap(rulesFor), ...named.flatMap(namedRules)];
   const missing = missingFrom(shared, missingFrom(local, wanted));
-  const offer: RuleOffer = { file, wanted: wanted.length, isNew: !taken(file), missing, publishes: publish.length > 0, git: place.git === 'none' ? { kind: 'none' } : await inGit(repo) };
+  const offer: RuleOffer = { file, wanted: wanted.length, isNew: !taken(file), missing, publishes: publish.length > 0, merges: merge.length > 0 || place.remote, named, git: place.git === 'none' ? { kind: 'none' } : await inGit(repo) };
   if (!missing.length) {
     return offer;
   }

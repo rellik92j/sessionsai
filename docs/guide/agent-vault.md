@@ -49,12 +49,13 @@ They are for Claude Code only. Run the command from the Command Palette or the A
 2. **Pick the folder.** A folder inside a repo, or a worktree of it, stands for the repo's main checkout.
 3. **Choose how work is done there**: pull requests, local branches, or in the folder. See [How work is done in the folder](#how-work-is-done-in-the-folder).
 4. **Choose what agents may do outside the folder**, such as on a server or in a database. This isn't asked for pull requests. See [Changes outside the folder](#changes-outside-the-folder).
-5. **Check the base branch**, which workers start from and finished work goes into, **and the test command.** Leave the test command empty to have the agents look in the repo's own instructions. For work in the folder there is no branch to ask for, and the command is for any check you have. Leave it empty if there is none.
-6. **Check the list of files, and click Add.** Nothing is written before that. The list also says how work will be done, whether Git will track the files, and what else to know about this folder.
+5. **Name the commands that make such changes**, such as `kubectl apply, psql`, or leave the box empty. This is asked only if you chose **Ask before each change**. See [Rules for your own commands](#rules-for-your-own-commands).
+6. **Check the base branch**, which workers start from and finished work goes into, **and the test command.** Leave the test command empty to have the agents look in the repo's own instructions. For work in the folder there is no branch to ask for, and the command is for any check you have. Leave it empty if there is none.
+7. **Check the list of files, and click Add.** Nothing is written before that. The list also says how work will be done, whether Git will track the files, and what else to know about this folder.
 
 A file that is already there is never written over. For a fresh copy, rename or delete the file and run the command again. The files are yours: change them to fit how you work, or [have Claude do it](#tailoring-the-agents-with-claude).
 
-SessionsAI then offers to [have Claude Code ask before a merge, release or publish](#what-keeps-the-agents-from-merging-by-themselves), and to use the new worker for that project. **Use for … Workers** saves the folder and the agent in `claudeSessions.agentVault.projects`, so [Start a Worker](#starting-a-worker-on-an-item) no longer asks for them. For work in the folder it also saves `"worktree": false`, so that Start a Worker makes no worktree. **Tailor with Claude…** is in the same message, which comes back with the other button after you click one.
+SessionsAI then offers to [have Claude Code ask before a merge, release or publish](#what-keeps-the-agents-from-merging-by-themselves), and before the commands you named, and to use the new worker for that project. **Use for … Workers** saves the folder and the agent in `claudeSessions.agentVault.projects`, so [Start a Worker](#starting-a-worker-on-an-item) no longer asks for them. For work in the folder it also saves `"worktree": false`, so that Start a Worker makes no worktree. **Tailor with Claude…** is in the same message, which comes back with the other button after you click one.
 
 **Commit them, or keep them to yourself.** Everyone who has the repo gets committed agents, along with your project's key. A repo that already has agents in Git needs these committed too before a worker can start as one of them in a worktree (see [Starting a worker on an item](#starting-a-worker-on-an-item)).
 
@@ -87,9 +88,9 @@ Some work changes more than files: a server, a database, the settings of somethi
 | **Ask before each change** | The agent only reads there. It writes the exact command, a check and a way back on the item, and the change is made after your yes. |
 | **Leave it to Claude Code's permission mode** | The agent makes the changes its item asks for by itself. **You may not be asked at all**: in **Auto**, Claude Code's own check decides, and it can let a change through, even a permanent delete. The agent notes each change on the item first, with a way back. A change it can make no way back for waits for your yes, and with local branches so does one that needs the merged work. |
 
-Both are instructions to the agents, and nothing enforces them. If a wrong change would do real harm, choose the first one, and give the agents a login that can only read.
+Both are instructions to the agents, and nothing enforces them. With the first one, SessionsAI can add rules that have Claude Code ask before the commands you name, which catches many slips but not every way to make a change: see [Rules for your own commands](#rules-for-your-own-commands). If a wrong change would do real harm, choose the first one, and give the agents a login that can only read.
 
-To choose differently later, [ask Claude to change it](#tailoring-the-agents-with-claude). Or delete the three files and run Add Agents again. First copy anything you changed in them.
+To choose differently later, [ask Claude to change it](#tailoring-the-agents-with-claude). Or delete the three files and run Add Agents again. First copy anything you changed in them. If you had rules added for your own commands and now leave changes to the permission mode, take those rules out of `.claude/settings.json` yourself: they ask in every mode.
 
 ### Tailoring the agents with Claude
 
@@ -124,7 +125,7 @@ To change them over, run **SessionsAI: Tailor Agents with Claude…** and pick t
 2. **Check the list of files, and click Write and Start.** Nothing is written before that. SessionsAI then writes the new agents to `.claude/agents-new/`, and to `.claude/agents-new/template-1/` the old ones as it once wrote them for this folder, so that Claude can tell your own changes from the rest.
 3. **Send the message, and answer Claude.** Besides its [usual questions](#tailoring-the-agents-with-claude), it lists what you added, changed or took out in your agents, and asks what of it the new ones should have. If your old files disagree on the project, base branch or test command, all are compared with one file's value, so the list can name a difference in a file you didn't change.
 4. **Read the old and the new text, and say yes** to have the new agents put in place. Claude first copies your old ones to `.claude/agents-before/`, or to a new name if that is taken, and then replaces them. If you say no, your agents stay as they are.
-5. **Commit the new agents** if Git has the old ones. Once you are happy with them, **delete `.claude/agents-new/` and `.claude/agents-before/` yourself.** Nothing reads them, and they aren't for committing.
+5. **Commit the new agents** if Git has the old ones. For [the rules that ask](#the-rules-that-ask), which a changeover doesn't offer, run Add Agents now. Once you are happy with them, **delete `.claude/agents-new/` and `.claude/agents-before/` yourself.** Nothing reads them, and they aren't for committing.
 
 **If the new agents work in the folder itself,** Claude's last message has an entry for `claudeSessions.agentVault.projects`. Paste it into your user settings, so that Start a Worker makes no worktree. If you change from work in the folder to branches, it tells you to take `"worktree": false` out instead.
 
@@ -145,14 +146,14 @@ The agents are told that only your own message is a yes: one you write in that c
 The worker and the reviewer are told never to merge, release or publish. The orchestrator is told to merge only after your yes to that very change, and never to release or publish. Those are instructions, and nothing fully enforces them. What else helps:
 
 - **The permission mode.** In **Ask me** and **Accept edits**, Claude Code asks before it runs a command such as `gh pr merge`, unless one of your rules allows it. In **Auto**, its own check decides, and you may not be asked.
-- **Rules that always ask.** Claude Code asks about a command that an `ask` rule matches, in every permission mode and in your own sessions in the repo too. Where it can't ask, as in `claude -p` or the `dontAsk` mode, it refuses the command. SessionsAI offers to add such rules once the agents are added: see [below](#the-rules-that-ask).
+- **Rules that always ask.** Claude Code asks about a command that an `ask` rule matches, in every permission mode and in your own sessions in the repo too. Where it can't ask, as in `claude -p` or the `dontAsk` mode, it refuses the command. SessionsAI offers to add such rules once the agents are added: see [below](#the-rules-that-ask). It can add them for [your own commands](#rules-for-your-own-commands) too.
 - **Branch protection on GitHub** can require a pull request and passing checks. It can't tell an agent from you, since the agent uses your `gh` login.
 
 #### The rules that ask
 
 After it adds the agents, **Add Agents to a Repo…** shows the rules it would add to the folder's `.claude/settings.json`, and whether Git tracks that file. **Add Rules** adds them. **Not Now** leaves the file alone, and the agents stay added. To get the offer again, run the command again.
 
-Each command gets a rule for Claude Code's Bash tool and one for its PowerShell tool. Merging (`gh pr merge`) is in the list if the repo has a remote, and releasing (`gh release create`) if the folder has Git. If nothing fits, as in a folder of notes without Git, no rules are offered. The publish commands depend on what is at the folder's root:
+Each of these commands gets a rule for Claude Code's Bash tool and one for its PowerShell tool. Merging on GitHub (`gh pr merge`) is in the list if the repo has a remote, and releasing (`gh release create`) if the folder has Git. For [local branches](#how-work-is-done-in-the-folder), `git merge` is in it too, since that is how the orchestrator merges. Claude Code then also asks when a worker takes the base branch into its own, at `git merge --abort`, and when you have it merge something in a session of your own there. If nothing fits, as in a folder of notes without Git, and you named no command, no rules are offered. The publish commands depend on what is at the folder's root:
 
 | At the root | Commands |
 |---|---|
@@ -182,15 +183,47 @@ SessionsAI only adds rules that are missing, and changes nothing else in the fil
 }
 ```
 
-**What the rules don't stop.** A rule matches the start of the command as it is written, so the same thing written another way gets past it:
+**What these rules don't stop.** They match the start of the command as it is written, so the same thing written another way gets past them:
 
 - inside `sh -c "…"`, or by the full path of `gh`
-- with an option before the subcommand, such as `gh -R owner/repo pr merge` or `gh pr -R owner/repo merge`
+- with an option before the subcommand, such as `gh -R owner/repo pr merge`, `gh pr -R owner/repo merge` or `git -C <folder> merge`
 - through `gh api`, or in a script that publishes
 
 A mod you installed in Claude Code can also approve a call before the question is asked. Claude Code's [permissions page](https://code.claude.com/docs/en/permissions#precedence-among-rules-hooks-and-mods) says when.
 
 **Commit the file if you want the rules everywhere.** **Start a Worker** passes them on to a worker in its own worktree even when they are not committed, and so does SessionsAI when you [continue the worker's session](#continuing-a-workers-session) later. A worktree you make yourself has only what is committed.
+
+#### Rules for your own commands
+
+If you choose **Ask before each change**, the agents wait for your yes before they [change anything outside the folder](#changes-outside-the-folder). SessionsAI can't know which commands do that, so **Add Agents to a Repo…** asks: "Which commands change something outside this folder?" Type them with commas between them, or leave the box empty. Their rules are then in the same offer as [the others](#the-rules-that-ask), and only **Add Rules** adds them.
+
+Name the part that makes the change too, if there is one:
+
+| You type | The rules, for Bash and the same for PowerShell | Claude Code asks before |
+|---|---|---|
+| `kubectl apply` | `Bash(*kubectl* apply *)` and `Bash(*kubectl* apply)` | a command with the name and, after it, the word `apply` |
+| `psql` | `Bash(*psql*)` | every command with the name in it: reads too, and also where it is part of another word or of a folder's path |
+
+- **The `*` in front** has a rule find the name anywhere in a command, such as behind a path or inside `sh -c "…"`. So it can also ask where the words are only mentioned, as in a commit message.
+- **What you don't name isn't asked about.** With only `kubectl apply` named, `kubectl delete` runs without a question from these rules. Name each one: `kubectl apply, kubectl delete`.
+- **For a database client**, name the client alone. The change is in the SQL, and a rule for `psql delete` would miss `DELETE` in capitals.
+- **For a script**, give its file name without its folder and without what runs it: `desk.mjs delete`, not `node desk.mjs delete` or `node tools/desk.mjs delete`, which are refused. The rule then finds it behind any path. A script named after an option or a further word, as in `powershell -File deploy.ps1`, `node --inspect desk.mjs` or `deno run desk.ts`, is accepted, but its rule misses the script behind a path, so name the script alone there too.
+- **Type capitals as the command has them.** A rule for Bash tells them apart, so `Kubectl` would miss `kubectl`. A `.exe` or `.cmd` at the end of the name is left out of the rule, which matches the command with it and without.
+- **Put no server name or password in the box.** The rules go in a file that others may get.
+- **Some names are refused alone**, because they would ask about almost everything: `git`, `node`, `python`, `python3.12`, `bash` and the like, and names of one or two letters. With a second word that isn't a script's file name they are fine, such as `az vm delete`. A path is refused as the command's name, and so is a script's path in any later word. An option such as `/delete` in `schtasks /delete` is fine, and so is `deployment/web`. Also refused are brackets, quotes, `*` and most other signs.
+
+**You are asked twice for a change:** once by the agent, in the conversation, and once by Claude Code when the command runs.
+
+**What these rules don't stop.** They help against a slip, and an agent can still make a change without a question:
+
+- with a script file, or `npm run` with the command in `package.json`
+- with a script fed to a shell as a here-document (`bash <<EOF`)
+- through another program, or an MCP server, that can reach the same system
+- in PowerShell with `Start-Process`, or with the subcommand in a variable or its arguments in a list, if you named the subcommand; in Bash, with the command's name in capitals
+
+What does stop a change is a login that can only read.
+
+**To name another command later**, run Add Agents again. The box comes if all three agent files still say to ask first in the words SessionsAI wrote. If you or Claude changed those, add the rules to the settings file yourself, as in the example above. Do the same for pull requests, where this isn't asked. If you left changes to Claude Code's permission mode, SessionsAI adds no such rules, since they ask in every mode and would undo that choice.
 
 ## Adding another project
 
