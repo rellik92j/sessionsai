@@ -67,7 +67,8 @@ import { discardUnusedWorktree } from './workerWorktrees';
 import { readIfThere, repoTrusted } from './workerSettings';
 import { gh, registerWorkerWorktrees, workerGit, worktreeRecords } from './workerWorktreesWiring';
 import { OPEN_VAULT_ITEM_COMMAND, VAULT_ROW_MENU } from './vaultRowMenu';
-import { ADD_AGENTS_COMMAND, AgentAdder } from './vaultAgentsCommand';
+import { ADD_AGENTS_COMMAND, ADD_PROJECT_COMMAND, AgentAdder } from './vaultAgentsCommand';
+import { ProjectAdder } from './vaultProjectCommand';
 import { AgentTailor, TAILOR_AGENTS_COMMAND } from './vaultTailorCommand';
 import { CREATE_VAULT_COMMAND, VaultCreator } from './vaultCreateCommand';
 import { OPEN_VAULT_TAB_COMMAND, VaultTab } from './vaultTab';
@@ -1447,6 +1448,16 @@ export function activate(context: vscode.ExtensionContext): void {
     log: logChat,
   });
   context.subscriptions.push(vscode.commands.registerCommand(ADD_AGENTS_COMMAND, () => agentAdder.run()));
+  // Add a Project to the Agent Vault… (SA-875): the project and its folder, and then those agents.
+  const projectAdder = new ProjectAdder({
+    host: workerHost,
+    probe: vaultProbe,
+    userAgents: () => userAgentsDir(),
+    workspaceFolders,
+    addAgents: (start) => agentAdder.run(start),
+    log: logChat,
+  });
+  context.subscriptions.push(vscode.commands.registerCommand(ADD_PROJECT_COMMAND, () => projectAdder.run()));
   /** Where a session for the agent vault starts. */
   const startIn = () => (config().get<string>(START_WORKER_IN_SETTING) === 'terminal' ? 'terminal' : 'chatHere');
   // Tailor Agents with Claude… (SA-867): a session, with no agent, that fits those files to how the user works.

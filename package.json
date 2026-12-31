@@ -164,6 +164,11 @@
         "category": "SessionsAI"
       },
       {
+        "command": "claudeSessions.vault.addProject",
+        "title": "Add a Project to the Agent Vault…",
+        "category": "SessionsAI"
+      },
+      {
         "command": "claudeSessions.vault.addAgents",
         "title": "Add Agents to a Repo…",
         "category": "SessionsAI"
@@ -436,19 +441,24 @@
           "group": "navigation@0"
         },
         {
-          "command": "claudeSessions.vault.addAgents",
+          "command": "claudeSessions.vault.addProject",
           "when": "view == claudeSessions.vault && config.claudeSessions.agentVault.folder != ''",
           "group": "1_workers@1"
         },
         {
-          "command": "claudeSessions.vault.tailorAgents",
+          "command": "claudeSessions.vault.addAgents",
           "when": "view == claudeSessions.vault && config.claudeSessions.agentVault.folder != ''",
           "group": "1_workers@2"
         },
         {
+          "command": "claudeSessions.vault.tailorAgents",
+          "when": "view == claudeSessions.vault && config.claudeSessions.agentVault.folder != ''",
+          "group": "1_workers@3"
+        },
+        {
           "command": "claudeSessions.vault.removeWorkerWorktrees",
           "when": "view == claudeSessions.vault",
-          "group": "1_workers@3"
+          "group": "1_workers@4"
         }
       ],
       "commandPalette": [
@@ -514,6 +524,10 @@
         },
         {
           "command": "claudeSessions.vault.startWorker",
+          "when": "config.claudeSessions.agentVault.folder != ''"
+        },
+        {
+          "command": "claudeSessions.vault.addProject",
           "when": "config.claudeSessions.agentVault.folder != ''"
         },
         {

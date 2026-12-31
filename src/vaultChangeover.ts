@@ -1,7 +1,7 @@
 import * as fs from 'fs/promises';
 import * as path from 'path';
 import { normalizePath } from './format';
-import { AGENT_TEMPLATES_PATH, list, NO_TESTS, Role, ROLES, taken, wayNamed, wayParts, writeRoles } from './vaultAgents';
+import { AGENT_TEMPLATES_PATH, keysNamed, list, NO_TESTS, Role, ROLES, taken, wayNamed, wayParts, writeRoles } from './vaultAgents';
 import type { OlderAgent } from './vaultTailor';
 import { codeSpan, projectEntry } from './vaultWorker';
 
@@ -55,7 +55,7 @@ export function oldValues(older: readonly OlderAgent[]): OldValues {
     return undefined;
   };
   return {
-    keys: [...new Set(texts.flatMap((t) => [...t.matchAll(/`([A-Z][A-Z0-9]{1,9})` project of the agent vault/g)].map((m) => m[1])))],
+    keys: keysNamed(texts),
     base: first([/^- \*\*Base branch:\*\* (.+)$/m, /^This repo's base branch is (.+)\.$/m], fromCodeSpan),
     tests: first([/^- \*\*Tests:\*\* (.+)$/m], (written) => (written === NO_TESTS ? '' : fromCodeSpan(written))),
   };
@@ -128,7 +128,7 @@ export async function earlierStart(extensionRoot: string, dir: string, roles: re
     }
     texts.push(lf(now));
   }
-  const key = texts.map((t) => /`([A-Z][A-Z0-9]{1,9})` project of the agent vault/.exec(t)?.[1]).find(Boolean);
+  const key = keysNamed(texts)[0];
   const way = texts.map((t) => wayNamed(wayParts(t)[0])).find(Boolean);
   // The session is told to leave that line as it is. The orchestrator never has one.
   const isolated = roles.flatMap((role, i) => (role === 'orchestrator' ? [] : [/^isolation: worktree$/m.test(/^---\n([\s\S]*?)\n---$/m.exec(texts[i])?.[1] ?? '')]));

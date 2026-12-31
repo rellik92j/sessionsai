@@ -103,7 +103,7 @@ SessionsAI writes only these files:
 - **Rename** appends one line to a Claude Code session's log, or sets a GitHub Copilot CLI session's name in its `workspace.yaml`.
 - A handoff or long message for a terminal may go in a file under `claude-sessions-handoffs` in your temp folder.
 - **Always allow in settings.local.json** on a permission card has Claude Code save that rule to the project's `.claude/settings.local.json`.
-- **Create Agent Vault…** and your edits write [agent vault](docs/guide/agent-vault.md) files. **Add Agents to a Repo…** writes agent files. **Start a Worker** makes git worktrees.
+- **Create Agent Vault…**, **Add a Project…** and your edits write [agent vault](docs/guide/agent-vault.md) files. **Add Agents to a Repo…** writes agent files. **Start a Worker** makes git worktrees.
 
 ## Keyboard shortcuts
 

@@ -1448,8 +1448,8 @@ throwaway vault of six items whose dates are counted from today, the last on the
 | `vault-tab-due` | Due sorts earliest first, then latest first, with the items that have no date last both times. An overdue open item has the warning icon and says "overdue" to a screen reader; one due later and a done one do not. The same on the cards, where the date is whole and no card is too short. |
 | `vault-cards-filter-while-saving` | With the vault's write lock held by another program, a card dragged to In Progress is filtered out while it is being saved, then Clear Filters: it is where it was dropped, still marked. The lock gone, it is saved. |
 
-Area `vault-agents`, `test/e2e/scenarios/vault-agents.mjs`, the guide's "Adding agents to a repo" (SA-500) and
-"Tailoring the agents with Claude" (SA-867, SA-872). Each scenario has a
+Area `vault-agents`, `test/e2e/scenarios/vault-agents.mjs`, the guide's "Adding agents to a repo" (SA-500),
+"Tailoring the agents with Claude" (SA-867, SA-872) and "Adding another project" (SA-875). Each scenario has a
 vault with one ready item and a repo with one commit, both its own (`withRepo`); the repo is the project's saved folder, so
 the picker has it.
 
@@ -1463,6 +1463,8 @@ the picker has it.
 | `vault-agents-cancel` | Escape in the folder picker, at the way of working, at the live systems, at the commands to ask about and at the base branch, and Cancel in the confirmation: each writes nothing, no `settings.json` either. |
 | `vault-agents-tailor` | Tailor Agents with Claude… from the palette: a folder with no agents is refused, with Add Agents… and Pick Another Folder. In one with the three files, a tab named for the folder has the message in its box and nothing runs. Sent, it starts the stand-in there with no `--agent`. The files are as they were. |
 | `vault-agents-tailor-changeover` | Tailor Agents with Claude… from the view's **…** menu, on agents of template 1 with a line of the user's own: the way of working, live systems, and the base branch and test command as the old files have them. Nothing is written before Write and Start. Then `.claude/agents-new/` has the three new files and `template-1/` the older kind without the user's line, the agents in use are as they were, and the tab has the changeover message in its box. Run again, it offers to go on, and Go On opens a second tab and writes nothing. |
+| `vault-agents-add-project` | Add a Project to the Agent Vault… from the view's **…** menu: the window's folder is the first row, marked as one no project uses. A second repo is picked through Choose a folder…, in VS Code's simple dialog. The name and key start from the folder's, and `DEMO` is refused while typing. Nothing is written before Add Project; then the vault has the project and the setting its folder. Add Agents asks for neither, its confirmation says that Add also saves the worker, and the three files have the new key. The setting then has the worker, and DEMO's entry as it was. |
+| `vault-agents-add-project-cancel` | The same command from the palette, left at the folder, the name, the key and the first confirmation: no project file, and the same setting, each time. |
 | `vault-agents-refused` | The vault's folder is refused, saying why, with nothing written. Pick Another Folder brings the picker back. |
 
 Area `vault-create`, `test/e2e/scenarios/vault-create.mjs`, the guide's "Getting started: creating an agent vault" (SA-499). It is

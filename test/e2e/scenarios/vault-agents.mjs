@@ -1,5 +1,5 @@
 // The vault-agents area: SessionsAI: Add Agents to a Repo… (SA-500), from the palette and from the Agent Vault view's …
-// menu, and a worker started as the new agent; and SessionsAI: Tailor Agents with Claude… (SA-867, SA-872). Each scenario has a vault and a repo of its own in the sandbox, and the
+// menu, and a worker started as the new agent; SessionsAI: Tailor Agents with Claude… (SA-867, SA-872); and SessionsAI: Add a Project to the Agent Vault… (SA-875). Each scenario has a vault and a repo of its own in the sandbox, and the
 // repo is the project's saved folder, so it is the first row of the folder picker. See docs/dev/e2e.md.
 
 import { execFileSync } from 'node:child_process';
@@ -8,11 +8,13 @@ import { createRequire } from 'node:module';
 import path from 'node:path';
 import { assert, clickMenuItem, events, frameWith, modal, projectDirName, ROOT, waitFor } from '../harness.mjs';
 import { withSetting } from './resume.mjs';
+import { chooseIn, withSimpleDialog } from './vault-create.mjs';
 import { assertWorktree, clickStart, eventsSince, markNow, removeOtherVault, runCommand, toastText, vaultHeader, vaultView } from './vault.mjs';
 
 const { VaultService } = createRequire(import.meta.url)(path.join(ROOT, 'vendor', 'vault', 'host.cjs'));
 const COMMAND = 'Add Agents to a Repo…';
 const TAILOR = 'Tailor Agents with Claude…';
+const ADD_PROJECT = 'Add a Project to the Agent Vault…';
 const PROJECTS = 'agentVault.projects';
 const FILES = ['orchestrator.md', 'reviewer.md', 'worker.md'];
 /** What a repo with a package.json is offered. */
@@ -532,6 +534,113 @@ export default {
           },
           { files },
         );
+      },
+    },
+    {
+      name: 'vault-agents-add-project',
+      prompt: 'E2E vault agents add project',
+      async run(ctx) {
+        await withSimpleDialog(ctx, () =>
+          withRepo(ctx, async ({ repo, vault }) => {
+            const shop = path.join(path.dirname(repo), 'web-shop');
+            mkdirSync(shop);
+            writeFileSync(path.join(shop, 'package.json'), '{ "scripts": { "test": "node --test" } }\n');
+            git(shop, 'init', '-q', '-b', 'main');
+            git(shop, 'add', '.');
+            git(shop, 'commit', '-q', '-m', 'synthetic');
+            const { DEMO } = settings(ctx)[PROJECTS];
+            const same = (a, b) => path.resolve(a).toLowerCase() === path.resolve(b).toLowerCase();
+
+            await fromMenu(ctx, ADD_PROJECT);
+            // A label that starts with an icon has a space there.
+            const folders = (await rows(ctx, 'Add a Project: folder')).map((r) => r.trim());
+            assert(folders.length === 3 && folders[0] === path.basename(ctx.s.work) && folders[1].startsWith('Choose a folder') && folders[2] === 'No folder yet', `the rows are ${folders}`);
+            const first = await widget(ctx).locator('.quick-input-list .monaco-list-row').first().innerText();
+            assert(first.replace(/\u00a0/g, ' ').includes('no project uses it'), `the first row is ${first}`);
+            await take(ctx, 'Add a Project: folder', 'Choose a folder');
+            const title = widget(ctx).locator('.quick-input-title').first();
+            await waitFor('the folder dialog', async () => (await widget(ctx).isVisible()) && (await title.innerText()) === 'Add a Project', 15_000);
+            await chooseIn(ctx, await box(ctx, 'Add a Project'), shop);
+
+            const name = await box(ctx, 'Add a Project: name');
+            assert((await name.inputValue()) === 'web-shop', `the name is ${await name.inputValue()}`);
+            await name.press('Enter');
+            const key = await box(ctx, 'Add a Project: key');
+            assert((await key.inputValue()) === 'WS', `the key is ${await key.inputValue()}`);
+            await key.fill('demo');
+            const said = widget(ctx).locator('.quick-input-message');
+            await waitFor('it to refuse DEMO', async () => (await said.innerText()).includes('DEMO is taken by the project "Demo work".'), 5_000);
+            await key.fill('shop');
+            await waitFor('the refusal to go', async () => !(await said.innerText()).includes('is taken'), 5_000);
+            await key.press('Enter');
+            const ask = await modal(ctx, 'Add the project SHOP to the agent vault?');
+            const text = await ask.innerText();
+            for (const part of ['The project SHOP, "web-shop", in', 'saved in the claudeSessions.agentVault.projects setting', 'the project stays']) assert(text.includes(part), `the confirmation has no "${part}": ${text}`);
+            const file = path.join(vault, 'projects', 'SHOP.md');
+            assert(!existsSync(file) && !settings(ctx)[PROJECTS].SHOP, 'something was written before Add Project');
+            await button(ask, 'Add Project').click();
+
+            // Add Agents, with neither the project nor the folder asked for.
+            await takeFirst(ctx, WAY, 'Local branches');
+            assert(existsSync(file) && readFileSync(file, 'utf8').includes('web-shop'), `the vault has ${readdirSync(path.dirname(file))}`);
+            const saved = await waitFor('the folder to be saved', () => settings(ctx)[PROJECTS].SHOP, 10_000);
+            assert(same(saved.folder, shop) && !saved.agent, `the setting is ${JSON.stringify(saved)}`);
+            await take(ctx, LIVE, "Leave it to Claude Code's permission mode");
+            await (await box(ctx, 'base branch')).press('Enter');
+            await (await box(ctx, 'test command')).press('Enter');
+            const agents = await modal(ctx, 'Add agents for SHOP to');
+            assert((await agents.innerText()).includes('Add also saves this for SHOP: Start a Worker starts its workers in this repo as worker.'), await agents.innerText());
+            assert(!agentFiles(shop).length, 'something was written before Add');
+            await button(agents, 'Add').click();
+            await button(await rulesOffer(ctx), 'Not Now').click();
+            const toast = ctx.page.locator('.notification-toast', { hasText: 'Added worker.md, reviewer.md and orchestrator.md' });
+            await toast.waitFor({ state: 'visible', timeout: 10_000 });
+            assert((await toast.innerText()).includes("To plan SHOP's work, start a session in that folder as orchestrator.") && !(await button(toast, "Use for SHOP's Workers").count()), await toast.innerText());
+            assert(JSON.stringify(agentFiles(shop)) === JSON.stringify(FILES) && !agentFiles(repo).length, `the repos have ${agentFiles(shop)} and ${agentFiles(repo)}`);
+            for (const f of FILES) assert(readFileSync(path.join(agentsDir(shop), f), 'utf8').includes('`SHOP` project of the agent vault'), `${f} has another key`);
+            await waitFor('the worker to be saved', () => settings(ctx)[PROJECTS].SHOP.agent === 'worker', 10_000);
+            assert(JSON.stringify(settings(ctx)[PROJECTS].DEMO) === JSON.stringify(DEMO), `DEMO's entry is ${JSON.stringify(settings(ctx)[PROJECTS].DEMO)}`);
+          }),
+        );
+      },
+    },
+    {
+      name: 'vault-agents-add-project-cancel',
+      prompt: 'E2E vault agents add project cancel',
+      async run(ctx) {
+        await withRepo(ctx, async ({ vault }) => {
+          const now = () => JSON.stringify([readdirSync(path.join(vault, 'projects')), settings(ctx)[PROJECTS]]);
+          const before = now();
+          const nothing = async (where) => {
+            await waitFor(`${where} to close`, async () => !(await widget(ctx).isVisible()) && !(await ctx.page.locator('.monaco-dialog-box').count()), 5_000);
+            await new Promise((r) => setTimeout(r, 500));
+            assert(now() === before, `leaving ${where} changed ${before} to ${now()}`);
+          };
+          const start = async () => {
+            await runCommand(ctx, ADD_PROJECT);
+            return box(ctx, 'Add a Project: folder');
+          };
+          const enter = async (title) => (await box(ctx, `Add a Project: ${title}`)).press('Enter');
+          await (await start()).press('Escape');
+          await nothing('the folder picker');
+          await start();
+          await enter('folder');
+          await (await box(ctx, 'Add a Project: name')).press('Escape');
+          await nothing('the name');
+          await start();
+          await enter('folder');
+          await enter('name');
+          await (await box(ctx, 'Add a Project: key')).press('Escape');
+          await nothing('the key');
+          await start();
+          await enter('folder');
+          await enter('name');
+          const key = await box(ctx, 'Add a Project: key');
+          await key.fill('new');
+          await key.press('Enter');
+          await button(await modal(ctx, 'Add the project NEW to the agent vault?'), 'Cancel').click();
+          await nothing('the confirmation');
+        });
       },
     },
     {

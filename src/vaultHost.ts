@@ -477,6 +477,19 @@ export class AgentVaultHost {
   // let go, then fails with a VaultError that names the lock folder. One whose item's file can't be read then is refused
   // with a VaultError that names the file and why (0.15.0).
 
+  /**
+   * Adds a project (SA-875) to the vault at `root`; refused when that isn't the open one by now. Core reads the projects
+   * again under the write lock and refuses a key one has, archived or not. `projects()` has it only after the next
+   * snapshot.
+   */
+  async createProject(root: string, project: { key: string; name: string }): Promise<void> {
+    const service = this.open();
+    if (this.current.kind !== 'open' || this.current.root !== root) {
+      throw new Error('Another agent vault is open by now.');
+    }
+    await service.createProject(project);
+  }
+
   transition(key: string, status: Status): Promise<Item> {
     return this.open().transition(key, status);
   }

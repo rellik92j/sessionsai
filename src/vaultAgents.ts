@@ -362,6 +362,25 @@ export async function howWorkIn(dir: string): Promise<{ way?: Way; live?: Live }
   return { way: agreed(parts.map((p) => p.way)), live: agreed(parts.map((p) => p.live)) };
 }
 
+// ------------------------------------------------------------------ whose agents they are
+
+/** The project keys that agents' texts name, each once: every role Add Agents wrote, of either template, has this line. */
+export const keysNamed = (texts: readonly string[]): string[] => [...new Set(texts.flatMap((t) => [...t.matchAll(/`([A-Z][A-Z0-9]{1,9})` project of the agent vault/g)].map((m) => m[1])))];
+
+/** The role files that are in `dir`, with the project keys each names: none in a file of the user's own. */
+export const namedIn = (dir: string): Promise<Array<{ role: Role; keys: string[] }>> =>
+  Promise.all(
+    roleFiles(dir)
+      .filter((f) => f.exists)
+      .map(async ({ role, path: file }) => ({ role, keys: keysNamed([await fs.readFile(file, 'utf8').catch(() => '')]) })),
+  );
+
+/** The main checkout of the repo `folder` is in, or the folder itself: what `checkRepo` has as `repo`, with no check. */
+export const repoOf = async (folder: string): Promise<string> => mainCheckoutFrom(await gitOr(['rev-parse', '--path-format=absolute', '--git-common-dir', '--show-toplevel'], folder), folder);
+
+/** Whether two paths name one folder, whatever link either goes through. */
+export const sameFolder = (a: string, b: string): boolean => same(real(a), real(b));
+
 // ------------------------------------------------------------------ writing
 
 export interface Written {

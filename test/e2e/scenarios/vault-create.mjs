@@ -20,22 +20,29 @@ const git = (dir, ...args) => execFileSync('git', args, { cwd: dir, encoding: 'u
 const click = (box, label) => box.locator('.monaco-button', { hasText: new RegExp(`^${label}$`) }).click();
 
 /**
- * Runs `fn(dir)` with an empty folder of its own in the sandbox, no vault set, and VS Code's folder dialog drawn in the
- * page (`files.simpleDialog.enable`), where the runner can reach it.
+ * Runs `fn` with VS Code's folder dialog drawn in the page (`files.simpleDialog.enable`), where the runner can reach it.
+ * The stub reports only SessionsAI's settings, so `fn` first writes one of those: once that is read, both are.
  */
-async function withFolder(ctx, fn) {
+export async function withSimpleDialog(ctx, fn) {
   const file = path.join(ctx.s.userData, 'User', 'settings.json');
   const simple = (on) => {
     const { 'files.simpleDialog.enable': _, ...rest } = JSON.parse(readFileSync(file, 'utf8'));
     writeFileSync(file, JSON.stringify(on ? { ...rest, 'files.simpleDialog.enable': true } : rest, null, 2));
   };
-  const dir = mkdtempSync(path.join(ctx.s.dir, 'new-vault-'));
   simple(true);
   try {
-    // The stub reports only SessionsAI's settings, so one of those is written after it: once that is read, both are.
-    await withSetting(ctx, 'agentVault.commentAuthor', 'e2e', () => withSetting(ctx, GIVE, undefined, () => withSetting(ctx, FOLDER, undefined, () => fn(dir))));
+    await fn();
   } finally {
     simple(false);
+  }
+}
+
+/** Runs `fn(dir)` with an empty folder of its own in the sandbox, no vault set, and the folder dialog in the page. */
+async function withFolder(ctx, fn) {
+  const dir = mkdtempSync(path.join(ctx.s.dir, 'new-vault-'));
+  try {
+    await withSimpleDialog(ctx, () => withSetting(ctx, 'agentVault.commentAuthor', 'e2e', () => withSetting(ctx, GIVE, undefined, () => withSetting(ctx, FOLDER, undefined, () => fn(dir)))));
+  } finally {
     await removeOtherVault(dir);
   }
 }
@@ -49,8 +56,10 @@ async function box(ctx, title) {
 }
 const folderDialog = (ctx) => box(ctx, 'Create Agent Vault: pick an empty folder');
 
-async function pickFolder(ctx, dir) {
-  const input = await folderDialog(ctx);
+const pickFolder = async (ctx, dir) => chooseIn(ctx, await folderDialog(ctx), dir);
+
+/** Takes `dir` in the open folder dialog, whose box is `input`. */
+export async function chooseIn(ctx, input, dir) {
   await input.fill(dir + path.sep);
   // The dialog reads the folder it is given before it takes it.
   await waitFor('the dialog to be in the folder', async () => (await input.inputValue()).toLowerCase() === (dir + path.sep).toLowerCase() && !(await widget(ctx).locator('.monaco-progress-container.active').count()), 5_000);
