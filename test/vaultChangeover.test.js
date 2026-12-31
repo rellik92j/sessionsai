@@ -187,6 +187,26 @@ test('an old base branch that the chosen way has not got, and a file with no val
   assert.deepEqual((await on(none, fresh(LOCAL))).asked.filter((a) => a.input).map((a) => a.value), ['main', '']);
 });
 
+test('a Tests line changed by hand: only the older kind beside the new files shows it, as a word in double braces, and the prompt says that it is a difference', async () => {
+  const two = '- **Tests:** `npm test`, then `npm run lint`';
+  const mine = every((r) => filled(r).replace('- **Tests:** `npm test`', two));
+  const dir = folder(mine, { files: { 'package.json': '{"scripts":{"test":"node --test","lint":"node lint.js"}}' } });
+  const ui = await on(dir, fresh(LOCAL));
+  // Nothing the user sees in the command has the second command, so it is up to the session to name it.
+  assert.deepEqual(ui.asked.filter((a) => a.input).map((a) => a.value), ['main', 'npm test']);
+  assert.doesNotMatch(JSON.stringify(ui.asked), /lint/);
+  for (const role of ['worker', 'reviewer']) {
+    assert.doesNotMatch(read(newIn(dir), `${role}.md`), /lint/);
+    const old = read(newIn(dir), 'template-1', `${role}.md`);
+    assert.equal(old, mine[`${role}.md`].replace(two, '- **Tests:** {{TESTS}}'));
+    assert.deepEqual(old.match(/\{\{\w+\}\}/g), ['{{TESTS}}']);
+  }
+  assert.doesNotMatch(read(newIn(dir), 'template-1', 'orchestrator.md'), /\{\{/);
+  const { prompt } = ui.starts[0];
+  assert.ok(prompt.includes('Every difference is something I added, changed or took out. A word in double braces there marks a line I changed by hand: what mine says on that line is a difference too, like the others.'), prompt);
+  assert.doesNotMatch(prompt, /double braces there is none|value of this folder's/);
+});
+
 test('the project key is asked when the old files name several, or none', async () => {
   const several = folder({ 'worker.md': filled('worker'), 'reviewer.md': filled('reviewer', { key: 'WEB' }) });
   const ui = await on(several, { ...fresh(LOCAL), picks: ['WEB', ...LOCAL.picks] });
@@ -271,6 +291,7 @@ test('the prompt: about the new files, with the old ones, the older kind and the
   for (const part of [
     'The agents in `.claude/agents/` are of an older kind, with how work is done mixed in all through: `worker.md` and `orchestrator.md`.',
     'are in `.claude/agents-new/`. In `.claude/agents-new/template-1/` is the older kind',
+    'A word in double braces there marks a line I changed by hand: what mine says on that line is a difference too, like the others.',
     'Copy `worker.md` and `orchestrator.md` from `.claude/agents-new/` over mine',
     // tailor.md's sentence that these are the exceptions to.
     'Step 5 says to change only the part, and no other file.** Here that has two exceptions',

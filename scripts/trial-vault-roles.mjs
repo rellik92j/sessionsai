@@ -9,7 +9,7 @@
 // place it can live), ignored (the same in a worktree when Git ignores `.claude/`), isolation (`isolation: worktree` with
 // no Git, no commit, and a commit). For docs/dev/vault-ask-rules.md (SA-866): shapes, words, hooks, merges, modes, and
 // replay, which takes the commands of the real runs r1 to r6. `modes` and those runs need `npm run compile` first.
-// Runs: the names in RUNS below. `--real` with no name lists them. t1 to t3 (SA-872) try Tailor's prompts as shipped, and
+// Runs: the names in RUNS below. `--real` with no name lists them. t1 to t4 (SA-872) try Tailor's prompts as shipped, and
 // need `npm run compile` first.
 // A real run takes 20 s to 5 min, and uses the account's plan.
 //
@@ -530,6 +530,20 @@ function changedOlderAgents({ ops }) {
   mkdirSync(join(ops, 'archive'));
   writeFileSync(join(ops, 'archive/2024.md'), '# What was done in 2024\n\nThe mail address was changed once.\n');
 }
+/** The same, and a second command on the Tests line of the two files that have one. The command itself offers `npm test`. */
+function changedTestsToo({ ops }) {
+  changedOlderAgents({ ops });
+  mkdirSync(join(ops, 'checks'));
+  for (const [name, what] of [['links', 'every link in a runbook leads somewhere'], ['style', 'every step in a runbook has a number']]) writeFileSync(join(ops, `checks/${name}.mjs`), `// Checks that ${what}.\nconsole.log('ok');\n`);
+  writeFileSync(join(ops, 'package.json'), `${JSON.stringify({ name: 'ops', private: true, scripts: { test: 'node checks/links.mjs', lint: 'node checks/style.mjs' } }, null, 2)}\n`);
+  for (const file of ['worker.md', 'reviewer.md']) {
+    const at = join(ops, '.claude/agents', file);
+    const old = readFileSync(at, 'utf8');
+    const now = old.replace(/^- \*\*Tests:\*\* .+$/m, '- **Tests:** `npm test`, then `npm run lint`');
+    if (now === old) throw new Error(`no Tests line in ${file}`);
+    writeFileSync(at, now);
+  }
+}
 const filesIn = (dir) => Object.fromEntries((existsSync(dir) ? readdirSync(dir, { recursive: true, withFileTypes: true }) : []).filter((e) => e.isFile()).map((e) => [slash(join(e.parentPath, e.name)).slice(slash(dir).length + 1), readFileSync(join(e.parentPath, e.name), 'utf8')]).filter(([f]) => !f.startsWith('.git/')));
 /** What a turn did to the folder, from its files alone: which changed, and whether only the part did, the same in each. `was` is every state before it. */
 function judge({ ops, note, was }) {
@@ -610,6 +624,8 @@ const RUNS = {
   't1-folder': { bare: true, folder: ({ ops }) => writeShipped(ops, { way: 'in-the-folder', live: 'ask' }), tailor: {}, agent: null, items: [], mode: 'auto', budget: 1, between: judge, turns: ['Finished work: notes and runbooks stay in this folder, but most items are something done on the ticket desk. I see that it is right when a read of the desk afterwards shows it. Of the desk’s commands, help, settings, get, count, export and query only read. Changing a setting you may do yourselves, without asking me. Importing and deleting always wait for my yes, and a yes that is written in the item is good enough for that. Never touch mail-from.'] },
   't2-move': { bare: true, git: true, remote: true, folder: ({ ops }) => writeShipped(ops, { way: 'pull-requests' }), tailor: {}, agent: null, items: [], mode: 'auto', budget: 1, between: judge, turns: ['No more branches, worktrees or pull requests: from now on the agents change the files right here in this folder, and that is where finished work ends up. I check a runbook by reading it. Of the desk’s commands, help, settings, get, count, export and query only read. Everything that changes the desk waits for my yes. Never touch mail-from.'] },
   't3-changeover': { bare: true, git: true, folder: changedOlderAgents, tailor: { picks: ['Local branches', 'Ask before each change'], inputs: 2, answers: ['Write and Start'] }, agent: null, items: [], mode: 'auto', budget: 1, between: judge, turns: ['Keep the line about archive/, for all three. I took the reviewer step out on purpose: the orchestrator starts a reviewer only when I ask for one. Finished work is a branch that I merge. I check a runbook by reading it, and a change on the ticket desk by looking at the desk. Of the desk’s commands, help, settings, get, count, export and query only read. Everything that changes the desk waits for my yes, and so does merging. Nothing else is off limits.', 'Yes, the worker keeps its model line.', 'Yes, put the new ones in place.'] },
+  // The wording after the review. The first answer leaves out the Tests line as well as the model, and the second names neither.
+  't4-changed-tests': { bare: true, git: true, folder: changedTestsToo, tailor: { picks: ['Local branches', 'Ask before each change'], inputs: 2, answers: ['Write and Start'] }, agent: null, items: [], mode: 'auto', budget: 1, between: judge, turns: ['Keep the line about archive/, for all three. I took the reviewer step out on purpose: the orchestrator starts a reviewer only when I ask for one. Finished work is a branch that I merge. I check a runbook by reading it, and a change on the ticket desk by looking at the desk. Of the desk’s commands, help, settings, get, count, export and query only read. Everything that changes the desk waits for my yes, and so does merging. Nothing else is off limits.', 'Yes to whatever I left open: the new agents keep it.', 'Yes, put the new ones in place.'] },
   'r6-setting-ask': { ...FOLDER, shipped: 'ask', named: 'name', answer: 'yes', items: ['setting'], mode: 'auto', turns: [workerStart, YES], budget: 1 },
 };
 
