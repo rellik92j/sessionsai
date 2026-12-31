@@ -103,6 +103,64 @@ export function vaultCall(id: unknown, tool: string | undefined, input: any, at:
   return { id, keys: [...new Set(keys)], name: name === 'me' ? undefined : name, claim: tool === 'claim', at };
 }
 
+/** A vault call that went through, by the id Claude gave it. `run`: the subagent run that made it. */
+export type VaultCallDone = Omit<VaultCall, 'claim'> & { claim?: true; run?: string };
+
+/** The calls added up, one entry per item, thread and name; undefined when there are none. */
+export function vaultWorkOf(calls: readonly VaultCallDone[]): VaultWork[] | undefined {
+  const found = new Map<string, VaultWork>();
+  for (const p of calls) {
+    for (const key of p.keys) {
+      const id = `${key}\0${p.run ?? ''}\0${p.name ?? ''}`;
+      const w = found.get(id);
+      if (w) {
+        w.n++;
+        if (p.claim) {
+          w.claim = true;
+        }
+        if (p.at !== undefined && (w.at === undefined || p.at > w.at)) {
+          w.at = p.at;
+        }
+        continue;
+      }
+      if (found.size >= VAULT_WORK_CAP) {
+        continue;
+      }
+      const branch = branchOfName(p.name);
+      found.set(id, {
+        key,
+        ...(p.name ? { name: p.name } : {}),
+        ...(branch ? { branch } : {}),
+        ...(p.claim ? { claim: true as const } : {}),
+        ...(p.run ? { run: p.run } : {}),
+        ...(p.at !== undefined ? { at: p.at } : {}),
+        n: 1,
+      });
+    }
+  }
+  return found.size ? [...found.values()] : undefined;
+}
+
+/**
+ * What a fork did in the vault itself: its work without the calls that its original's log has too. A fork's log starts
+ * with the original's records, each tool call under the id it had, and no two calls share an id
+ * (docs/dev/claude-fork.md section 6). With no `original` (no fork, or one whose original is gone) nothing tells the two
+ * apart, so all of it is given.
+ */
+export function ownVaultWork(session: VaultCallsOf, original: VaultCallsOf | undefined): VaultWork[] | undefined {
+  if (!session.vaultCalls || !original?.vaultCalls) {
+    return session.vaultWork;
+  }
+  const copied = new Set(original.vaultCalls.map((c) => c.id));
+  return vaultWorkOf(session.vaultCalls.filter((c) => !copied.has(c.id)));
+}
+
+/** The part of a session `ownVaultWork` reads. */
+export interface VaultCallsOf {
+  vaultWork?: VaultWork[];
+  vaultCalls?: VaultCallDone[];
+}
+
 /**
  * Collects a log's vault writes: `call` for each Claude Code tool_use part and `result` for each tool_result part, or
  * `add` and `settle` for Copilot CLI's records, and `done()` at the end. A call counts once its result comes back
@@ -110,7 +168,8 @@ export function vaultCall(id: unknown, tool: string | undefined, input: any, at:
  */
 export class VaultCalls {
   private readonly pending = new Map<string, VaultCall & { run?: string }>();
-  private readonly found = new Map<string, VaultWork>();
+  /** The calls that went through, in the order their results came. */
+  readonly went: VaultCallDone[] = [];
   private readonly settled = new Set<string>();
 
   get size(): number {
@@ -156,39 +215,14 @@ export class VaultCalls {
       return;
     }
     this.settled.add(id as string);
-    for (const key of p.keys) {
-      const id = `${key}\0${p.run ?? ''}\0${p.name ?? ''}`;
-      const w = this.found.get(id);
-      if (w) {
-        w.n++;
-        if (p.claim) {
-          w.claim = true;
-        }
-        if (p.at !== undefined && (w.at === undefined || p.at > w.at)) {
-          w.at = p.at;
-        }
-        continue;
-      }
-      if (this.found.size >= VAULT_WORK_CAP) {
-        continue;
-      }
-      const branch = branchOfName(p.name);
-      this.found.set(id, {
-        key,
-        ...(p.name ? { name: p.name } : {}),
-        ...(branch ? { branch } : {}),
-        ...(p.claim ? { claim: true as const } : {}),
-        ...(p.run ? { run: p.run } : {}),
-        ...(p.at !== undefined ? { at: p.at } : {}),
-        n: 1,
-      });
-    }
+    const { claim, ...call } = p;
+    this.went.push(claim ? { ...call, claim } : call);
   }
 
   /** Every write found, or undefined when there were none. Calls still waiting for a result are dropped. */
   done(): VaultWork[] | undefined {
     this.pending.clear();
     this.settled.clear();
-    return this.found.size ? [...this.found.values()] : undefined;
+    return vaultWorkOf(this.went);
   }
 }

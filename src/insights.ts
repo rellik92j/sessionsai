@@ -3,7 +3,7 @@
 // No VS Code imports here so it can be unit-tested with plain Node.
 
 import { SubagentRun, TranscriptEntry, TranscriptPart, TurnStats } from './sessionParser';
-import { Commit, PR_URL, changedFilesOf, commitsOf, fileAccess, fileKey, isCommitCommand, isHistoryCommand, isPrCreateCommand, isShellTool, projectFileOf, readFileOf, skillCallLoaded } from './tools';
+import { Commit, PR_URL, changedFilesOf, commitsOf, fileAccess, fileKey, isCommitCommand, isHistoryCommand, isPrCreateCommand, isShellTool, mcpServerOf, projectFileOf, readFileOf, skillCallLoaded } from './tools';
 
 export { commitSubject, type Commit } from './tools';
 
@@ -282,9 +282,10 @@ export function collectInsights(entries: TranscriptEntry[], logged: Iterable<str
         tool.failed++;
         failedTools++;
       }
-      const mcpServer = /^mcp__(.+?)__/.exec(p.name)?.[1];
+      const mcpServer = mcpServerOf(p);
       if (mcpServer) {
-        const label = mcpServer.replace(/^claude_ai_|^plugin_/, '').replace(/_/g, ' ');
+        const { server, kind } = mcpServer;
+        const label = kind === 'prefix' ? server.replace(/^claude_ai_|^plugin_/, '').replace(/_/g, ' ') : server;
         bump(mcp, label, () => ({ name: label, count: 0 }));
       }
       if (!failed) {

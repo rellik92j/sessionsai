@@ -534,6 +534,7 @@ function markedLog(log) {
 const MID_TURN = 'Also check the docs when you are done.';
 const SPECIAL_PROMPT = 'E2E transcript special messages';
 const RUN_PROMPT = 'E2E transcript subagent run';
+const FORK_RUN_PROMPT = 'E2E transcript run copied into a fork';
 const AGENT = 'a1e2e2e2e2e2e2e2e';
 
 function specialLog(log) {
@@ -560,8 +561,8 @@ function runCall(log, at) {
   });
 }
 
-function runLog(log) {
-  log.user(0, RUN_PROMPT);
+function runLog(log, prompt = RUN_PROMPT) {
+  log.user(0, prompt);
   log.text(5, 'A subagent checks the release first.');
   runCall(log, 10);
   log.text(65, 'The checker is done.');
@@ -1924,6 +1925,34 @@ export default {
         const back = await transcript(ctx);
         assert(await back.$('#composer'), 'Back to session shows the session with its message box');
         assert(/A subagent checks the release first/.test(await back.innerText('.conversation')), 'the session is back');
+      },
+    },
+    {
+      // SA-785: a fork has the call of a subagent the original ran, and the run's log stays in the original's folder.
+      name: 'transcript-subagent-run-in-fork',
+      prompt: FORK_RUN_PROMPT,
+      log: (info) => logOf(info, (log) => runLog(log, FORK_RUN_PROMPT)),
+      files: runFiles,
+      async run(ctx) {
+        const original = logPath(ctx.s, ctx.id);
+        const fork = { ...ctx, id: `f0f0f0f0${ctx.id.slice(8)}`, title: 'E2E the fork with a copied run' };
+        const own = [
+          { type: 'derived-from', v: 1, sessionId: fork.id, sessions: [{ type: 'claude_code_session', id: ctx.id, via: 'fork' }] },
+          { type: 'custom-title', sessionId: fork.id, customTitle: fork.title },
+        ];
+        const copied = readFileSync(original, 'utf8').split(ctx.id).join(fork.id);
+        writeFileSync(path.join(path.dirname(original), `${fork.id}.jsonl`), own.map((r) => JSON.stringify(r) + '\n').join('') + copied);
+        await waitFor("the fork's card", async () => (await (await sidebar(fork)).$$(`.card[data-id$=":${fork.id}"]`)).length === 1, 20_000);
+        await openTranscript(fork);
+        assert((await text(fork, '.msg.subagent .subagent-open'))[0] === 'Open run', "the copied run's block has no Open run button in the fork");
+        assert((await text(fork, '.msg.subagent .msg-meta .subagent-model'))[0] === 'Sonnet · high', "the block does not show the run's model and effort");
+        assert((await count(fork, `.subagent-row[data-agent="${AGENT}"]`)) === 1, "the run's row in Session details does not open it");
+        await (await page(fork)).click('.msg.subagent .subagent-open');
+        const run = await frameWith(ctx.page, 'body.subagent-run', 'the subagent run');
+        assert(/Checked every item on the release list/.test(await run.innerText('.conversation')), "the run does not show the subagent's own log");
+        assert((await run.innerText('.chip.parent')).trim() === fork.title, 'the way back does not name the fork');
+        await run.click('.topbar [data-cmd="openParent"]');
+        assert(await (await transcript(fork)).$('#composer'), 'Back to session does not show the fork again');
       },
     },
     {

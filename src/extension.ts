@@ -483,6 +483,7 @@ export function activate(context: vscode.ExtensionContext): void {
   // set), once its sessions are drawn; the rows, the transcripts and the item panels read the links from here.
   const vaultLinks = new SessionVaultLinks({
     host: agentVaultHost,
+    sessions: () => model.allSessions,
     folder: () => vscode.workspace.getConfiguration(CONFIG).get<string>(VAULT_FOLDER_SETTING, '') ?? '',
   });
   context.subscriptions.push({ dispose: () => vaultLinks.dispose() });

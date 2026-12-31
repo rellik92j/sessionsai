@@ -404,6 +404,37 @@ function writeCopilotAgentMessages(s, folder) {
   utimesSync(file, new Date(start + 41_000), new Date(start + 41_000));
 }
 
+// A Copilot CLI session that called tools of two MCP servers (SA-741), in the record shapes of
+// test/fixtures/copilot-cli-mcp. Its title and text avoid the other sessions' search words.
+const MCP = 'e2e0070a-0000-4000-8000-000000000741';
+const MCP_TITLE = 'Omcp Copilot notes from two servers';
+
+function writeCopilotMcp(s, folder) {
+  const dir = path.join(s.copilot, 'session-state', MCP);
+  mkdirSync(dir, { recursive: true });
+  const start = NOW - DAY - 3 * 3600 * 1000;
+  const at = (sec) => new Date(start + sec * 1000).toISOString();
+  let n = 0;
+  const rec = (sec, type, data) => ({ type, data, id: `om${String(++n).padStart(4, '0')}`, timestamp: at(sec) });
+  const call = (sec, id, name, mcpServerName, mcpToolName) => [
+    rec(sec, 'assistant.message', { messageId: `m-${id}`, model: 'claude-sonnet-4.5', content: '', toolRequests: [{ toolCallId: id, name, arguments: {}, type: 'function', toolTitle: mcpToolName, mcpServerName, mcpToolName }] }),
+    rec(sec, 'tool.execution_start', { toolCallId: id, toolName: name, arguments: {}, turnId: '0', toolTitle: mcpToolName, readOnly: true, mcpServerName, mcpConfigServerName: mcpServerName, mcpTransport: 'stdio', mcpConfigSource: 'user', mcpToolName }),
+    rec(sec + 1, 'tool.execution_complete', { toolCallId: id, success: true, result: { content: 'One note found.' } }),
+  ];
+  const records = [
+    rec(0, 'session.start', { sessionId: MCP, version: 1, producer: 'copilot-agent', copilotVersion: '1.0.123', context: { cwd: folder } }),
+    rec(5, 'user.message', { content: 'Omcp collect the notes', attachments: [] }),
+    ...call(6, 'call_mcp_1', 'my_wiki-search', 'my_wiki', 'search'),
+    ...call(8, 'call_mcp_2', 'team-docs-server-read-note', 'team-docs-server', 'read-note'),
+    ...call(10, 'call_mcp_3', 'team-docs-server-read-note', 'team-docs-server', 'read-note'),
+    rec(12, 'assistant.message', { messageId: 'm-end', model: 'claude-sonnet-4.5', content: 'Omcp the notes are collected.', toolRequests: [] }),
+  ];
+  const file = path.join(dir, 'events.jsonl');
+  writeFileSync(file, records.map((r) => JSON.stringify(r)).join('\n') + '\n');
+  writeFileSync(path.join(dir, 'workspace.yaml'), [`id: ${MCP}`, `cwd: ${folder}`, `summary: "${MCP_TITLE}"`, `created_at: ${at(0)}`, `updated_at: ${at(12)}`, ''].join('\n'));
+  utimesSync(file, new Date(start + 12_000), new Date(start + 12_000));
+}
+
 /** Writes the sessions into the sandbox. Run by the runner once, before VS Code starts. */
 function seed(s) {
   const cli = path.join(s.dir, 'work', 'otools-cli');
@@ -414,6 +445,8 @@ function seed(s) {
   const subagents = path.join(s.dir, 'work', 'osubagents-cli');
   const todos = path.join(s.dir, 'work', 'otodos-cli');
   const agentmsg = path.join(s.dir, 'work', 'oagentmsg-cli');
+  const mcp = path.join(s.dir, 'work', 'omcp-cli');
+  mkdirSync(mcp, { recursive: true });
   mkdirSync(subagents, { recursive: true });
   mkdirSync(todos, { recursive: true });
   mkdirSync(agentmsg, { recursive: true });
@@ -430,6 +463,7 @@ function seed(s) {
   writeCopilotSubagents(s, subagents);
   writeCopilotTodos(s, todos);
   writeCopilotAgentMessages(s, agentmsg);
+  writeCopilotMcp(s, mcp);
 }
 
 // ---------- steps ----------
@@ -1056,6 +1090,32 @@ const scenarios = [
           writeFileSync(log, original);
           writeTodosDb(ctx.s, TODO_ROWS);
           await closeTab(ctx.page, TODOS_TITLE).catch(() => undefined);
+        }
+      });
+    },
+  },
+  {
+    name: 'other-tools-copilot-mcp-servers',
+    prompt: 'E2E other tools copilot mcp servers',
+    async run(ctx) {
+      await withEveryTool(ctx, async (side) => {
+        await searchShows(side, 'source:copilot omcp', [MCP]);
+        const frame = await open(ctx, side, MCP, MCP_TITLE);
+        try {
+          if (!(await frame.$eval('body', (b) => b.classList.contains('side-open')))) await frame.click('#side-toggle');
+          await waitFor('the details panel', async () => frame.isVisible('#side-body'));
+          const read = () =>
+            frame.evaluate(() => {
+              const s = document.querySelector('#side-body details[data-section="mcp"]');
+              return s && [...s.querySelectorAll('.side-row')].map((r) => (r.textContent || '').replace(/\s+/g, ' ').trim());
+            });
+          let rows;
+          await waitFor('the MCP servers section', async () => !!(rows = await read()), 10_000);
+          // The most called first, each by its own name: neither split at a hyphen nor with its underscore made a space.
+          assert(JSON.stringify(rows) === '["team-docs-server×2","my_wiki"]', `the MCP server rows read ${JSON.stringify(rows)}`);
+          assert(await frame.isVisible('#side-body details[data-section="mcp"] .side-row'), 'the MCP servers section is there but its rows are not shown');
+        } finally {
+          await closeTab(ctx.page, MCP_TITLE).catch(() => undefined);
         }
       });
     },

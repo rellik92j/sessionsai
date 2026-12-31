@@ -1565,6 +1565,14 @@ afterwards):
   1.0.123's help says. `--resume` is documented for existing sessions only.
 - Shapes are in `test/fixtures/copilot-mcp-status/` (synthetic ids and text).
 
+**An MCP call in the log (SA-741).** Copilot CLI names the tool `<server>-<tool>`, which can't be split: `a-b-c` can be
+server `a` or `a-b`. In 1.0.123 the message's tool request and `tool.execution_start` both also have `mcpServerName` and
+`mcpToolName` (the start has `mcpConfigServerName`, `mcpConfigSource` and `mcpTransport` too), and Session details and the
+handoff take the server from `mcpServerName`. Copilot CLI's changelog has the names on `tool.execution_start` from 0.0.393;
+a call without them lists no server. Not checked: what `mcpServerName` holds for a server whose name Copilot CLI changes
+to make a tool name, and calls of GitHub's own server. Shapes are in `test/fixtures/copilot-cli-mcp/` (synthetic names,
+ids and text).
+
 ## Long-lived modes: ACP and the SDK runtime (SA-344)
 
 Chat here's prompt mode (above) cannot ask for approval, take a message into a running turn, or rewind. Copilot CLI has
