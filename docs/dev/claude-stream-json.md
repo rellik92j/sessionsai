@@ -872,11 +872,14 @@ once when a `setMode` grant or a plan approval is sent, and from every `init` af
 
 **Which mode the next process starts in (SA-829):** the newest one, whatever changed it: a pick, Claude entering Plan by
 itself, a plan approved into a mode, or a turn in a terminal. It is always the one the picker shows.
-- A pick no process has run in yet is kept. One that has been used gives way to a newer change.
+- A pick no process has run in yet is kept, but only by its tab: closing the tab drops it. One that has been used gives
+  way to a newer change. From then on the session's mode is always passed, also when the settings files give the same.
 - A grant's `setMode` is the exception. When its process exits by itself, the picker goes back to the mode before the
-  grant. After End chat the log's last mode counts (SA-312), the grant's included.
+  grant. After End chat the log's last mode counts (SA-312), the grant's included, unless a picked mode has been used in
+  the session: then the mode before the grant stands there too.
 - With no mode picked or recorded, no `--permission-mode` is passed. If the settings files give another mode by the
-  next start than the picker shows, the shown one is passed, or Ask me if the picker has no entry for it.
+  next start than the picker shows, the stricter of the two is passed, and the picker shows it before the process
+  starts. One the picker has no entry for counts as Ask me.
 - The log's mode records have no time, so the chat counts them (`SessionInfo.modeNotes`): more of them than when the
   chat's process ended means a newer change. For a change made elsewhere while that process still ran, the order can't be
   told, and the stricter mode is used (Plan, Ask me, Accept edits, Auto).

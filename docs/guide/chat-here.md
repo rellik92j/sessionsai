@@ -184,7 +184,7 @@ To start every chat in one mode whatever your Claude Code settings say, for exam
 
 Changing between Ask me and Decline prompts takes effect at once; changing to any other mode restarts Claude Code between turns. The mode button always shows the mode your next message runs in.
 
-A mode you pick is kept until a chat has used it. From then on, the newest change counts, whoever made it. If Claude goes into Plan by itself, you approve a plan into Accept edits, or you change the mode in a terminal after the chat ended, the next chat starts in that mode, and so does a fork of the session. If it can't be told which change came last, the stricter mode is used. If your Claude Code settings change while the tab is open, the next chat still starts in the mode the button shows.
+A mode you pick is kept until a chat has used it, or you close the tab. Once it has been used, the newest change counts, whoever made it. If Claude goes into Plan by itself, you approve a plan into Accept edits, or you change the mode in a terminal after the chat ended, the next chat starts in that mode, and so does a fork of the session. If it can't be told which change came last, the stricter mode is used. If your Claude Code settings change while the button shows the mode they give, the next message runs in the stricter of the old and the new one, and the button changes to it before the message goes out.
 
 ### Permission cards
 
@@ -211,7 +211,7 @@ Both diffs open in VS Code's text diff editor, even for a file type you have set
 
 ### Allow for this session
 
-When Claude Code offers a standing permission for the request, the card also has **Allow for this session**. It lets the call run and grants what the card lists (for example every call of a tool, or access to a folder) for as long as this chat runs, so you aren't asked again. The grant ends when you close the tab, press **End chat** or change the permission mode, and nothing is written to your settings files. A mode it switched to stays the session's last mode, though, so after **End chat** the next chat starts in it (see [Where the pickers start](#where-the-pickers-start)), without the grant's other permissions. If Claude Code exits by itself instead, the button goes back to the mode you were in before.
+When Claude Code offers a standing permission for the request, the card also has **Allow for this session**. It lets the call run and grants what the card lists (for example every call of a tool, or access to a folder) for as long as this chat runs, so you aren't asked again. The grant ends when you close the tab, press **End chat** or change the permission mode, and nothing is written to your settings files. A mode it switched to stays the session's last mode, though, so after **End chat** the next chat starts in it (see [Where the pickers start](#where-the-pickers-start)), without the grant's other permissions. If Claude Code exits by itself instead, the button goes back to the mode you were in before. If you have picked a mode in the session and used it, the button goes back in both cases.
 
 ### Always allow in settings.local.json
 
