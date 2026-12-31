@@ -68,6 +68,8 @@ If two Claude Code processes write to the same session at once, its log forks in
 
 If a Claude Code conversation was rewound (with `/rewind` in a terminal, or by resuming it at an earlier message), the turns after that point are no longer part of the conversation: Claude does not see them, and neither does the transcript. They are left out, and one line, such as "Rewound: 2 later prompts left out of the conversation", marks where they were. A prompt taken back before its reply arrived is left out the same way. The sidebar leaves them out too: they don't count in the session's prompts, aren't shown as its last prompt, and a search doesn't find the session by their text. A session rewound to its very first prompt keeps that prompt as its title. A handoff (**Continue in New Session**) quotes only prompts and replies still in the conversation, though it still lists files those turns changed, since the changes may still be on disk. What those turns cost still counts in the session's usage and cost.
 
+To go on from an earlier message without losing what came after it, use [Fork from here](chat-here.md#fork-from-an-earlier-message) on that message.
+
 ## Search in a transcript
 
 If you opened the transcript from a [search](sidebar-and-search.md#search), your search words are highlighted and it starts at the first match. Step through matches with F3 / Shift+F3, and press Esc to clear them. Messages that arrive while the transcript is open are highlighted and counted too.
