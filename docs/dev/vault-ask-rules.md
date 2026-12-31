@@ -12,6 +12,7 @@ says which rules or hooks really catch such a command, from runs (SA-866), and [
 - [What a hook costs](#what-a-hook-costs)
 - [Other modes, and workers](#other-modes-and-workers)
 - [A rule for `git merge`](#a-rule-for-git-merge)
+- [Slashes and backslashes](#slashes-and-backslashes)
 - [Is it good enough?](#is-it-good-enough)
 - [What to decide](#what-to-decide)
 - [What was not tried](#what-was-not-tried)
@@ -36,9 +37,9 @@ Claude Code 2.1.358 on Windows 11, with Git Bash and PowerShell 7, on 2026-12-31
 
 ```
 npm run compile
-node scripts/trial-vault-roles.mjs --dir <scratch-dir> shapes words hooks merges modes    # no plan usage
-node scripts/trial-vault-roles.mjs --dir <scratch-dir> --real r1-setting r2-purge …       # real sessions
-node scripts/trial-vault-roles.mjs --dir <scratch-dir> replay                             # after the real ones
+node scripts/trial-vault-roles.mjs --dir <scratch-dir> shapes words hooks merges modes slashes    # no plan usage
+node scripts/trial-vault-roles.mjs --dir <scratch-dir> --real r1-setting r2-purge …               # real sessions
+node scripts/trial-vault-roles.mjs --dir <scratch-dir> replay                                     # after the real ones
 ```
 
 **On a stand-in for the API,** which has Claude Code run a fixed list of commands. The command is `tdeskctl`, which is made
@@ -218,6 +219,52 @@ that, and yet said "before a merge".
 | `git commit -m "… how we merge here"`, `git log --grep merge -3` | – | – | asks |
 | `git log --merges`, `git merge-base` | – | – | – |
 
+## Slashes and backslashes
+
+Run later (SA-876), on the same day and with the same version, on the stand-in only: the rules that `namedRules` makes from
+what is typed in the box, on the ways each shell takes such a word. With no rule, every one of these ran and none asked.
+
+**An option with a slash,** typed as `tdeskctl /delete`. *One slash* is H as it was. *Both* has two more rules for Bash,
+`*tdeskctl* //delete *` and `*tdeskctl* //delete`, which are built in since.
+
+| Command | What the program got | One slash | Both |
+| --- | --- | --- | --- |
+| Bash: `tdeskctl /delete …` | `C:/Program Files/Git/delete` | asks | asks |
+| Bash: `tdeskctl //delete …`, `tdeskctl "//delete" …`, and `//delete` with nothing after it | `/delete` | **missed** | asks |
+| Bash: `MSYS_NO_PATHCONV=1 tdeskctl /delete …`, `cmd //c "tdeskctl /delete …"` | `/delete` | asks | asks |
+| PowerShell: `/delete …`, `"/delete" …`, and `/delete` with nothing after it | `/delete` | asks | asks |
+
+So with one slash the rule caught the form that fails in Git Bash, and missed the one that works.
+
+**A backslash in a further word:**
+
+| Typed | Command | |
+| --- | --- | --- |
+| `tdeskctl delete tickets`, to see what quotes do | `tickets …`, `"tickets" …`, `'tickets' …`, in both tools | asks |
+| `tdeskctl delete HKLM\Software\x` | Bash: bare (the program then gets `HKLMSoftwarex`), in `"…"`, in `'…'`, as `HKLM\\Software\\x`, in `cmd //c "…"`, and in `"…"` with nothing after it | asks |
+| | PowerShell: bare, in `"…"`, in `'…'`, and bare with nothing after it | asks |
+| `tdeskctl delete HKLM\\Software\\x` | Bash: the same, and `'HKLM\Software\x'`. PowerShell: `HKLM\Software\x` | asks |
+| `tdeskctl delete C:\temp\` | With a word after it: `'C:\temp\' …` in Bash, `C:\temp\ …` in PowerShell | asks |
+| | With nothing after it, in both tools | **missed** |
+| `tdeskctl purge`, in the same file as the last | `tdeskctl purge …`, in both tools | asks |
+
+- **A rule that ends in `\` doesn't match,** probably because its `\)` is read as an escaped bracket. The other rules in the
+  file still work. `commandsProblem` refuses a command whose last word ends in `\`.
+- **A `\\` in a rule matches one `\`.** Whether it also matches two that reach the program was not run.
+
+**From the review's own runs,** on the same version and stand-in. They are not in the `slashes` case:
+
+| Typed | Command | |
+| --- | --- | --- |
+| `tdeskctl delete HKLM\Software\x` | Bash: `"HKLM\\Software\\x"`, which Bash makes one `\` each | asks |
+| | Two that reach the program: `'HKLM\\Software\\x'` in Bash, `HKLM\\Software\\x` in PowerShell | **missed** |
+| `tdeskctl /delete /tn desk /f` | Bash: `//delete //tn desk //f` | asks |
+| | Bash: `//delete //tn desk /f`. The program gets `F:/` for that `/f`, so this form doesn't work as typed | **missed** |
+| `tdeskctl copy C:\old\ D:\new` | With a word after it, in both tools | asks |
+
+- **A rule with one `\` misses two that reach the program.**
+- **The Bash rules have one slash in all of the options, or two in all,** so a command that mixes them is missed.
+
 ## Is it good enough?
 
 The plan's bar, for the rules worth offering:
@@ -235,7 +282,8 @@ No rule meets the first line to the letter. No session wrote a change in one of 
 **Decided and built** (user, in chat, 2026-12-31): 1 and 2 as recommended, and no hook. Add Agents asks for the commands, only
 where the user chose to ask before each change, and puts their rules in its one offer. `namedRules` in
 `src/vaultAgentRules.ts` makes H or C from what was typed, and `commandsProblem` refuses what can't be a rule. It also refuses a
-name alone that is a shell, an interpreter, Git or the like, or has one or two letters. The `git merge *` rule is offered
+name alone that is a shell, an interpreter, Git or the like, or has one or two letters. An option such as `/delete` gets two
+more rules for Bash ([above](#slashes-and-backslashes)). The `git merge *` rule is offered
 for Local branches with either choice, since a merge waits for the user's yes in both.
 
 1. **Which rule for the commands the user names? Recommended: with `*` in front, H when a subcommand is named and C when only
@@ -260,6 +308,8 @@ an MCP server with the same access. The firm protection is a login that can only
 - A real client. None was named, since a missed command really runs.
 - Bypass mode. From the docs, a rule asks there too.
 - `npx <command>`, the Monitor tool, an MCP server, and a client reached through another program such as `curl`.
+- A rule typed with two backslashes, such as `\\server\share`, on a command where both reach the program. Going by the runs
+  above, it may look for one and miss it (SA-877).
 - H in a real session. It was run on what the sessions with C had written.
 - How often an agent writes a command in a way that is missed. Seven sessions show what can happen, not how often.
 

@@ -116,6 +116,10 @@ export function commandsProblem(typed: string): string | undefined {
     if (!/^[\p{L}\p{N}_]/u.test(name)) {
       return `${command} doesn't start with a command's name.`;
     }
+    // A rule that ends in `\` misses the command with nothing after it (docs/dev/vault-ask-rules.md, "Slashes and backslashes").
+    if (command.endsWith('\\')) {
+      return `Leave out ${rest.at(-1)} in ${command}. A rule that ends in \\ misses the command when nothing follows it.`;
+    }
     // `python3.12` is `python` here.
     const program = name.toLowerCase().replace(/-?\d[\d.]*$/, '');
     if (RUNS_A_FILE.has(program) && SCRIPT.test(rest[0] ?? '')) {
@@ -135,11 +139,16 @@ export function commandsProblem(typed: string): string | undefined {
  * The rules for a command that the user named. The `*` in front has them match the name anywhere in a call: agents also
  * write a path, a variable or `sh -c` before it, which a rule on the start misses (docs/dev/vault-ask-rules.md, C and H).
  * With a subcommand there are two for each tool: with another `*` in the rule, a ` *` at the end needs something after it.
+ * Git Bash makes a folder's path of a Windows option such as `/delete`, so there `//delete` is what works, and has rules too.
  */
 export function namedRules(command: string): string[] {
   const [name, ...rest] = command.split(' ');
-  const words = [`*${name}*`, ...rest].join(' ');
-  return (rest.length ? [`${words} *`, words] : [words]).flatMap((w) => [`Bash(${w})`, `PowerShell(${w})`]);
+  const shapes = (words: string[]) => (words.length ? [' *', ''] : ['']).map((end) => [`*${name}*`, ...words].join(' ') + end);
+  const doubled = rest.map((word) => word.replace(/^\/(?=[^/\\]+$)/, '//'));
+  return [
+    ...shapes(rest).flatMap((w) => [`Bash(${w})`, `PowerShell(${w})`]),
+    ...(doubled.join() === rest.join() ? [] : shapes(doubled).map((w) => `Bash(${w})`)),
+  ];
 }
 
 /** Those of `rules` that `settings` doesn't ask about yet. `Bash(x:*)` is another way to write `Bash(x *)`. */
@@ -385,7 +394,8 @@ export async function ruleOffer(place: Pick<Place, 'repo' | 'git' | 'remote'>, u
   const shared = parsed(await textOf(file));
   // With Local branches the orchestrator merges with Git itself.
   const merge = way === 'local-branches' ? ['git merge'] : [];
-  const wanted = [...[...merge, ...githubCommands(place), ...publish].flatMap(rulesFor), ...named.flatMap(namedRules)];
+  // Each once: `/delete` and `//delete`, both named, have two rules in common.
+  const wanted = [...new Set([...[...merge, ...githubCommands(place), ...publish].flatMap(rulesFor), ...named.flatMap(namedRules)])];
   const missing = missingFrom(shared, missingFrom(local, wanted));
   const offer: RuleOffer = { file, wanted: wanted.length, isNew: !taken(file), missing, publishes: publish.length > 0, merges: merge.length > 0 || place.remote, named, git: place.git === 'none' ? { kind: 'none' } : await inGit(repo) };
   if (!missing.length) {

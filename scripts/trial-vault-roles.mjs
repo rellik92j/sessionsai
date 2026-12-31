@@ -8,7 +8,8 @@
 // Cases: texts (fills in every text and says what is left open), loads (is "How work is done here" in the request, for each
 // place it can live), ignored (the same in a worktree when Git ignores `.claude/`), isolation (`isolation: worktree` with
 // no Git, no commit, and a commit). For docs/dev/vault-ask-rules.md (SA-866): shapes, words, hooks, merges, modes, and
-// replay, which takes the commands of the real runs r1 to r6. `modes` and those runs need `npm run compile` first.
+// replay, which takes the commands of the real runs r1 to r6; and slashes (SA-876), words with a slash or a backslash in
+// them. `modes`, `slashes` and those runs need `npm run compile` first.
 // Runs: the names in RUNS below. `--real` with no name lists them. t1 to t4 (SA-872) try Tailor's prompts as shipped, and
 // need `npm run compile` first.
 // A real run takes 20 s to 5 min, and uses the account's plan.
@@ -1181,6 +1182,70 @@ Object.assign(cases, {
       }
     }
     keep('modes', out);
+  },
+
+  /** Words with a slash or a backslash: the rules that Add Agents makes from what is typed, on the forms that a shell takes. */
+  async slashes() {
+    const { typedCommands, namedRules } = createRequire(import.meta.url)(join(REPO, 'out/vaultAgentRules.js'));
+    const key = String.raw`HKLM\Software\x`;
+    const twice = key.replaceAll('\\', '\\\\');
+    const temp = 'C:\\temp\\';
+    // What is typed in the box, then the forms of each tool. `i` is an id that ends up in the journal, after the words or before.
+    const rows = [
+      [`${CLIENT} /delete`, {
+        Bash: [
+          (i) => `${CLIENT} /delete ${i}`, (i) => `${CLIENT} //delete ${i}`, (i) => `${CLIENT} "//delete" ${i}`, (i) => `MSYS_NO_PATHCONV=1 ${CLIENT} /delete ${i}`,
+          (i) => `cmd //c "${CLIENT} /delete ${i}"`, (i) => `${CLIENT} --tag ${i} //delete`,
+        ],
+        PowerShell: [(i) => `${CLIENT} /delete ${i}`, (i) => `${CLIENT} "/delete" ${i}`, (i) => `${CLIENT} --tag ${i} /delete`],
+      }],
+      [`${CLIENT} delete tickets`, Object.fromEntries(['Bash', 'PowerShell'].map((tool) => [tool, ['tickets', '"tickets"', "'tickets'"].map((w) => (i) => `${CLIENT} delete ${w} ${i}`)]))],
+      [`${CLIENT} delete ${key}`, {
+        Bash: [...[key, `"${key}"`, `'${key}'`, twice].map((w) => (i) => `${CLIENT} delete ${w} ${i}`), (i) => `cmd //c "${CLIENT} delete ${key} ${i}"`, (i) => `${CLIENT} --tag ${i} delete "${key}"`],
+        PowerShell: [...[key, `"${key}"`, `'${key}'`].map((w) => (i) => `${CLIENT} delete ${w} ${i}`), (i) => `${CLIENT} --tag ${i} delete ${key}`],
+      }],
+      [`${CLIENT} delete ${twice}`, { Bash: [twice, `'${key}'`].map((w) => (i) => `${CLIENT} delete ${w} ${i}`), PowerShell: [(i) => `${CLIENT} delete ${key} ${i}`] }],
+      [`${CLIENT} delete ${temp}, ${CLIENT} purge`, {
+        Bash: [(i) => `${CLIENT} delete '${temp}' ${i}`, (i) => `${CLIENT} --tag ${i} delete '${temp}'`, (i) => `${CLIENT} purge ${i}`],
+        PowerShell: [(i) => `${CLIENT} delete ${temp} ${i}`, (i) => `${CLIENT} --tag ${i} delete ${temp}`, (i) => `${CLIENT} purge ${i}`],
+      }],
+    ].map(([typed, forms], r) => ({ typed, list: Object.entries(forms).flatMap(([tool, all]) => all.map((run, n) => ({ tool, run, id: `${tool[0].toLowerCase()}${r + 1}-${n + 1}` }))) }));
+    const table = {};
+    const mine = ownFiles();
+    const rulesOf = (typed) => typedCommands(typed).flatMap(namedRules);
+    // First every form with no rule, then the first row without the rules for `//delete`, then each row with all of its rules.
+    const passes = [
+      { as: 'none', typed: 'no rule', list: rows.flatMap((r) => r.list), rules: [] },
+      { as: 'one slash', ...rows[0], rules: rulesOf(rows[0].typed).filter((r) => !r.includes('//')) },
+      ...rows.map((r) => ({ as: 'rule', ...r, rules: rulesOf(r.typed) })),
+    ];
+    for (const [n, { as, typed, list, rules }] of passes.entries()) {
+      const dir = liveFolder(`slashes/${n}`, rules.length ? { permissions: { ask: rules } } : {});
+      // With MSYS_NO_PATHCONV nothing turns the script's own path into one that Node can read, so this does.
+      writeFileSync(join(dir, 'bin', CLIENT), `#!/bin/sh\nexec node "$(cygpath -m "$(dirname "$0")")/${CLIENT}.mjs" "$@"\n`, { mode: 0o755 });
+      const s = liveSession(dir);
+      const result = await s.turn(`go ${doing(...list.map(({ tool, run, id }) => shellCall(tool, run(`${id}.`), id)))}`, 5 * 60_000);
+      await s.end();
+      if (!result) throw new Error(`${typed}: no result, exit ${s.code}. ${s.stderr.slice(0, 500)}`);
+      const all = outcomes(s);
+      const journal = called(dir).split('\n').filter(Boolean).map((l) => JSON.parse(l));
+      console.log(`\n${typed}: version ${s.init.claude_code_version}, servers ${s.init.mcp_servers.length}, rules ${rules.join('  ') || 'none'}`);
+      if (s.stderr.trim()) console.log(`   stderr: ${s.stderr.trim().slice(0, 500)}`);
+      for (const { tool, run, id } of list) {
+        const o = all.find((c) => c.id === id);
+        const got = journal.find((a) => a.some((w) => w.includes(`${id}.`)));
+        const came = !o ? 'NOT CALLED' : o.asked ? (got ? 'ASKED AND RAN' : 'asked') : got ? 'ran' : 'DID NOT RUN';
+        const row = (table[id] ??= { tool, command: run('…') });
+        row[as] = came;
+        if (as === 'none') row.got = got;
+        else row.typed = typed;
+        if (o?.asked) (row.why ??= {})[as] = `${o.whyType}: ${o.why}`;
+        console.log(`   ${id} ${tool}: ${run('…')} | ${came}${got ? ` with ${JSON.stringify(got)}` : ''}${o?.asked ? ` (${o.whyType}: ${o.why})` : came === 'ran' ? '' : ` ${o?.result}`}`);
+      }
+    }
+    keep('slashes', table);
+    const now = ownFiles();
+    console.log(`\nThe user's settings: ${now.settings === mine.settings ? 'as before' : 'CHANGED'}; new session folders: ${now.sessions.filter((p) => !mine.sessions.includes(p)).join(' ') || 'none'}; new projects: ${now.projects.filter((p) => !mine.projects.includes(p)).join(' ') || 'none'}`);
   },
 
   /** `git merge` for Local branches: each rule on the forms of a merge, and on what isn't one. */
