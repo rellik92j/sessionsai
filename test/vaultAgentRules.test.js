@@ -124,16 +124,25 @@ test('what was typed as commands, and their rules: the name anywhere, and the su
   assert.deepEqual(namedRules('kubectl apply'), ['Bash(*kubectl* apply *)', 'PowerShell(*kubectl* apply *)', 'Bash(*kubectl* apply)', 'PowerShell(*kubectl* apply)']);
   assert.deepEqual(namedRules('aws s3 rm').slice(0, 1), ['Bash(*aws* s3 rm *)']);
   assert.deepEqual(namedRules('python -m pip install').filter((r) => r.startsWith('Bash')), ['Bash(*python* -m pip install *)', 'Bash(*python* -m pip install)']);
-  // A Windows option, and an argument with a slash in it, stay as typed.
-  for (const [typed, words] of [
-    ['schtasks /delete', '*schtasks* /delete'],
-    ['shutdown /s', '*shutdown* /s'],
-    ['net stop spooler /y', '*net* stop spooler /y'],
+  // An argument with a slash or a backslash in it stays as typed. So does a Windows option, which also has rules for Bash in
+  // the form that Git Bash needs, with two slashes: the last column.
+  for (const [typed, words, inGitBash] of [
+    ['schtasks /delete', '*schtasks* /delete', '*schtasks* //delete'],
+    ['shutdown /s', '*shutdown* /s', '*shutdown* //s'],
+    ['net stop spooler /y', '*net* stop spooler /y', '*net* stop spooler //y'],
+    ['schtasks /delete /tn desk /f', '*schtasks* /delete /tn desk /f', '*schtasks* //delete //tn desk //f'],
+    ['desk run /opt/deploy /y', '*desk* run /opt/deploy /y', '*desk* run /opt/deploy //y'],
+    ['desk run /opt/deploy', '*desk* run /opt/deploy'],
+    ['desk run /opt/', '*desk* run /opt/'],
+    ['schtasks //delete', '*schtasks* //delete'],
+    ['reg delete HKLM\\Software\\x', '*reg* delete HKLM\\Software\\x'],
+    ['robocopy C:\\old\\ D:\\new', '*robocopy* C:\\old\\ D:\\new'],
     ['kubectl delete deployment/web', '*kubectl* delete deployment/web'],
     ['docker push registry.io/app', '*docker* push registry.io/app'],
   ]) {
     assert.equal(commandsProblem(typed), undefined, typed);
-    assert.deepEqual(typedCommands(typed).flatMap(namedRules), [`Bash(${words} *)`, `PowerShell(${words} *)`, `Bash(${words})`, `PowerShell(${words})`]);
+    const both = [`Bash(${words} *)`, `PowerShell(${words} *)`, `Bash(${words})`, `PowerShell(${words})`];
+    assert.deepEqual(typedCommands(typed).flatMap(namedRules), [...both, ...(inGitBash ? [`Bash(${inGitBash} *)`, `Bash(${inGitBash})`] : [])]);
   }
 });
 
@@ -148,6 +157,8 @@ test('what can not be a rule, or would ask about almost everything, is refused, 
       .map((c) => c.split(' '))
       .flatMap(([runs, script]) => ['', ' delete'].map((then) => [`psql, ${runs} ${script}${then}`, `Leave out ${runs.replace('.exe', '')} in ${runs.replace('.exe', '')} ${script}${then}, and name the script alone: ${script}${then}.`])),
     ['-n prod', "-n prod doesn't start with a command's name."],
+    ['psql, del C:\\temp\\', 'Leave out C:\\temp\\ in del C:\\temp\\. A rule that ends in \\ misses the command when nothing follows it.'],
+    ['reg delete HKLM\\Software\\', 'Leave out HKLM\\Software\\ in reg delete HKLM\\Software\\.'],
     ...['node', 'Python', 'bash', 'git', 'npm', 'cmd.exe', 'python3', 'python3.12', 'Python3.12.exe', 'pip3', 'node22', 'bash-5.2'].map((c) => [`kubectl apply, ${c}`, `${c.replace('.exe', '')} alone would ask about almost everything.`]),
     ['gh', 'gh alone is inside many other words'],
     ['gh.exe', 'gh alone is inside many other words'],
