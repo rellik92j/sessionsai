@@ -207,10 +207,10 @@ Name the part that makes the change too, if there is one:
 - **The `*` in front** has a rule find the name anywhere in a command, such as behind a path or inside `sh -c "…"`. So it can also ask where the words are only mentioned, as in a commit message.
 - **What you don't name isn't asked about.** With only `kubectl apply` named, `kubectl delete` runs without a question from these rules. Name each one: `kubectl apply, kubectl delete`.
 - **For a database client**, name the client alone. The change is in the SQL, and a rule for `psql delete` would miss `DELETE` in capitals.
-- **For a script**, give its file name without its folder and without what runs it: `desk.mjs delete`, not `node tools/desk.mjs delete`. The rule then finds it behind any path.
+- **For a script**, give its file name without its folder and without what runs it: `desk.mjs delete`, not `node desk.mjs delete` or `node tools/desk.mjs delete`, which are refused. The rule then finds it behind any path.
 - **Type capitals as the command has them.** A rule for Bash tells them apart, so `Kubectl` would miss `kubectl`. A `.exe` or `.cmd` at the end of the name is left out of the rule, which matches the command with it and without.
 - **Put no server name or password in the box.** The rules go in a file that others may get.
-- **Some names are refused alone**, because they would ask about almost everything: `git`, `node`, `python`, `python3.12`, `bash` and the like, and names of one or two letters. With a second word they are fine, such as `az vm delete`. A path is refused in any word, and so are brackets, quotes, `*` and most other signs.
+- **Some names are refused alone**, because they would ask about almost everything: `git`, `node`, `python`, `python3.12`, `bash` and the like, and names of one or two letters. With a second word that isn't a script's file name they are fine, such as `az vm delete`. A path is refused in any word, and so are brackets, quotes, `*` and most other signs.
 
 **You are asked twice for a change:** once by the agent, in the conversation, and once by Claude Code when the command runs.
 

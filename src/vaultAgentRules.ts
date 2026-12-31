@@ -81,15 +81,20 @@ export const typedCommands = (typed: string): string[] => [
   ...new Set(typed.split(',').map((c) => c.trim().replace(/\s+/g, ' ').replace(/^([^ ]+)\.(?:exe|cmd)(?= |$)/i, '$1')).filter(Boolean)),
 ];
 
-/** Programs that run anything, and everyday ones: a rule on such a name alone asks about most of what an agent does. A version after it doesn't count. */
-const TOO_BROAD = new Set(
-  (
-    'bash cmd dash fish ksh powershell pwsh sh zsh ' +
-    'bun deno dotnet java node perl php py python ruby ' +
+/** Programs that run a file given to them: the shells and the interpreters. */
+const RUNS_A_FILE = new Set('bash cmd dash fish ksh powershell pwsh sh zsh bun deno dotnet java node perl php py python ruby'.split(' '));
+
+/** A file that one of those runs, going by its ending. */
+const SCRIPT = /\.(?:[cm]?[jt]s|[jt]sx|pyw?|sh|bash|zsh|fish|ksh|ps1|bat|cmd|rb|pl|php|jar|dll)$/i;
+
+/** Those, and everyday programs: a rule on such a name alone asks about most of what an agent does. */
+const TOO_BROAD = new Set([
+  ...RUNS_A_FILE,
+  ...(
     'bunx cargo make npm npx pip pnpm poetry uv uvx yarn ' +
     'cat cd cp dir echo env exec find git grep head ls mkdir mv rm sed sudo tail'
   ).split(' '),
-);
+]);
 
 /** Why what the user typed can't be made into rules, or undefined. Nothing typed is fine: no command, no rule. */
 export function commandsProblem(typed: string): string | undefined {
@@ -110,7 +115,12 @@ export function commandsProblem(typed: string): string | undefined {
     if (!/^[\p{L}\p{N}_]/u.test(name)) {
       return `${command} doesn't start with a command's name.`;
     }
-    if (!rest.length && TOO_BROAD.has(name.toLowerCase().replace(/-?\d[\d.]*$/, ''))) {
+    // `python3.12` is `python` here.
+    const program = name.toLowerCase().replace(/-?\d[\d.]*$/, '');
+    if (RUNS_A_FILE.has(program) && SCRIPT.test(rest[0] ?? '')) {
+      return `Leave out ${name} in ${command}, and name the script alone: ${rest.join(' ')}. The rule finds it behind any path.`;
+    }
+    if (!rest.length && TOO_BROAD.has(program)) {
       return `${name} alone would ask about almost everything. Name the part that changes things too.`;
     }
     if (!rest.length && name.length < 3) {
