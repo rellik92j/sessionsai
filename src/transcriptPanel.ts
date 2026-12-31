@@ -2729,6 +2729,7 @@ export class TranscriptPanels {
    * Claude Code writes to the log as its custom title, and the tab is titled with it from the start.
    * `source` 'copilot-cli' (SA-336) makes it a new GitHub Copilot CLI session instead: its first turn runs with no
    * `--resume`, and once the session has taken that message, the tab takes the session that turn started.
+   * `opened` gets, once there is a tab, what says whether it or the session it started is still open here (stillOpen).
    */
   async openNew(
     cwd: string,
@@ -2737,12 +2738,14 @@ export class TranscriptPanels {
     oneClick = false,
     name?: string,
     source: 'claude' | 'copilot-cli' = 'claude',
+    opened?: (isOpen: () => boolean) => void,
   ): Promise<'sent' | 'unsent' | 'closed'> {
     // Read before anything waits: a worker's message is for the vault set now, and by the time its process starts the
     // setting may name another one (SA-556).
     const given = first !== undefined && source === 'claude' ? { server: this.hooks.vaultServer?.inline() } : undefined;
     const tab = this.create({ ...draftSession(cwd, undefined, source), agent, ...(name ? { title: name } : {}) }, [], false);
     tab.draft = { cwd, agent, ...(oneClick ? { oneClick } : {}), ...(name ? { name } : {}) };
+    opened?.(() => this.stillOpen(tab));
     await this.render(tab);
     if (first === undefined) {
       return 'unsent';
@@ -2763,6 +2766,16 @@ export class TranscriptPanels {
     }
     panelPost(tab, { ...restoreMessages([message]), focus: true });
     return 'unsent';
+  }
+
+  /** Whether a new session's tab is open or, once closed, a chat or a terminal here has the session it started (SA-865). */
+  private stillOpen(tab: TranscriptTab): boolean {
+    if (!tab.disposed || this.chatHolds(tab.session)) {
+      return true;
+    }
+    // Closed before it took its session (adopt): the session goes by the id its process gave.
+    const session = tab.draft ? tab.draft.sessionId && this.model.find(`${sourceOf(tab.session)}:${tab.draft.sessionId}`) : tab.session;
+    return !!session && (this.chatHolds(session) || !!this.hooks.terminalFor?.(session));
   }
 
   /**

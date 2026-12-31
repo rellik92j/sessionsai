@@ -561,6 +561,13 @@ writes three files into a repo's `.claude/agents/`, put together from the texts 
   message is the same for a damaged `.git`, which is refused.
 - **Work in the folder is saved as `"worktree": false`** in the project's entry in `agentVault.projects`. Only `false` means
   anything. An entry without it goes by `agentVault.workerWorktree`.
+- **Start a Worker leaves how work is done to the role** (SA-865). Its first message (`workerPrompt`) names no branch, and says
+  "to where it says to stop" to a worker with an agent. One with no agent has no file that says it, so its message has a
+  sentence about pull requests that starts with "If", but for work in the folder.
+- **A worker in the folder itself** (`"worktree": false`, `workerWorktree` off, or Start in the Folder Itself) has no record, so
+  nothing passes it settings and the clean-up never sees the folder. `WorkerStarter` remembers it for the window
+  (`inFolders`), to ask before a second one starts in the same folder, by its real path. It counts while its tab or terminal
+  is open, or while its session has another here.
 - **They go in the main checkout,** where Start a Worker looks. By Claude Code's docs a worktree with a `.claude/agents` of its
   own reads only that one, so in a repo with agents in Git these have to be committed first (SA-594 refuses the start otherwise).
 - **No model is set,** so a role runs on the session's own: a fixed one would spend a new user's plan without asking.

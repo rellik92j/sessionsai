@@ -1440,9 +1440,9 @@ export function activate(context: vscode.ExtensionContext): void {
     folderCandidates: projectFolders,
     agents: (folder) => agentsIn(folder),
     git: workerGit,
-    start: async (how, opts) => {
+    start: async (how, opts, opened) => {
       if (how === 'chatHere') {
-        const sent = await transcripts.openNew(opts.cwd, opts.agent, opts.prompt, false, opts.name);
+        const sent = await transcripts.openNew(opts.cwd, opts.agent, opts.prompt, false, opts.name, 'claude', opened);
         if (sent !== 'sent') {
           vscode.window.showWarningMessage(
             sent === 'unsent'
@@ -1459,11 +1459,15 @@ export function activate(context: vscode.ExtensionContext): void {
         return 'closed';
       }
       let terminal: vscode.Terminal | undefined;
+      let sessionId: string | undefined;
       try {
         terminal = await claudeTerminal(
           command,
           { cwd: opts.cwd, name: opts.name, message: opts.prompt },
-          (l) => claudeNewSessionArgs({ agent: opts.agent }, l.name, l.message, l.lead, l.sessionId),
+          (l) => {
+            sessionId = l.sessionId;
+            return claudeNewSessionArgs({ agent: opts.agent }, l.name, l.message, l.lead, l.sessionId);
+          },
           // The worker's own git works on its folder's repository too, as workerGit does.
           (shell) =>
             vscode.window.createTerminal({
@@ -1481,6 +1485,12 @@ export function activate(context: vscode.ExtensionContext): void {
       if (!terminal) {
         return 'closed';
       }
+      const made = terminal;
+      opened(() => {
+        // The id is known only with the vault server given (VaultInjection), which a new session's arguments then name.
+        const session = made.exitStatus === undefined || !sessionId ? undefined : model.find(`claude:${sessionId}`);
+        return made.exitStatus === undefined || (!!session && takenMeanwhile(session));
+      });
       terminal.show();
       return true;
     },

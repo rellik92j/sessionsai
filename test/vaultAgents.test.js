@@ -154,7 +154,7 @@ test('every way of working, with each choice for live systems, gives three agent
       }
       if (how.way === 'pull-requests') continue;
       const live = under(texts.worker, 'Changes outside the folder');
-      // Start a Worker's first message asks every worker for a pull request (until SA-865).
+      // A first message the user or an orchestrator wrote may ask for one all the same.
       assert.match(under(texts.worker, 'Handing it over'), /as far as a worker goes\. It opens no pull request and pushes nothing, also when its first message asks for a pull request\./, name);
       assert.equal(/A change waits for the user's yes/.test(live), how.live === 'ask', name);
       assert.equal(/You make the changes the item asks for yourself/.test(live), how.live === 'auto', name);
