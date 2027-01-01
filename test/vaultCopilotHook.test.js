@@ -7,7 +7,7 @@ const { execFileSync, spawn, spawnSync } = require('node:child_process');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { commandsProblem, typedCommands } = require('../out/vaultAgentRules');
+const { commandsProblem, namedRules, typedCommands } = require('../out/vaultAgentRules');
 const { HOOK_FILE, hookOffer, hookText, readHook, shellCommands, writeHook } = require('../out/vaultCopilotHook');
 
 const TEMP = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'sessionsai-copilot-hook-')));
@@ -24,14 +24,15 @@ const ASKS = [
   '& "C:\\Program Files\\Git\\cmd\\git.exe" merge side', '& "git" merge side', '\\git merge side', 'GIT MERGE side', 'git\tmerge\tside',
   'sh -c "git merge side"', "sh -c 'git -C x merge side'", 'sh -c "git -C \\"my x\\" merge side"', 'git `\n merge side', 'git \\\n  -C x \\\n  merge side', 'git\\\n merge side',
   'gh pr merge 3 --squash', 'gh -R o/r pr merge 3', 'gh pr -R o/r merge 3', 'FOO=1 gh pr merge 3', '/usr/bin/gh pr merge 3', 'C:\\new\\tools\\gh.exe pr merge 3', 'bash <<EOF\ngh pr merge 3\nEOF', 'gh release create v1',
-  'npm publish', 'npm --workspace a publish', 'npm.cmd publish', '\\npm publish', 'yarn publish', 'yarn npm publish', 'npx vsce publish', 'npx --yes @vscode/vsce publish', 'cargo publish', 'twine upload dist/*',
+  'npm publish', 'npm --workspace a publish', 'npm.cmd publish', 'npm.ps1 publish', '\\npm publish', 'yarn publish', 'yarn npm publish', 'npx vsce publish', 'npx --yes @vscode/vsce publish', 'cargo publish', 'twine upload dist/*',
+  'npx @vscode/vsce@latest publish', 'npx npm@latest publish', 'npx "npm@11.2.0" --access public publish', 'yarn workspace a publish', 'yarn --cwd x workspace @s/a publish --tag next', 'cargo +nightly publish', 'cargo +nightly --locked publish',
   'kubectl apply -f x', 'kubectl -n prod apply -f x', 'kubectl.exe apply', 'k=kubectl; $k apply', 'kubectl \\\n apply', 'node "x/desk.mjs" delete 4', 'psql -c "DELETE"', 'PGPASSWORD=x psql',
   'schtasks //delete //tn x', 'schtasks /delete /tn x', 'reg delete HKLM\\Software\\x', 'wörk set 1', 'aws --profile p s3 rm s3://x',
 ];
 /** Others with some of the same words. */
 const LEAVES = [
   'git status', 'git log --merges', 'git merge-base a b', 'git log --grep merge', 'git commit -m "how we merge here"', 'git branch --merged', 'git mergetool', 'legit merge', 'echo git; echo merge', 'cd C:\\new\\git && git status',
-  'gh pr view 3 --json mergeable', 'gh pr comment 3 -b "will merge it"', 'gh release list', 'npm run publish-docs', 'npm test', 'npm install -g x && echo publish',
+  'gh pr view 3 --json mergeable', 'gh pr comment 3 -b "will merge it"', 'gh release list', 'npm run publish-docs', 'npm test', 'npx npm@latest view publish-x', 'yarn workspace a build', 'yarn workspace a run publish-docs', 'yarn workspaces list && echo publish', 'cargo +nightly build', 'git clone git@example.com:o/merge merge', 'npm install -g x && echo publish',
   'kubectl get pods', 'node x/desk.mjs count', 'aws s3 ls', 'wörk get',
 ];
 
@@ -85,7 +86,7 @@ test("in this computer's own shells the hook asks at every way to write the comm
 
 test('a call of another shape is searched whole, and a long command is searched well within the time the hook has', async () => {
   const other = JSON.stringify({ tool_input: JSON.stringify({ command: 'cd x; git -C y merge side' }) });
-  const long = ['git -c a kubectl aws s3 '.repeat(9000), `git ${'-c a=b \\\n '.repeat(20000)}x`, `git ${'-\\'.repeat(60000)}`, `git ${'-c "a" '.repeat(15000)}`];
+  const long = ['git -c a kubectl aws s3 '.repeat(9000), `git ${'-c a=b \\\n '.repeat(20000)}x`, `git ${'-\\'.repeat(60000)}`, `git ${'-c "a" '.repeat(15000)}`, 'git -c '.repeat(12000), 'yarn workspace '.repeat(6000), 'npm@'.repeat(20000), 'cargo +x '.repeat(9000)];
   for (const shell of shells({ own: OWN, named: NAMED })) {
     assert.match((await run(shell, other)).out, /"ask"/, shell[0]);
     const start = Date.now();
@@ -93,6 +94,14 @@ test('a call of another shape is searched whole, and a long command is searched 
     assert.deepEqual(got.map(({ out, code }) => [out, code]), long.map(() => ['', 0]), shell[0]);
     assert.ok(Date.now() - start < 45_000, `${shell[0]} took ${Date.now() - start} ms`);
   }
+});
+
+test("a rule of Claude Code's that the hook has no command for is told, going by its words", async () => {
+  const covered = ['Bash(git merge *)', 'PowerShell(gh pr merge)', 'Bash(git * merge *)', 'Bash(npm publish --tag next *)', 'Bash(npx vsce publish *)', ...['kubectl apply', 'psql', 'schtasks /delete', 'reg delete HKLM\\Software\\x', 'wörk set'].flatMap(namedRules), 'Bash(kubectl apply -f x)'];
+  const left = ['Bash', 'PowerShell(*)', 'Bash(npm run release *)', 'Bash(kubectl *)', 'Bash(*kubectl* delete *)', 'Bash(git push *)', `Bash(git merge ${'x'.repeat(600)})`];
+  const { leftOut } = await hookOffer({ repo: folder(), git: 'none' }, { own: OWN, named: NAMED, shellAsks: [...covered, ...left] }, saved);
+  assert.deepEqual(leftOut, left);
+  assert.deepEqual((await offerIn(folder(), OWN)).leftOut, []);
 });
 
 test('the bash command asks when grep fails, as with a pattern it does not take', async () => {

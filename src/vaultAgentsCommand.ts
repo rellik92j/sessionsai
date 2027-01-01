@@ -204,20 +204,23 @@ function gitMeans(git: InGit, what: string, kept = ''): string {
         : `The folder has no Git, so nobody else gets the ${what} from it.`;
 }
 
-/** Everything the user should know before the hook for Copilot CLI is added, in words (SA-888). */
-export function hookConfirmation({ file, isNew, commands, git }: HookOffer): string {
+/** Everything the user should know before the hook for Copilot CLI is added, in words (SA-888). `rules`: the offer that is before it in the same box. */
+export function hookConfirmation({ file, isNew, commands, git, leftOut }: HookOffer, rules?: RuleOffer): string {
   const shared = git.kind === 'tracked' || git.kind === 'untracked';
+  const noGit = git.kind === 'none';
+  const means = shared && rules?.git.kind === git.kind ? 'If you commit this file too, everyone gets the hook.' : gitMeans(git, 'hook', " A worktree you start Copilot CLI in doesn't have it.");
   return [
-    "GitHub Copilot CLI doesn't follow Claude Code's rules, so it would get a hook: a small script that it runs before each shell command. It would go in",
+    `GitHub Copilot CLI doesn't follow ${rules ? 'these' : "Claude Code's"} rules. It would get a hook, a small script that it runs before each shell command, in`,
     `${file} (${isNew ? 'new file' : 'SessionsAI wrote it, and writes it again'})`,
     '',
     `• ${[...commands.own, ...commands.named].join(', ')}`,
     '',
-    "Copilot CLI then asks before it runs one of these, also with options between the words, when all tools are allowed, and in your own sessions. Where it can't ask, it refuses. On Windows, the hook takes about 0.4 seconds before each shell command.",
+    `It then asks before these, also when all tools are allowed${rules ? '' : ' and in your own sessions'}. Where it can't ask, it refuses. On Windows, this adds about 0.4 seconds to each shell command.`,
+    ...(leftOut.length ? [`Your settings also ask before other commands, such as ${leftOut[0].length > 80 ? `${leftOut[0].slice(0, 80)}…` : leftOut[0]}. The hook doesn't.`] : []),
     '',
-    `${gitMeans(git, 'hook', " A worktree you start Copilot CLI in doesn't have it.")}${shared ? " So does Copilot's cloud agent on GitHub, which then refuses these commands." : ''}`,
+    `${means}${shared ? " So does Copilot's cloud agent on GitHub, which then refuses these commands." : ''}`,
     '',
-    `It asks nothing in a folder you haven't trusted in Copilot CLI${git.kind === 'none' ? '' : ', nor in a worktree without the file'}. In Copilot CLI's Assisted mode in a terminal, a model may answer yes for you. A script file${git.kind === 'none' ? '' : ', gh api'} or npm run gets past it.`,
+    `It asks nothing in a folder you haven't trusted in Copilot CLI${noGit ? '' : ', or in a worktree without the file'}. In Assisted mode in a terminal, a model may answer yes for you. A script file${noGit ? '' : ', gh api'} or npm run gets past it.`,
   ].join('\n');
 }
 
@@ -665,7 +668,7 @@ export class AgentAdder {
       if (rules && offer.refused) {
         said = await this.rulesByHand(offer, offer.refused, before, RULES);
       } else if (rules) {
-        const both = addsHook ? `\n\n${hookConfirmation(hook)}` : '';
+        const both = addsHook ? `\n\n${hookConfirmation(hook, offer)}` : '';
         const answer = await vscode.window.showInformationMessage(
           `${before} Also have Claude Code ${both ? 'and Copilot CLI ' : ''}ask before ${asks}?`,
           { modal: true, detail: `${ruleConfirmation(offer, place, both ? 'offered' : hook?.there ? 'there' : undefined)}${both}` },

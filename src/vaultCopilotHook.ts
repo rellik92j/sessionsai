@@ -30,23 +30,28 @@ interface Dialect {
   quote: string;
   /** How many characters may be between two words of a named command. */
   gap: string;
+  /** How many options may be between two words of SessionsAI's own. */
+  options: string;
 }
 // PowerShell's search goes back over what it has read, so with no limit a long command could take it past the hook's time.
 // `grep` doesn't, and on macOS it takes no limit over 255.
-const POWERSHELL: Dialect = { blank: '\\s', quote: '\\x22', gap: '{0,400}' };
-const BASH: Dialect = { blank: '[:space:]', quote: '"', gap: '*' };
+const POWERSHELL: Dialect = { blank: '\\s', quote: '\\x22', gap: '{0,400}', options: '{0,50}' };
+const BASH: Dialect = { blank: '[:space:]', quote: '"', gap: '*', options: '*' };
 
 /** A word as the pattern has it. One backslash is two in the call's JSON, and any other letter than ASCII's may arrive garbled. */
 const literal = (word: string) => word.replace(/[.+]|\\+|[^ -~]+/g, (c) => (/[.+]/.test(c) ? `\\${c}` : c[0] === '\\' ? '\\\\+' : '[^ -~]+'));
 
-/** What may be between two words of a command: blanks, the quotes round a word, a line that goes on on the next one, and options, each with a value or not. */
-function between({ blank, quote }: Dialect): string {
+/**
+ * What may be between two words of a command: blanks, the quotes round a word, a line that goes on on the next one, and options,
+ * each with a value or not. A package's version is right after its name (`npm@latest`), and cargo's `+nightly` counts as an option.
+ */
+function between({ blank, quote, options }: Dialect): string {
   // Each place in the text can be read in one way only, so that a long command with many options doesn't take long.
   const gap = `[${blank}][${blank}\`\\\\]*`;
   const rest = `([^${blank}${quote}']|${quote}[^${quote}]*${quote}|'[^']*')*`; // Of a word: blanks only in quotes.
-  const option = `(-${rest}|${quote}-[^${quote}]*${quote}${rest}|'-[^']*'${rest})`;
-  const value = `([^-${blank}\\\\\`${quote}']${rest}|${quote}([^-${quote}][^${quote}]*)?${quote}${rest}|'([^-'][^']*)?'${rest})`;
-  return `(\\.exe|\\.cmd)?[${quote}'\`\\\\]*(${gap}${option}(${gap}${value})?)*${gap}[${quote}']?`;
+  const option = `([-+]${rest}|${quote}-[^${quote}]*${quote}${rest}|'-[^']*'${rest})`;
+  const value = `([^-+${blank}\\\\\`${quote}']${rest}|${quote}([^-${quote}][^${quote}]*)?${quote}${rest}|'([^-'][^']*)?'${rest})`;
+  return `(\\.exe|\\.cmd|\\.ps1|@[^:@${blank}${quote}'\`\\\\]*)?[${quote}'\`\\\\]*(${gap}${option}(${gap}${value})?)${options}${gap}[${quote}']?`;
 }
 
 /** What finds one of the commands in a call's JSON, whatever its case. `BETWEEN` stands for `between`, which is long and in it often. */
@@ -58,9 +63,19 @@ function pattern({ own, named }: AskCommands, { blank, quote, gap }: Dialect): s
     const [name, ...rest] = words(command);
     return `${name}${rest.map((w) => `([^${quote}\\\\]|\\\\.)${gap}[${blank}][${quote}']?/?${w}`).join('')}${rest.length ? end : ''}`;
   };
-  return [...(own.length ? [`${start}(${own.map((c) => words(c).join(BETWEEN)).join('|')})${end}`] : []), ...named.map(namedOne)].join('|');
+  // Yarn 1 publishes one package of several with `yarn workspace <name> publish`.
+  const ownOne = (command: string) => words(command).join(BETWEEN).replace(/^yarn\0/, `$&(workspace${BETWEEN}[^${blank}${quote}']+${BETWEEN})?`);
+  return [...(own.length ? [`${start}(${own.map(ownOne).join('|')})${end}`] : []), ...named.map(namedOne)].join('|');
 }
 const BETWEEN = '\0';
+
+/** Those of `rules`, Claude Code's `ask` rules for the shell tools, that `commands` has nothing for, going by the words in each. */
+function notCovered(commands: AskCommands, rules: readonly string[]): string[] {
+  const finds = new RegExp(pattern(commands, POWERSHELL).split(BETWEEN).join(between(POWERSHELL)), 'i');
+  // A `*` between two words mostly stands for options, and one at a word's end for nothing. A very long rule isn't worth the time.
+  const words = (rule: string) => rule.replace(/^\w+\(?|\)$/g, '').replace(/ \*(?= )/g, ' -x').replace(/\*/g, '');
+  return rules.filter((r) => r.length > 500 || !finds.test(words(r)));
+}
 
 /** What the user reads at the question, and the agent where Copilot CLI refuses instead. No quotes: it goes into both shells. */
 const REASON = `This folder asks before a merge, release, publish or another command it lists. The list is in ${HOOK_FILE}.`;
@@ -145,6 +160,8 @@ export interface HookOffer {
   /** What to write. */
   text: string;
   git: InGit;
+  /** The `ask` rules for the shell tools in the settings that it has no command for. */
+  leftOut: readonly string[];
   /** The file can't be written, and why. */
   refused?: Refusal;
 }
@@ -154,8 +171,8 @@ function notAFolder(repo: string): string | undefined {
   return ['.github', '.github/hooks'].map((d) => path.join(repo, d)).find((d) => lstatSync(d, { throwIfNoEntry: false })?.isDirectory() === false);
 }
 
-/** What the offer for `wanted` in `place` says. Reads only. Undefined when nothing is wanted. */
-export async function hookOffer({ repo, git: has }: Pick<Place, 'repo' | 'git'>, wanted: AskCommands, unsaved: Unsaved): Promise<HookOffer | undefined> {
+/** What the offer for `wanted` in `place` says, with the rules in its settings as `shellAsks`. Reads only. Undefined when nothing is wanted. */
+export async function hookOffer({ repo, git: has }: Pick<Place, 'repo' | 'git'>, wanted: AskCommands & { shellAsks?: readonly string[] }, unsaved: Unsaved): Promise<HookOffer | undefined> {
   if (!(wanted.own.length + wanted.named.length)) {
     return undefined;
   }
@@ -170,7 +187,7 @@ export async function hookOffer({ repo, git: has }: Pick<Place, 'repo' | 'git'>,
   const listed = !!old && commands.own.every((c) => old.own.includes(c)) && commands.named.every((c) => old.named.includes(c));
   const there = listed && (!old.unchanged || sum(JSON.parse(text)) === old.sum);
   const refused = 'why' in found ? found : found.text !== undefined && !old?.unchanged ? { why: old ? 'was changed since SessionsAI wrote it' : 'is there already, and is not as SessionsAI writes it' } : undefined;
-  return { file, commands, there, isNew: !('why' in found) && found.text === undefined, text, git: has === 'none' ? { kind: 'none' } : await inGit(repo, HOOK_FILE), ...(refused && !there ? { refused } : {}) };
+  return { file, commands, there, isNew: !('why' in found) && found.text === undefined, text, git: has === 'none' ? { kind: 'none' } : await inGit(repo, HOOK_FILE), leftOut: notCovered(commands, wanted.shellAsks ?? []), ...(refused && !there ? { refused } : {}) };
 }
 
 /** Writes what `offer` says, if the file is still as it was then. */

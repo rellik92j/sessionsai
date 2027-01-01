@@ -151,12 +151,30 @@ export function namedRules(command: string): string[] {
   ];
 }
 
-/** Those of `rules` that `settings` doesn't ask about yet. `Bash(x:*)` is another way to write `Bash(x *)`. */
-function missingFrom(settings: unknown, rules: readonly string[]): string[] {
+/** The `ask` rules in `settings`. `Bash(x:*)` is another way to write `Bash(x *)`, and is given as that. */
+function asksIn(settings: unknown): string[] {
   const permissions = isObject(settings) ? settings.permissions : undefined;
-  const ask = isObject(permissions) && Array.isArray(permissions.ask) ? permissions.ask : [];
-  const there = new Set(ask.map((r) => (typeof r === 'string' ? r.replace(/:\*\)$/, ' *)') : r)));
+  const ask: unknown[] = isObject(permissions) && Array.isArray(permissions.ask) ? permissions.ask : [];
+  return ask.filter((r) => typeof r === 'string').map((r) => r.replace(/:\*\)$/, ' *)'));
+}
+
+/** Those of `rules` that `settings` doesn't ask about yet. */
+function missingFrom(settings: unknown, rules: readonly string[]): string[] {
+  const there = new Set(asksIn(settings));
   return rules.filter((r) => !there.has(r));
+}
+
+/**
+ * The commands that `rules` has all of `namedRules` for: what the user named in an earlier run, and Copilot CLI's hook has to
+ * ask before too (SA-888). A rule in any other form is the user's own, and nothing is guessed from it.
+ */
+export function namedBefore(rules: readonly string[]): string[] {
+  const there = new Set(rules);
+  const commands = rules.flatMap((r) => {
+    const [, name, rest = ''] = /^(?:Bash|PowerShell)\(\*([^ *]+)\*( [^*]+?)?(?: \*)?\)$/.exec(r) ?? [];
+    return name ? [name + rest] : [];
+  });
+  return [...new Set(commands)].filter((c) => typedCommands(c).join() === c && !commandsProblem(c) && namedRules(c).every((r) => there.has(r)));
 }
 
 /** `rules` as a settings file of their own, to paste. */
@@ -380,15 +398,17 @@ export interface RuleOffer {
   merges: boolean;
   /** The commands that fit this place, there already or not. */
   own: readonly string[];
-  /** The commands the user named, as `typedCommands` gives them. */
+  /** The commands the user named, as `typedCommands` gives them: in an earlier run, going by the rules there, and now. */
   named: readonly string[];
+  /** The `ask` rules for the shell tools that are in the two settings files, whoever wrote them. */
+  shellAsks: readonly string[];
   git: InGit;
   /** The file can't be changed, and why. */
   refused?: Refusal;
 }
 
-/** What the offer for `place` says, with work done there as `way` says, and `named` by the user. Reads only. */
-export async function ruleOffer(place: Pick<Place, 'repo' | 'git' | 'remote'>, unsaved: Unsaved, { way, named = [] }: { way?: Way; named?: readonly string[] } = {}): Promise<RuleOffer> {
+/** What the offer for `place` says, with work done there as `way` says, and `typed` by the user. Reads only. */
+export async function ruleOffer(place: Pick<Place, 'repo' | 'git' | 'remote'>, unsaved: Unsaved, { way, named: typed = [] }: { way?: Way; named?: readonly string[] } = {}): Promise<RuleOffer> {
   const { repo } = place;
   const file = path.join(repo, SETTINGS);
   const publish = await publishCommands(repo);
@@ -398,10 +418,12 @@ export async function ruleOffer(place: Pick<Place, 'repo' | 'git' | 'remote'>, u
   // With Local branches the orchestrator merges with Git itself.
   const merge = way === 'local-branches' ? ['git merge'] : [];
   const own = [...merge, ...githubCommands(place), ...publish];
+  const asks = [...new Set([...asksIn(shared), ...asksIn(local)])];
+  const named = [...new Set([...namedBefore(asks), ...typed])];
   // Each once: `/delete` and `//delete`, both named, have two rules in common.
   const wanted = [...new Set([...own.flatMap(rulesFor), ...named.flatMap(namedRules)])];
   const missing = missingFrom(shared, missingFrom(local, wanted));
-  const offer: RuleOffer = { file, wanted: wanted.length, isNew: !taken(file), missing, publishes: publish.length > 0, merges: merge.length > 0 || place.remote, own, named, git: place.git === 'none' ? { kind: 'none' } : await inGit(repo, SETTINGS) };
+  const offer: RuleOffer = { file, wanted: wanted.length, isNew: !taken(file), missing, publishes: publish.length > 0, merges: merge.length > 0 || place.remote, own, named, shellAsks: asks.filter((r) => /^(?:Bash|PowerShell)(?:\(|$)/.test(r)), git: place.git === 'none' ? { kind: 'none' } : await inGit(repo, SETTINGS) };
   if (!missing.length) {
     return offer;
   }

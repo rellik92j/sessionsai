@@ -313,11 +313,13 @@ export default {
             await more.fill('demodesk purge');
             await more.press('Enter');
             const again = await modal(ctx, 'Nothing was added: the agents are there already.');
-            assert(!(await again.innerText()).includes('demosql'), await again.innerText());
+            // The first two were named in the last run, and the hook gets them from their rules.
+            const now = await again.innerText();
+            assert(!now.includes('*demosql*') && now.includes('• demodesk set, demosql, demodesk purge'), now);
             await button(again, 'Add for Both').click();
             rules.push(...both('*demodesk* purge *', '*demodesk* purge'));
             await waitFor('the new rules', () => asks() === JSON.stringify(rules), 10_000);
-            await waitFor('the hook', () => existsSync(hookFile(repo)) && hookAsks(repo) === 'demodesk purge', 10_000);
+            await waitFor('the hook', () => existsSync(hookFile(repo)) && hookAsks(repo) === 'demodesk set, demosql, demodesk purge', 10_000);
 
             // The other choice has no box, the first time or with the agents there, and no rules.
             for (const part of ['agents', 'settings.json']) rmSync(path.join(repo, '.claude', part), { recursive: true });

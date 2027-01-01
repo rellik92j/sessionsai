@@ -1702,20 +1702,36 @@ of its own, so nothing of the user's is edited, and one Claude Code doesn't read
 - **Where the hook doesn't run:** in a folder that isn't trusted, and in a worktree that lacks the file. It does run from a
   subfolder, and in a folder with no Git.
 - **A hook that fails refuses the command; one that runs out of time lets it run.** So the time is 60 s, not the default 30,
-  and the search has no pattern that takes long on a long command (`between`).
+  and the search is kept short in PowerShell, whose search goes back over what it has read: at most 50 options between two
+  words of SessionsAI's own commands, and 400 characters between two words of a named one. Made-up commands of 80 to 200 KB
+  took up to 7 s in PowerShell 5.1 and 4 s in 7 (`git -c git -c …` took over 75 s and 45 s before the limit of 50), and 400
+  lines of `az` with a four-word command named 1 to 4 s. A named command of several words can still be made to take longer.
 - **`matcher`** has to match the whole tool name. `write_powershell` and `write_bash` type into a shell that runs, so they are in
   it: a merge typed that way ran past a hook for `powershell` alone.
 - **No double quote in the PowerShell command.** With the sandbox on, Copilot CLI on Windows takes them out. A hook that prints
   its JSON in quotes then prints something else, and the command runs, even on a `deny`.
 - **What it searches** is the call's text after `toolArgs`, or all of it if that name isn't there. A `\n` in the JSON becomes a
-  blank first. `test/vaultCopilotHook.test.js` runs it in the computer's own shells on 59 ways to write a command that it has to
-  catch and 20 it has to leave alone. It asks where a command is only mentioned in quotes as well.
+  blank first. `test/vaultCopilotHook.test.js` runs it in the computer's own shells on ways to write a command that it has to
+  catch and others it has to leave alone. It asks where a command is only mentioned as well: in quotes, or in the call's own
+  description.
+- **The commands named in an earlier run** are read back from `permissions.ask` in both settings files (`namedBefore`), so that
+  whoever has the rules gets them in the hook too. Only a command with all the rules `namedRules` gives it counts. The offer
+  names one of the other rules for Bash or PowerShell that the hook has no command for (`notCovered`).
 - **The checksum** in its `env` says whether anyone changed the file. Unchanged, it is written again with the old and new
   commands, or by a newer SessionsAI. Changed, it is the user's.
 
 `node scripts/check-copilot-ask-first.mjs` runs the hook in a real `copilot`, with a stand-in model, and looks in the repo
 whether the branch was merged. It costs nothing. Run it when a new Copilot CLI is out: if the form of a hook's answer changes,
 nothing asks, and nothing says so.
+
+**Not covered:**
+
+- **Arguments sent as a JSON string.** Copilot CLI 1.0.129 sends `toolArgs` as an object. GitHub's
+  [tutorial](https://docs.github.com/en/copilot/tutorials/copilot-cli-hooks) and the cloud agent's
+  [page on hooks](https://docs.github.com/en/copilot/how-tos/copilot-on-github/customize-copilot/customize-cloud-agent/use-hooks) show a string. In that,
+  a command at the start of a later line isn't found (`cd x\ngit merge side`); one after `;` is (SA-901).
+- **PowerShell in constrained language mode.** The hook's command fails there, so Copilot CLI would refuse every shell command.
+  That was simulated, not seen in Copilot CLI.
 
 **Not checked:** macOS and Linux with a real Copilot CLI (the bash command ran in Git Bash only); Copilot's cloud agent and VS
 Code's Copilot sessions, which read the file too, by their documentation; the real judge's answer to such a question.

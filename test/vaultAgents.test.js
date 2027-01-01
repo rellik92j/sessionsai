@@ -1051,7 +1051,7 @@ test('the rules: offered once the agents are written, with the path, each rule, 
     `${settingsFile(repo)} (new file)`,
     '• Bash(gh pr merge *) and PowerShell(gh pr merge *)\n• Bash(gh release create *) and PowerShell(gh release create *)\n• Bash(npm publish *) and PowerShell(npm publish *)\n',
     "in every permission mode and in your own sessions too. Where it can't ask, it refuses.\n",
-    "GitHub Copilot CLI doesn't follow Claude Code's rules, so it would get a hook",
+    "GitHub Copilot CLI doesn't follow these rules. It would get a hook, a small script",
     'Git will show it as a new file. If you commit it, everyone who has the repo gets the rules.',
     'written another way gets past them: inside sh -c',
     'may not have every way this repo publishes',
@@ -1172,13 +1172,13 @@ test("the hook: in the same box as the rules, saying what it is and isn't; Only 
   const ui = await addTo(repo, { rules: 'Only Claude Code' }, vault);
   const { detail } = offered(ui);
   for (const part of [
-    `a small script that it runs before each shell command. It would go in\n${hookFile(repo)} (new file)\n\n• gh pr merge, gh release create\n`,
+    `a small script that it runs before each shell command, in\n${hookFile(repo)} (new file)\n\n• gh pr merge, gh release create\n`,
     'when all tools are allowed',
     "Where it can't ask, it refuses.",
     'about 0.4 seconds',
-    "If you commit it, everyone who has the repo gets the hook. So does Copilot's cloud agent on GitHub, which then refuses these commands.",
-    "It asks nothing in a folder you haven't trusted in Copilot CLI, nor in a worktree without the file.",
-    'In Copilot CLI\'s Assisted mode in a terminal, a model may answer yes for you.',
+    "If you commit this file too, everyone gets the hook. So does Copilot's cloud agent on GitHub, which then refuses these commands.",
+    "It asks nothing in a folder you haven't trusted in Copilot CLI, or in a worktree without the file.",
+    'In Assisted mode in a terminal, a model may answer yes for you.',
   ]) assert.ok(detail.includes(part), `the offer doesn't say ${part}: ${detail}`);
   assert.ok(fs.existsSync(settingsFile(repo)) && !fs.existsSync(path.join(repo, '.github')), 'it wrote something else than the rules');
   assert.equal(hookBox(ui), undefined, 'the hook was offered again after a no');
@@ -1193,9 +1193,27 @@ test("the hook: in the same box as the rules, saying what it is and isn't; Only 
   }
   const rules = fs.readFileSync(settingsFile(repo), 'utf8');
   const yes = await addTo(repo, { hook: 'Add Hook', answers: [] }, vault);
+  assert.ok(hookBox(yes).detail.includes('If you commit it, everyone who has the repo gets the hook.') && !hookBox(yes).detail.includes('other commands'), hookBox(yes).detail);
   assert.match(told(yes), / again\. Added the hook that has Copilot CLI ask: \S+sessionsai-ask-first\.json\.$/);
   assert.deepEqual(commandsIn(repo), { own: HUB, named: [], unchanged: true });
   assert.equal(fs.readFileSync(settingsFile(repo), 'utf8'), rules);
+});
+
+test('rules first, hook later: it asks before the commands named in an earlier run too, and the box names a rule it has nothing for', async () => {
+  const vault = await makeVault();
+  const repo = repoWith();
+  await addIn(repo, { way: 'In the folder', commands: 'kubectl apply, schtasks /delete', rules: 'Only Claude Code' }, vault);
+  assert.ok(!fs.existsSync(hookFile(repo)));
+  const settings = JSON.parse(fs.readFileSync(settingsFile(repo), 'utf8'));
+  settings.permissions.ask.push('Bash(npm run release *)');
+  put(repo, { '.claude/settings.json': JSON.stringify(settings), '.claude/settings.local.json': JSON.stringify({ permissions: { ask: namedRules('psql') } }) });
+  // Nothing is typed this time.
+  const ui = { picks: [theFirst], commands: '', hook: 'Add Hook' };
+  await adder(ui, { vault, candidates: [repo] }).run();
+  assert.equal(offered(ui), undefined);
+  assert.equal(hookBox(ui).text, 'Nothing was added: the agents are there already. Also have Copilot CLI ask before a release, publish or command you named?');
+  for (const part of ['\n• gh release create, kubectl apply, schtasks /delete, psql\n', "\nYour settings also ask before other commands, such as Bash(npm run release *). The hook doesn't.\n"]) assert.ok(hookBox(ui).detail.includes(part), hookBox(ui).detail);
+  assert.deepEqual(commandsIn(repo), { own: ['gh release create'], named: ['kubectl apply', 'schtasks /delete', 'psql'], unchanged: true });
 });
 
 test('the hook that is there gets the new commands and keeps the old ones, and one changed by hand or by another is left alone', async () => {

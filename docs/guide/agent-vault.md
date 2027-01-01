@@ -218,7 +218,9 @@ A mod you installed in Claude Code can also approve a call before the question i
 
 #### The hook for GitHub Copilot CLI
 
-A hook is a small script that Copilot CLI runs before each shell command. This one looks for the commands above, and for [the ones you named](#rules-for-your-own-commands), and has Copilot CLI ask you before it runs them: also when all tools are allowed, in your own sessions in the folder, and when a subagent runs the command. It finds them with options between the words too, such as `git -C <folder> merge` or `gh -R owner/repo pr merge`. A yes covers the whole command.
+A hook is a small script that Copilot CLI runs before each shell command. This one looks for the commands above, and for [the ones you named](#rules-for-your-own-commands), and has Copilot CLI ask you before it runs them: also when all tools are allowed, in your own sessions in the folder, and when a subagent runs the command. It finds them with options between the words too, such as `git -C <folder> merge` or `gh -R owner/repo pr merge`, and with a version, such as `npx npm@latest publish`. A yes covers the whole command.
+
+The commands you named in an earlier run are in it too. SessionsAI reads them from their rules, in `.claude/settings.json` and in `.claude/settings.local.json`. **Other rules you wrote yourself aren't in the hook**, such as those for `npm run release` in the example above. If you have some for Bash or PowerShell, the message names one. To have the hook ask there too, [name the command later](#rules-for-your-own-commands), as the end of that part says.
 
 It is in a file of its own, `.github/hooks/sessionsai-ask-first.json`. Claude Code doesn't read it. The commands are listed near its end, under `env`. To take the hook away, delete the file.
 
@@ -235,6 +237,8 @@ It is in a file of its own, `.github/hooks/sessionsai-ask-first.json`. Claude Co
 - **A folder you haven't trusted in Copilot CLI** asks nothing, because hooks don't run there.
 - **A worktree without the file** asks nothing. A worktree has only what is committed, so commit the file if you start Copilot CLI in one. A worker that your session in the main folder starts is covered.
 - **What the command doesn't say** isn't seen: a script file, `npm run release`, `gh api`, a push straight to the base branch, or a merge through GitHub's MCP server.
+- **Some other ways to write the command** aren't seen either, such as its name in a variable (`$g = "git"; & $g merge`), `Start-Process git` with the arguments in a list (`@('merge', 'side')`), `git -C $(…) merge` with a blank in the brackets, or the second word of a command you named in quotes (`kubectl "apply"`).
+- **It also asks where the words are only mentioned**, as in a commit message, a pull request's text or a search. `copilot -p` and the cloud agent refuse the command then.
 - **An agent can change the file**, and `disableAllHooks` in the repo's Copilot settings turns every hook off.
 
 **If you commit it, everyone who has the repo gets it.** So does Copilot's cloud agent on GitHub. It has nobody to ask, so by GitHub's documentation it refuses these commands.
@@ -275,7 +279,7 @@ Name the part that makes the change too, if there is one:
 
 What does stop a change is a login that can only read.
 
-**To name another command later**, run Add Agents again. The box comes if all three agent files still say to ask first in the words SessionsAI wrote. If you or Claude changed those, add the rules to the settings file yourself, as in the example above. The hook isn't made to be changed by hand. Do the same for pull requests, where this isn't asked. If you left changes to Claude Code's permission mode, SessionsAI adds no such rules, since they ask in every mode and would undo that choice.
+**To name another command later**, run Add Agents again. The box comes if all three agent files still say to ask first in the words SessionsAI wrote. If you or Claude changed those, or for pull requests, where this isn't asked, add the rules to the settings file yourself. Write them as in the table above, all of them for Bash and for PowerShell: for `npm run release`, those are `Bash(*npm* run release *)`, `Bash(*npm* run release)` and the same two for PowerShell. Then run Add Agents again, and it offers to add the command to [Copilot CLI's hook](#the-hook-for-github-copilot-cli). Don't change the hook's file by hand. If you left changes to Claude Code's permission mode, SessionsAI adds no such rules, since they ask in every mode and would undo that choice.
 
 ## Adding another project
 
