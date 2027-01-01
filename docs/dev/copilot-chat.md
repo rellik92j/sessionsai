@@ -1716,7 +1716,9 @@ of its own, so nothing of the user's is edited, and one Claude Code doesn't read
   description.
 - **The commands named in an earlier run** are read back from `permissions.ask` in both settings files (`namedBefore`), so that
   whoever has the rules gets them in the hook too. Only a command with all the rules `namedRules` gives it counts. The offer
-  names one of the other rules for Bash or PowerShell that the hook has no command for (`notCovered`).
+  names one of the other rules for Bash or PowerShell that the hook has no command for (`notCovered`). That runs in the
+  extension, on rules that can come with a cloned repo, so it looks for a named command word by word and not with the hook's
+  pattern: on a made-up rule, that took over 30 s for a command of six words.
 - **The checksum** in its `env` says whether anyone changed the file. Unchanged, it is written again with the old and new
   commands, or by a newer SessionsAI. Changed, it is the user's.
 

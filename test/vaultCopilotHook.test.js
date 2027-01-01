@@ -97,11 +97,25 @@ test('a call of another shape is searched whole, and a long command is searched 
 });
 
 test("a rule of Claude Code's that the hook has no command for is told, going by its words", async () => {
-  const covered = ['Bash(git merge *)', 'PowerShell(gh pr merge)', 'Bash(git * merge *)', 'Bash(npm publish --tag next *)', 'Bash(npx vsce publish *)', ...['kubectl apply', 'psql', 'schtasks /delete', 'reg delete HKLM\\Software\\x', 'wörk set'].flatMap(namedRules), 'Bash(kubectl apply -f x)'];
-  const left = ['Bash', 'PowerShell(*)', 'Bash(npm run release *)', 'Bash(kubectl *)', 'Bash(*kubectl* delete *)', 'Bash(git push *)', `Bash(git merge ${'x'.repeat(600)})`];
+  const covered = ['Bash(git merge *)', 'PowerShell(gh pr merge)', 'Bash(git * merge *)', 'Bash(npm publish --tag next *)', 'Bash(npx vsce publish *)', ...['kubectl apply', 'psql', 'schtasks /delete', 'reg delete HKLM\\Software\\x', 'wörk set'].flatMap(namedRules), 'Bash(kubectl apply -f x)', 'Bash(KUBECTL applyx apply)', 'PowerShell(a "b" kubectl -n "c d" apply)'];
+  const left = ['Bash', 'PowerShell(*)', 'Bash(npm run release *)', 'Bash(kubectl *)', 'Bash(kubectl applyx)', 'Bash(apply kubectl)', 'Bash(kubectl "apply")', 'Bash(*kubectl* delete *)', 'Bash(git push *)', `Bash(git merge ${'x'.repeat(600)})`];
   const { leftOut } = await hookOffer({ repo: folder(), git: 'none' }, { own: OWN, named: NAMED, shellAsks: [...covered, ...left] }, saved);
   assert.deepEqual(leftOut, left);
   assert.deepEqual((await offerIn(folder(), OWN)).leftOut, []);
+});
+
+test('made-up rules in the settings, as in a cloned repo, do not hold the extension up', async () => {
+  // Of a named command with many words that the rules repeat. With one pattern for it all, six words took over 30 s.
+  const named = [6, 7, 30].map((n) => `aaa ${'a '.repeat(n - 2)}zz`);
+  const full = (start, unit) => `Bash(${(start + unit.repeat(500)).slice(0, 490)})`;
+  const repeats = full('aaa ', 'a ');
+  // Runs that SessionsAI's own commands are slow to be looked for in, thousands of each.
+  const many = [['yarn workspace ', '`'], ['yarn workspace ', '\\'], ['', 'git -c '], ['git ', 'gh +'], ['aaa ', 'a ']].flatMap(([start, unit]) => Array.from({ length: 1000 }, (_, i) => full(`${i} ${start}`, unit)));
+  const begun = Date.now();
+  const { leftOut } = await hookOffer({ repo: folder(), git: 'none' }, { own: OWN, named, shellAsks: [...named.flatMap(namedRules), repeats, ...many] }, saved);
+  const took = Date.now() - begun;
+  assert.deepEqual(leftOut, [repeats, ...many]);
+  assert.ok(took < 15_000, `took ${took} ms`);
 });
 
 test('the bash command asks when grep fails, as with a pattern it does not take', async () => {

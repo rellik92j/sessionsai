@@ -69,12 +69,37 @@ function pattern({ own, named }: AskCommands, { blank, quote, gap }: Dialect): s
 }
 const BETWEEN = '\0';
 
-/** Those of `rules`, Claude Code's `ask` rules for the shell tools, that `commands` has nothing for, going by the words in each. */
-function notCovered(commands: AskCommands, rules: readonly string[]): string[] {
-  const finds = new RegExp(pattern(commands, POWERSHELL).split(BETWEEN).join(between(POWERSHELL)), 'i');
+/** Where `word` ends in `text`, from `from` on and as the hook finds it: after a blank and maybe a `'` or a slash, and with the last word whole. Or -1. */
+function wordAfter(text: string, word: string, from: number, last: boolean): number {
+  for (let at = text.indexOf(word, from); at !== -1; at = text.indexOf(word, at + 1)) {
+    const end = at + word.length;
+    if (/\s'?\/?$/.test(text.slice(Math.max(from, at - 3), at)) && !(last && /[a-z0-9_-]/.test(text.charAt(end)))) {
+      return end;
+    }
+  }
+  return -1;
+}
+
+/**
+ * Those of `rules`, Claude Code's `ask` rules for the shell tools, that `commands` has nothing for, going by the words in each.
+ * The rules can come with a cloned repo, and this runs in the extension, so no made-up rule may take long here. `pattern` does
+ * for a named command of many words, so those are looked for word by word.
+ */
+function notCovered({ own, named }: AskCommands, rules: readonly string[]): string[] {
+  const finds = own.length ? new RegExp(pattern({ own, named: [] }, POWERSHELL).split(BETWEEN).join(between(POWERSHELL)), 'i') : undefined;
+  // As `literal`: any number of backslashes is one, and any letters but ASCII's are the same.
+  const plain = (text: string) => text.toLowerCase().replace(/\\+/g, '\\').replace(/[^\s -~]+/g, '\u00e9');
+  const commands = named.map((c) => plain(c).split(' '));
+  const isNamed = (text: string) =>
+    commands.some(([name, ...rest]) => {
+      const at = text.indexOf(name);
+      return at !== -1 && rest.reduce((from, word, i) => (from === -1 ? -1 : wordAfter(text, word, from, i === rest.length - 1)), at + name.length) !== -1;
+    });
+  // `between` reads a run of blanks, backticks and backslashes as it does one of them, but takes long over many.
+  const short = (text: string) => text.replace(/[\s`\\]+/g, (run) => (/\s/.test(run) ? ' ' : run[0]));
   // A `*` between two words mostly stands for options, and one at a word's end for nothing. A very long rule isn't worth the time.
   const words = (rule: string) => rule.replace(/^\w+\(?|\)$/g, '').replace(/ \*(?= )/g, ' -x').replace(/\*/g, '');
-  return rules.filter((r) => r.length > 500 || !finds.test(words(r)));
+  return rules.filter((r) => r.length > 500 || !(isNamed(plain(words(r))) || finds?.test(short(words(r)))));
 }
 
 /** What the user reads at the question, and the agent where Copilot CLI refuses instead. No quotes: it goes into both shells. */
