@@ -43,7 +43,7 @@ While Claude waits for a subagent it started, the turn is still running, however
 
 An agent Claude started in the background can report back after the turn has ended. Claude Code then starts a turn of its own to read the report. The tab shows that turn running too, with **Stop**, and a message you type meanwhile is queued behind it rather than sent into it.
 
-If agents were still working when Claude Code last closed, a line above your next message [names them](transcripts.md#subagents).
+If background agents hadn't finished when Claude Code last closed, a line above your next message [names them](transcripts.md#subagents).
 
 ### Messaging a background agent while it works
 

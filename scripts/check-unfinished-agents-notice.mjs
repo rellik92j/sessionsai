@@ -5,8 +5,9 @@
 //   npm run compile
 //   node scripts/check-unfinished-agents-notice.mjs --dir <scratch-dir> [--claude <program>] [--raw] [case]...
 //
-// Cases: one, several, ended, mid-turn, still-open, fork, fork-still-open, shell. All of them when none is named. `--raw`
-// prints each notice's status and summary. The exit code is 1 when a case doesn't do what it should.
+// Cases: one, several, ended, mid-turn, still-open, fork, fork-still-open, shell, shells, agents-and-shells, stopped. All of
+// them when none is named. `--raw` prints each notice's ids, status and summary. The exit code is 1 when a case doesn't do
+// what it should.
 //
 // No model is called. Claude Code talks to a small server (stand-in-claude-api.mjs, a made-up key) and keeps its logs
 // under <scratch-dir>/config, so ~/.claude is not touched. Delete <scratch-dir> afterwards.
@@ -89,14 +90,20 @@ function read(id) {
   const notices = text.split('\n').filter(Boolean).map((l) => JSON.parse(l)).filter((r) => r.type === 'user' && r.origin?.kind === 'task-notification').map((r) => r.message.content);
   return { text, notices, entries: parseTranscript(text, { sessionId: id }) };
 }
+/** The same, and prints the notices with `--raw`. */
+function logged(id) {
+  const log = read(id);
+  if (raw) log.notices.forEach((n) => console.log(`        ${n.match(/<(task-id|tool-use-id|status|summary)>.*/g).join(' ')}`));
+  return log;
+}
 
 /** The line in session `id`: once, naming `names`, straight before the prompt "hello", for a notice with `status`. */
 function shows(id, names, status) {
-  const { notices, entries } = read(id);
+  const { notices, entries } = logged(id);
   const lines = entries.filter((e) => e.unfinished);
-  if (raw) notices.forEach((n) => console.log(`        ${/<status>.*/.exec(n)?.[0]} ${/<summary>.*/.exec(n)?.[0]}`));
-  check('the log has the notice once', notices.length === 1, `${notices.length} times`);
-  check(`its status is ${status}`, notices[0]?.includes(`<status>${status}</status>`));
+  const ours = notices.filter((n) => !n.includes('background shell command'));
+  check('the log has the notice once', ours.length === 1, `${ours.length} times`);
+  check(`its status is ${status}`, ours[0]?.includes(`<status>${status}</status>`));
   check('the transcript has one line for it', lines.length === 1, `${lines.length} lines`);
   check('it names the agents', JSON.stringify(lines[0]?.unfinished.agents.map((a) => a.description)) === JSON.stringify(names), JSON.stringify(lines[0]?.unfinished));
   const next = entries[entries.indexOf(lines[0]) + 1];
@@ -107,6 +114,8 @@ function shows(id, names, status) {
 const talks = { text: 'these are the words of an agent that has a lot to say and takes its time to say all of them', slow: 3000 };
 const agent = (description) => ({ name: 'Agent', input: { description, prompt: `Do this. ${doing(talks)}`, subagent_type: 'general-purpose', run_in_background: true } });
 const start = (...names) => doing({ tools: names.map(agent) }, { text: 'started' });
+/** A command that waits for a minute, in the background. */
+const shell = { name: 'Bash', input: { command: 'node -e "setTimeout(() => {}, 60000)"', description: 'Wait', run_in_background: true } };
 const NAMES = ['Review the diff', 'Check <a> & "b"', 'Draft the notes'];
 
 /** A session whose agents still run once its turn is over. */
@@ -115,6 +124,9 @@ async function launched(...names) {
   await r.say(start(...names));
   return r;
 }
+/** Waits until an agent of `r` has a log of its own. Without one a resume's notice says `failed`, as a fork's does. */
+const agentRuns = (r) =>
+  until('the agent to run', () => r.sessionId && readdirSync(path.join(ROOT, 'config', 'projects'), { recursive: true }).some((f) => f.includes(r.sessionId) && /agent-[^\\/]*\.jsonl$/.test(f)));
 async function resumed(id) {
   const r = new Run(id);
   await r.say('hello');
@@ -153,7 +165,7 @@ const cases = {
   async 'mid-turn'() {
     const first = new Run();
     first.chat.send(doing({ tools: [agent(NAMES[0])] }, talks));
-    await until('the agent to start', () => first.sessionId && read(first.sessionId).text.includes('async_launched'));
+    await agentRuns(first);
     await first.kill();
     await resumed(first.sessionId);
     shows(first.sessionId, [NAMES[0]], 'stopped');
@@ -178,11 +190,41 @@ const cases = {
   /** A background command's notice is another one (SA-900). */
   async shell() {
     const first = new Run();
-    await first.say(doing({ tools: [{ name: 'Bash', input: { command: 'node -e "setTimeout(() => {}, 60000)"', description: 'Wait', run_in_background: true } }] }, { text: 'started' }));
+    await first.say(doing({ tools: [shell] }, { text: 'started' }));
     await first.kill();
     await resumed(first.sessionId);
-    const { notices, entries } = read(first.sessionId);
+    const { notices, entries } = logged(first.sessionId);
     check("the log has a notice, with the command's tool call", notices.length === 1 && notices[0].includes('<tool-use-id>'), `${notices.length} notices`);
+    check('the transcript has no line for it', !entries.some((e) => e.unfinished));
+  },
+  /** Several commands share a notice, which has no tool call and one id too many. */
+  async shells() {
+    const first = new Run();
+    await first.say(doing({ tools: [shell, shell] }, { text: 'started' }));
+    await first.kill();
+    await resumed(first.sessionId);
+    const { notices, entries } = logged(first.sessionId);
+    check('the log has one notice for both, without a tool call', notices.length === 1 && !notices[0].includes('<tool-use-id>'), `${notices.length} notices`);
+    check('the transcript has no line for it', !entries.some((e) => e.unfinished));
+  },
+  async 'agents-and-shells'() {
+    const first = new Run();
+    await first.say(doing({ tools: [agent(NAMES[0]), agent(NAMES[2]), shell, shell] }, { text: 'started' }));
+    await first.kill();
+    await resumed(first.sessionId);
+    shows(first.sessionId, [NAMES[0], NAMES[2]], 'stopped');
+  },
+  /** Stop in the chat stops the turn and its agents, and the next start says so. They didn't just fail to finish. */
+  async stopped() {
+    const first = new Run();
+    first.chat.send(doing({ tools: [agent(NAMES[0])] }, talks));
+    await agentRuns(first);
+    first.chat.interrupt();
+    await until('the turn to stop', () => !first.chat.status.busy);
+    await first.chat.stopNow();
+    await resumed(first.sessionId);
+    const { notices, entries } = logged(first.sessionId);
+    check('the log has a notice that it was stopped', notices.length === 1 && /<summary>.* was stopped<\/summary>/.test(notices[0]), `${notices.length} notices`);
     check('the transcript has no line for it', !entries.some((e) => e.unfinished));
   },
 };

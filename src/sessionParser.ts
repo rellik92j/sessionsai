@@ -708,7 +708,8 @@ export function classifyUserContent(content: unknown): Classified {
   return withContext(images ? { kind: 'prompt', text, images } : { kind: 'prompt', text });
 }
 
-const UNFINISHED = /didn't finish before the previous session ended/;
+/** The summary when agents didn't finish: one, its name in quotes, or several. Commands that didn't finish have another. */
+const UNFINISHED_AGENTS = /^(?:Background agent "[\s\S]*" didn't finish[^"]*$|\d+ background agents didn't finish\b)/;
 
 /** A name from a notification's summary, where Claude Code writes `<`, `>` and `&` as entities. */
 const unescapeNotice = (text: string) => text.replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&amp;/g, '&');
@@ -716,9 +717,10 @@ const unescapeNotice = (text: string) => text.replace(/&lt;/g, '<').replace(/&gt
 /**
  * Claude Code's notice that background agents didn't finish, which it logs when it is started again on a session whose
  * log has no end for them (docs/dev/claude-stream-json.md, "The notices a resume writes"): each agent's id, with the
- * name the summary gives it, if any. Undefined for every other record. The notice has one `<task-id>` per agent and no
- * `<tool-use-id>`; a background shell's has one. Its status is `stopped`, or `failed` in a fork, where only the
- * summary tells it from an agent that failed. The record's origin tells it from a notice pasted into a prompt.
+ * name the summary gives it, if any. Undefined for every other record. The notice has one `<task-id>` per agent, no
+ * `<tool-use-id>`, and the status `stopped`, or `failed` when the session has no log of the agent's run, as in a fork.
+ * Only the summary tells it from the notice of an agent that failed or that the user stopped, and from that of several
+ * background commands. The record's origin tells it from a notice pasted into a prompt.
  */
 export function unfinishedNotice(r: any): Map<string, string | undefined> | undefined {
   if (r?.type !== 'user' || r.origin?.kind !== 'task-notification') {
@@ -729,7 +731,7 @@ export function unfinishedNotice(r: any): Map<string, string | undefined> | unde
   const tag = (name: string) => new RegExp(`<${name}>([\\s\\S]*?)</${name}>`).exec(text)?.[1].trim();
   const status = tag('status');
   const summary = tag('summary') ?? '';
-  if (!/^\s*<task-notification>/.test(text) || text.includes('<tool-use-id>') || !(status === 'stopped' || (status === 'failed' && UNFINISHED.test(summary)))) {
+  if (!/^\s*<task-notification>/.test(text) || text.includes('<tool-use-id>') || (status !== 'stopped' && status !== 'failed') || !UNFINISHED_AGENTS.test(summary)) {
     return undefined;
   }
   const ids = new Set([...text.matchAll(/<task-id>([\s\S]*?)<\/task-id>/g)].map((m) => m[1].trim()).filter(Boolean));
@@ -739,7 +741,7 @@ export function unfinishedNotice(r: any): Map<string, string | undefined> | unde
   const names = new Map<string, string | undefined>();
   // One agent: `Background agent "Name" didn't finish …`. Several: `… ended: "Name" (id), "Name" (id).`, in the ids' order.
   const single = ids.size === 1 ? /^[^"]*"([\s\S]*)" didn't finish\b/.exec(summary)?.[1] : undefined;
-  let from = Math.max(0, summary.search(UNFINISHED));
+  let from = 0;
   for (const id of ids) {
     const end = summary.indexOf(`" (${id})`, from);
     const start = summary.indexOf('"', from) + 1;

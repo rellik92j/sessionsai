@@ -8,6 +8,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { parseTranscript, parseSession, rewoundRecords, startsTurn, unfinishedNotice } = require('../out/sessionParser');
 const { collectHandoffFacts } = require('../out/handoff');
+const { runningTasks } = require('../out/liveSessions');
 const { activateWithSidebar, deactivateBundle } = require('./helpers/activation');
 
 const fixture = (name) => fs.readFileSync(path.join(__dirname, 'fixtures', 'claude-code', name), 'utf8');
@@ -19,6 +20,10 @@ const BATCH = fixture('resume-unfinished-notice-batched.jsonl');
 // As 2.1.358 writes a batch: ids and escapes in the summary. The third agent's launch is not in the log.
 const ESCAPED = fixture('resume-unfinished-notice-escaped.jsonl');
 const FORK = fixture('fork-unfinished-notice.jsonl');
+// Two agents and two commands cut off together: a notice for the agents, and one for the commands with a marker id.
+const SHELLS = fixture('resume-unfinished-notice-shells.jsonl');
+// The user pressed Stop while the agent ran. The next start says that it was stopped.
+const STOPPED = fixture('resume-stopped-notice.jsonl');
 
 const lines = (text, options) => parseTranscript(text, options).filter((e) => e.unfinished);
 const text = (e) => e.parts.map((p) => p.text).join('');
@@ -68,6 +73,20 @@ test('an agent has its id, to open its run, only when the run was read', () => {
   assert.deepEqual(line.unfinished.agents.map((a) => a.agentId), [undefined, 'a8960000000000002', undefined]);
 });
 
+test('commands that were cut off and an agent the user stopped get no line, though their notices look the same', () => {
+  const notices = (log) => recordsOf(log).filter((r) => r.origin).map((r) => r.message.content);
+  for (const log of [SHELLS, STOPPED]) {
+    assert.ok(notices(log).every((n) => n.includes('<status>stopped</status>') && !n.includes('<tool-use-id>')));
+  }
+  assert.equal(notices(SHELLS).length, 2);
+  assert.deepEqual(lines(SHELLS).map((e) => e.unfinished), [{ total: 2, agents: [{ description: 'Review the diff' }, { description: 'Draft the notes' }] }], "the agents' only");
+  const shellsOnly = jsonl(recordsOf(SHELLS).filter((r) => !r.message?.content.includes?.('2 background agents')));
+  assert.equal(notices(shellsOnly).length, 1);
+  assert.deepEqual(lines(shellsOnly), []);
+  assert.deepEqual(lines(STOPPED), []);
+  assert.deepEqual(runningTasks(STOPPED), [], 'nor is it listed as running');
+});
+
 test('no other notification gets the line', () => {
   const [record] = recordsOf(ONE).filter((r) => r.origin);
   const as = (change, rest = {}) => lines(jsonl([...recordsOf(ONE).filter((r) => !r.origin), { ...record, ...rest, message: { role: 'user', content: change(record.message.content) } }])).length;
@@ -79,6 +98,10 @@ test('no other notification gets the line', () => {
   assert.equal(as((c) => status('completed')(summary('Agent "Sleep a while" finished')(c))), 0, 'completed');
   assert.equal(as((c) => status('completed')(summary('Agent "Sleep a while" is waiting on its own background work')(c))), 0, 'waiting');
   assert.equal(as((c) => status('failed')(summary('Agent "Sleep a while" failed')(c))), 0, 'failed');
+  assert.equal(as((c) => status('failed')(summary('Background agent "Sleep a while" failed')(c))), 0, 'failed');
+  assert.equal(as(summary('Background agent "Find why "sync" didn\'t finish" was stopped')), 0, 'stopped, with the words in its name');
+  assert.equal(as(summary('Background agent "Find why "sync" didn\'t finish" didn\'t finish before the previous session ended')), 1, 'the words in its name too');
+  assert.equal(as(summary("Background workflow didn't finish before the previous session ended")), 0, 'a workflow');
   assert.equal(as((c) => status('')(summary('Agent "Sleep a while" was resumed by the user')(c))), 0, 'resumed');
   assert.equal(as((c) => c.replace('</task-id>', '</task-id>\n<tool-use-id>toolu_1</tool-use-id>')), 0, "a shell's, or a real stop");
   assert.equal(as((c) => c.replace(/<task-id>.*<\/task-id>/, '')), 0, 'no agent');
@@ -100,7 +123,7 @@ test('it goes with the turns a rewind takes out', () => {
 });
 
 test('everything else reads the log as if the notice had no line: prompts, title, costs, handoff, rewind', () => {
-  for (const log of [ONE, BATCH, ESCAPED, FORK]) {
+  for (const log of [ONE, BATCH, ESCAPED, FORK, SHELLS]) {
     // The same record under an origin that gives it no line, as it was read before.
     const hidden = log.split('"origin":{"kind":"task-notification"').join('"origin":{"kind":"xask-notification"');
     assert.notEqual(hidden, log);
