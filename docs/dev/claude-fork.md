@@ -272,7 +272,9 @@ only shown: what the fork costs still comes from its own folder.
 finish before the previous session ended", which is wrong while the original is open. These notices come **at the start,
 before any message**: `task_notification` events with `reason: "unfinished_at_resume"`, then an `init` and a `result`
 with `num_turns: 0`. With them the fork's log is written. No API request is made. A plain resume does the same, so the
-chat already meets that extra `result`.
+chat already meets that extra `result`. In the fork's log an agent's notice has the status `failed`, where a plain
+resume's has `stopped`, with the original open or not (2.1.358, SA-896,
+[`scripts/check-unfinished-agents-notice.mjs`](../../scripts/check-unfinished-agents-notice.mjs)).
 
 **The plan file is not copied, and the fork gets a new plan file name.** Two things follow:
 

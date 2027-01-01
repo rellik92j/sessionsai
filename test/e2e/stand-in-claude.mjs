@@ -116,6 +116,8 @@
 // "edit file" turn's file goes back to.
 // A session whose log has "no auto mode" in it (its synthetic first prompt) refuses --permission-mode auto: it runs
 // in default and its init reports default.
+// A session whose log has "the next start finds unfinished" in it (its synthetic first prompt) gets Claude Code's notice
+// about the background agents the log has no end for, before the first message (unfinishedNotice, SA-896).
 // Every init lists the same slash commands and skills (SLASH_COMMANDS), for the message box's `/` menu, and the
 // `initialize` control request is answered with their descriptions, argument hints and aliases (COMMAND_DETAILS).
 // In a folder whose `.mcp.json` names MCP servers, a chat's init also lists a prompt for each (MCP_PROMPTS); the
@@ -1515,6 +1517,42 @@ async function sessionStartHooks() {
   note('session-start-hooks', { count: hooks.length });
 }
 
+let unfinishedTold = false;
+
+/**
+ * Claude Code's notice that background agents didn't finish (SA-896, docs/dev/claude-stream-json.md "The notices a resume
+ * writes"), for a session whose log asks for it and has no such notice yet: an `enqueue` and a user record before the
+ * first message's, and on stdout a `task_notification` for each agent, then an init and a result of no turn. Noted as
+ * `unfinished-notice` (`agentIds`). In a log that doesn't ask, nothing happens.
+ */
+function unfinishedNotice(init) {
+  if (unfinishedTold) {
+    return;
+  }
+  unfinishedTold = true;
+  const text = readFileSync(logFile, 'utf8');
+  if (!text.includes('the next start finds unfinished') || text.includes('<task-notification>')) {
+    return;
+  }
+  const agents = text.split('\n').filter(Boolean).map((l) => JSON.parse(l).toolUseResult).filter((u) => u?.status === 'async_launched').map((u) => ({ id: u.agentId, name: u.description }));
+  const ids = agents.map((a) => `<task-id>${a.id}</task-id>\n`).join('');
+  const summary =
+    agents.length === 1
+      ? `Background agent "${agents[0].name}" didn't finish before the previous session ended`
+      : `${agents.length} background agents didn't finish before the previous session ended: ${agents.map((a) => `"${a.name}" (${a.id})`).join(', ')}.`;
+  const content = `<task-notification>\n${ids}<status>stopped</status>\n<summary>${summary}</summary>\n<note>Synthetic note for the e2e run.</note>\n</task-notification>`;
+  for (const a of agents) {
+    out({ type: 'system', subtype: 'task_notification', task_id: a.id, status: 'stopped', reason: 'unfinished_at_resume', summary, uuid: randomUUID(), session_id: sessionId });
+  }
+  for (const rec of [{ operation: 'enqueue', content }, { operation: 'dequeue' }]) {
+    appendFileSync(logFile, JSON.stringify({ type: 'queue-operation', ...rec, timestamp: now(), sessionId }) + '\n');
+  }
+  logRecord({ type: 'user', message: { role: 'user', content }, permissionMode, origin: { kind: 'task-notification' }, promptSource: 'system', rowSource: 'harness', queueSkipAttachments: true, queueTranscriptOnly: true });
+  init();
+  out({ type: 'result', subtype: 'success', is_error: false, num_turns: 0, stop_reason: null, result: '', session_id: sessionId, duration_ms: 0, total_cost_usd: 0, permission_denials: [], origin: { kind: 'task-notification' } });
+  note('unfinished-notice', { agentIds: agents.map((a) => a.id) });
+}
+
 /** One tool call and its result, logged and on stdout as Claude Code sends them. */
 function toolCall(messageId, toolUseId, name, input, toolResult, extra = {}) {
   stream({ type: 'message_start', message: { id: messageId, role: 'assistant', model, content: [] } }, messageId);
@@ -2399,7 +2437,7 @@ async function runTurn(text, blocks, composed = false) {
   }
   ensureLog();
   await sessionStartHooks();
-  out({
+  const init = () => out({
     type: 'system',
     subtype: 'init',
     session_id: sessionId,
@@ -2415,6 +2453,8 @@ async function runTurn(text, blocks, composed = false) {
     // As Claude Code lists a server from --mcp-config (vault-mcp-spike.md section 3): connected, source dynamic.
     ...(MCP_CONFIG?.agentVault ? { mcp_servers: [{ name: 'agent-vault', status: 'connected', source: 'dynamic' }] } : {}),
   });
+  unfinishedNotice(init);
+  init();
   // A message that starts with one of the skills is logged and replayed as the command's tags, not as typed, and the
   // skill's text follows it as a meta record (doc section 1).
   const skill = !blocks && /^\/([\w:-]+)(?:\s+([\s\S]*))?$/.exec(text);

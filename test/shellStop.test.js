@@ -159,9 +159,10 @@ test('a later notice with other text is a new wait and moves waitingSince; the s
 test('the existing fixtures read the same: the whole tracker output in each is unchanged by the enqueue', () => {
   // Each fixture as it ends, and with its queue-operation records left out: the enqueue only ever says sooner what a
   // later record of the same log says too, so the tasks (with every field, waiting ones included) and the count of
-  // those ended are the same either way. The waiting-notice fixture is the one exception, by design: there the enqueue
-  // is when the wait started, so its waitingSince is earlier (checked above).
-  const skip = new Set(['background-shell-stopped.jsonl', 'waiting-agent-notice-queued-mid-turn.jsonl']);
+  // those ended are the same either way. The exceptions, by design: in the waiting-notice fixture the enqueue is when
+  // the wait started, so its waitingSince is earlier (checked above), and in the two stopped ones only an enqueue says
+  // that the user stopped the task.
+  const skip = new Set(['background-shell-stopped.jsonl', 'resume-stopped-notice.jsonl', 'waiting-agent-notice-queued-mid-turn.jsonl']);
   for (const name of fs.readdirSync(fixtures).filter((n) => n.endsWith('.jsonl') && !skip.has(n))) {
     const records = parse(fs.readFileSync(path.join(fixtures, name), 'utf8'));
     const without = records.filter((r) => r?.type !== 'queue-operation');

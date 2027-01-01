@@ -6890,6 +6890,38 @@ const SCENARIOS = [
     },
   },
   {
+    // SA-896: Claude Code started again on a session whose background agent hadn't finished says so before the first
+    // message, and the conversation shows it there, once.
+    name: 'chat-unfinished-agents-on-resume',
+    prompt: 'E2E an agent the next start finds unfinished',
+    files: idleRunFiles,
+    async run(ctx) {
+      launchIdleRun(ctx);
+      const frame = await openTranscript(ctx);
+      const rows = async () =>
+        (await transcript(ctx)).evaluate(() =>
+          [...document.querySelectorAll('.divider.unfinished')].map((d) => ({
+            text: (d.innerText || '').replace(/\s+/g, ' ').trim(),
+            agent: d.querySelector('button')?.dataset.arg,
+            next: d.closest('.block')?.nextElementSibling?.textContent || '',
+          })),
+        );
+      assert(!(await rows()).length, 'the line shows before Claude Code has said anything');
+      await chatHere(frame);
+      await send(frame, 'What did it find? A quick reply.');
+      const { agentIds } = await waitEvent(ctx.s, ctx.id, 'unfinished-notice', undefined, 20_000);
+      assert(agentIds.join() === IDLE_AGENT, `the notice names ${agentIds}`);
+      await waitEvent(ctx.s, ctx.id, 'turn-end', undefined, 20_000);
+      await waitFor('the message in the logged conversation', () => logged(ctx, 'What did it find?'), 15_000);
+      await waitFor('the chat to be ready', async () => /^Ready/.test(await chatState(ctx)), 15_000);
+      const shown = await rows();
+      assert(shown.length === 1 && shown[0].text === `1 background agent hadn't finished when Claude Code was started again ${IDLE_TASK}`, `the lines: ${JSON.stringify(shown)}`);
+      assert(shown[0].agent === IDLE_AGENT && /What did it find\?/.test(shown[0].next), `the message is not straight under the line, or its name opens nothing: ${JSON.stringify(shown)}`);
+      assert((await userBubbles(ctx, 'What did it find?')) === 1, 'the message shows more than once');
+      assert(!/task-notification/.test(await (await transcript(ctx)).innerText('body')), 'the notice itself shows');
+    },
+  },
+  {
     // SA-305: a chat here, and the session opened in a terminal as well. The subagent runs in the terminal's process,
     // and a message passed on from here would start a second copy of it, so the run's box and its Stop both go off and
     // say why, until that process exits.

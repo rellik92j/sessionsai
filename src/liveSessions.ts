@@ -526,8 +526,8 @@ export function trackTasks(options: { sidechain?: boolean } = {}): TaskTracker {
         return;
       }
       // A process resuming the session says what the log has no end for "didn't finish before the previous session
-      // ended": stopped, with no tool-use-id (every real stop carries one), and one task-id per task, several in one
-      // notice for a batch. The process that launched them may still run them (SA-306), so they stay listed, marked.
+      // ended": stopped, with no tool-use-id, and one task-id per task, several in one notice for a batch. The process
+      // that launched them may still run them (SA-306), so they stay listed, marked.
       if (!toolUseId && status === 'stopped') {
         for (const m of note.matchAll(/<task-id>([\s\S]*?)<\/task-id>/g)) {
           const task = tasks.get(m[1].trim());
