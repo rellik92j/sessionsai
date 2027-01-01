@@ -446,14 +446,16 @@ export function preCheckAnswer(params: unknown, inFolder: (p: string) => boolean
  *   assisted  the same: `ask` is then first for Copilot CLI's judge (judgeAllows), and a card when it doesn't approve
  *   read      reads inside the folder
  *   edits     reads and file writes inside the folder (--allow-tool=write)
- *   all       those, shell commands whose paths are all inside the folder, MCP and custom tools, memory (--allow-all-tools)
+ *   all       those, shell commands whose paths are all inside the folder, MCP and custom tools, memory (--allow-all-tools);
+ *             a hook's question is `ask`: its hook is there to have a person asked, and in `allow-all` the terminal asks too
  *
  * What the last three do not allow is declined with `user-not-available`, which Copilot CLI records as
- * `denied-no-approval-rule-and-could-not-request-from-user` and the model carries on, as in prompt mode. URLs, hooks,
- * extensions and kinds not known here are declined in all three, as is anything policy says a person must answer, and a
- * write that names a file in a way not understood here (writeTargets): it could be one outside the folder. So is every
- * request to leave the sandbox (asksToLeave), whatever it is for and wherever its paths are. In Ask me and Assisted a person
- * answers those, so they get a card. A request that names no kind is declined in every mode.
+ * `denied-no-approval-rule-and-could-not-request-from-user` and the model carries on, as in prompt mode. A hook's question
+ * is declined in the first two. URLs, extensions and kinds not known here are declined in all three, as is anything else
+ * policy says a person must answer, and a write that names a file in a way not understood here (writeTargets): it could be
+ * one outside the folder. So is every request to leave the sandbox (asksToLeave), whatever it is for and wherever its paths
+ * are. In Ask me and Assisted a person answers those, so they get a card. A request that names no kind is declined in every
+ * mode.
  */
 export function permissionAnswer(mode: string, ask: PermissionAsk, inFolder: (p: string) => boolean): PermissionAnswer | 'ask' {
   const yes: PermissionAnswer = { kind: 'approve-once' };
@@ -465,6 +467,9 @@ export function permissionAnswer(mode: string, ask: PermissionAsk, inFolder: (p:
       return no;
     }
     return ask.kind === 'read' && inside(ask.path) && !byPerson ? yes : 'ask';
+  }
+  if (mode === 'all' && ask.kind === 'hook') {
+    return 'ask';
   }
   if (byPerson) {
     return no;

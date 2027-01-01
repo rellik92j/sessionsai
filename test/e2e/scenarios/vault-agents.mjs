@@ -25,7 +25,13 @@ const git = (dir, ...args) => execFileSync('git', ['-c', 'user.name=e2e', '-c', 
 const agentsDir = (repo) => path.join(repo, '.claude', 'agents');
 const settingsFile = (repo) => path.join(repo, '.claude', 'settings.json');
 /** The box that offers the rules that ask before a merge, release or publish (SA-600). */
-const rulesOffer = (ctx) => modal(ctx, 'Also have Claude Code ask before a merge, release or publish?');
+const rulesOffer = (ctx) => modal(ctx, 'Also have Claude Code and Copilot CLI ask before a merge, release or publish?');
+/** The hook for Copilot CLI (SA-888), and the commands it lists. */
+const hookFile = (repo) => path.join(repo, '.github', 'hooks', 'sessionsai-ask-first.json');
+const hookAsks = (repo) => {
+  const { env } = JSON.parse(readFileSync(hookFile(repo), 'utf8')).hooks.preToolUse[0];
+  return [env.SESSIONSAI_ASKS_BEFORE, env.SESSIONSAI_ASKS_BEFORE_NAMED].filter(Boolean).join('; ');
+};
 const agentFiles = (repo) => (existsSync(agentsDir(repo)) ? readdirSync(agentsDir(repo)).sort() : []);
 /** What is in `dir`'s `.claude`, or that there is none. */
 const claudeFolder = (dir) => {
@@ -197,15 +203,16 @@ export default {
           await button(ask, 'Add').click();
           const offer = await rulesOffer(ctx);
           const rules = await offer.innerText();
-          for (const part of ['The agents are added.', `${path.join('demo-repo', '.claude', 'settings.json')} (new file)`, ...RULES, 'Git will show it as a new file', "GitHub Copilot CLI doesn't follow these rules", 'written another way gets past them']) {
+          for (const part of ['The agents are added.', `${path.join('demo-repo', '.claude', 'settings.json')} (new file)`, ...RULES, 'Git will show it as a new file', `${path.join('demo-repo', '.github', 'hooks', 'sessionsai-ask-first.json')} (new file)`, '• gh pr merge, gh release create, npm publish', 'written another way gets past them']) {
             assert(rules.includes(part), `the offer has no "${part}": ${rules}`);
           }
           assert(JSON.stringify(agentFiles(repo)) === JSON.stringify(FILES), `the repo has ${agentFiles(repo)}`);
-          assert(!existsSync(settingsFile(repo)), 'the rules were written before Add Rules');
-          await button(offer, 'Add Rules').click();
+          assert(!existsSync(settingsFile(repo)) && !existsSync(hookFile(repo)), 'something was written before Add for Both');
+          await button(offer, 'Add for Both').click();
           const toast = ctx.page.locator('.notification-toast', { hasText: 'Added worker.md, reviewer.md and orchestrator.md' });
           await toast.waitFor({ state: 'visible', timeout: 10_000 });
-          assert((await toast.innerText()).includes('Added 6 rules to'), `the message doesn't say the rules were added: ${await toast.innerText()}`);
+          for (const part of ['Added 6 rules to', 'Added the hook that has Copilot CLI ask']) assert((await toast.innerText()).includes(part), `the message has no "${part}": ${await toast.innerText()}`);
+          assert(hookAsks(repo) === 'gh pr merge, gh release create, npm publish', `the hook asks before ${hookAsks(repo)}`);
           const asks = (file) => JSON.stringify(JSON.parse(readFileSync(file, 'utf8')).permissions?.ask);
           assert(asks(settingsFile(repo)) === JSON.stringify(RULES), `the settings file asks for ${asks(settingsFile(repo))}`);
           assert(!settings(ctx)[PROJECTS].DEMO.agent, 'the agent was saved without a click');
@@ -289,13 +296,14 @@ export default {
             await commands.press('Enter');
             await (await box(ctx, 'checks')).press('Enter');
             await button(await modal(ctx, 'Add agents for DEMO to'), 'Add').click();
-            const offer = await modal(ctx, 'Also have Claude Code ask before a command you named?');
+            const offer = await modal(ctx, 'Also have Claude Code and Copilot CLI ask before a command you named?');
             const text = await offer.innerText();
             const rules = both('*demodesk* set *', '*demodesk* set', '*demosql*');
             for (const part of [...rules, 'You named demosql without the part that makes a change', "No rule sees what a command doesn't say"]) assert(text.includes(part), `the offer has no "${part}": ${text}`);
             assert(!existsSync(settingsFile(repo)), 'the rules were written before Add Rules');
-            await button(offer, 'Add Rules').click();
+            await button(offer, 'Only Claude Code').click();
             await waitFor('the rules to be told', async () => (await toastText(ctx)).includes('Added 6 rules to'), 10_000);
+            assert(!existsSync(hookFile(repo)), 'Only Claude Code wrote the hook');
             assert(asks() === JSON.stringify(rules), `the settings file asks for ${asks()}`);
 
             // With the agents there, another command can be named. Only its rules are new.
@@ -305,10 +313,13 @@ export default {
             await more.fill('demodesk purge');
             await more.press('Enter');
             const again = await modal(ctx, 'Nothing was added: the agents are there already.');
-            assert(!(await again.innerText()).includes('demosql'), await again.innerText());
-            await button(again, 'Add Rules').click();
+            // The first two were named in the last run, and the hook gets them from their rules.
+            const now = await again.innerText();
+            assert(!now.includes('*demosql*') && now.includes('• demodesk set, demosql, demodesk purge'), now);
+            await button(again, 'Add for Both').click();
             rules.push(...both('*demodesk* purge *', '*demodesk* purge'));
             await waitFor('the new rules', () => asks() === JSON.stringify(rules), 10_000);
+            await waitFor('the hook', () => existsSync(hookFile(repo)) && hookAsks(repo) === 'demodesk set, demosql, demodesk purge', 10_000);
 
             // The other choice has no box, the first time or with the agents there, and no rules.
             for (const part of ['agents', 'settings.json']) rmSync(path.join(repo, '.claude', part), { recursive: true });

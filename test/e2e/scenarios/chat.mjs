@@ -4188,6 +4188,29 @@ const COPILOT_SCENARIOS = [
     },
   },
   {
+    // SA-888: in Allow all tools a tool's own request runs with no card, and a hook's question waits on one, whose Allow
+    // lets that call run.
+    name: 'copilot-hook-asks-in-allow-all',
+    source: COPILOT,
+    prompt: 'E2E Copilot a hook asks in Allow all tools',
+    async run(ctx) {
+      const card = '#chat-live .chat-permission.active';
+      const frame = await openTranscript(ctx);
+      await chatHere(frame);
+      await pickChatOption(frame, 'mode', 'all');
+      await send(await transcript(ctx), 'Run a command, then ask by a hook, quick reply.');
+      await waitInTranscript(ctx, `${card} button[data-perm="allow"]`, 'the card');
+      assert(toolNotes(ctx).length === 1 && toolNotes(ctx)[0].allowed && !toolNotes(ctx)[0].interactive, `before the click: ${JSON.stringify(toolNotes(ctx))}`);
+      const text = await (await transcript(ctx)).$eval(card, (el) => el.textContent || '');
+      for (const part of ['This folder asks before a <merge>.', 'stand-in', 'If you allow it, Copilot CLI asks nothing more about this call']) assert(text.includes(part), `the card has no "${part}": ${text}`);
+      assert(!(await (await transcript(ctx)).$(`${card} button[data-perm="session"]`)), 'the card has Allow for this session');
+      await click(ctx, `${card} button[data-perm="allow"]`);
+      await waitFor('the call to be answered', () => toolNotes(ctx).length === 2, 5_000);
+      assert(toolNotes(ctx)[1].allowed === true, `the click was answered ${JSON.stringify(toolNotes(ctx)[1])}`);
+      await waitEvent(ctx.s, ctx.id, 'turn-end', undefined, 30_000);
+    },
+  },
+  {
     // SA-743: the session runs in the sandbox the user's Copilot CLI settings turn on, and only Ask me can let a command
     // leave it. The card for one says so and has no Allow for this session.
     name: 'copilot-sandbox-follows-setting',

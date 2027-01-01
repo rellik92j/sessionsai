@@ -55,7 +55,7 @@ They work in both tools from the same files: see [the agents in GitHub Copilot C
 
 A file that is already there is never written over. If it says to work in another way than you just chose, or SessionsAI can't read how it works, the list in step 7 names it. For a fresh copy, rename or delete the file and run the command again. The files are yours: change them to fit how you work, or [have Claude do it](#tailoring-the-agents-with-claude).
 
-SessionsAI then offers to [have Claude Code ask before a merge, release or publish](#what-keeps-the-agents-from-merging-by-themselves), and before the commands you named, and to use the new worker for that project. **Use for … Workers** saves the folder and the agent in `claudeSessions.agentVault.projects`, so [Start a Worker](#starting-a-worker-on-an-item) no longer asks for them. For work in the folder it also saves `"worktree": false`, so that Start a Worker makes no worktree. **Tailor with Claude…** is in the same message, which comes back with the other button after you click one.
+SessionsAI then offers to [have Claude Code and Copilot CLI ask before a merge, release or publish](#what-keeps-the-agents-from-merging-by-themselves), and before the commands you named, and to use the new worker for that project. **Use for … Workers** saves the folder and the agent in `claudeSessions.agentVault.projects`, so [Start a Worker](#starting-a-worker-on-an-item) no longer asks for them. For work in the folder it also saves `"worktree": false`, so that Start a Worker makes no worktree. **Tailor with Claude…** is in the same message, which comes back with the other button after you click one.
 
 **Commit them, or keep them to yourself.** Everyone who has the repo gets committed agents, along with your project's key. A repo that already has agents in Git needs these committed too before a worker can start as one of them in a worktree (see [Starting a worker on an item](#starting-a-worker-on-an-item)).
 
@@ -94,9 +94,9 @@ Some work changes more than files: a server, a database, the settings of somethi
 | **Ask before each change** | The agent only reads there. It writes the exact command, a check and a way back on the item, and the change is made after your yes. |
 | **Leave it to Claude Code's permission mode** | The agent makes the changes its item asks for by itself. **You may not be asked at all**: in **Auto**, Claude Code's own check decides, and it can let a change through, even a permanent delete. In GitHub Copilot CLI, the mode you started that in decides. The agent notes each change on the item first, with a way back. A change it can make no way back for waits for your yes, and with local branches so does one that needs the merged work. |
 
-Both are instructions to the agents, and nothing enforces them. With the first one, SessionsAI can add rules that have Claude Code ask before the commands you name, which catches many slips but not every way to make a change: see [Rules for your own commands](#rules-for-your-own-commands). If a wrong change would do real harm, choose the first one, and give the agents a login that can only read.
+Both are instructions to the agents, and nothing enforces them. With the first one, SessionsAI can have Claude Code and Copilot CLI ask before the commands you name, which catches many slips but not every way to make a change: see [Rules for your own commands](#rules-for-your-own-commands). If a wrong change would do real harm, choose the first one, and give the agents a login that can only read.
 
-To choose differently later, [ask Claude to change it](#tailoring-the-agents-with-claude). Or delete the three files and run Add Agents again. First copy anything you changed in them. If you had rules added for your own commands and now leave changes to the permission mode, take those rules out of `.claude/settings.json` yourself: they ask in every mode.
+To choose differently later, [ask Claude to change it](#tailoring-the-agents-with-claude). Or delete the three files and run Add Agents again. First copy anything you changed in them. If you had rules added for your own commands and now leave changes to the permission mode, take those rules out of `.claude/settings.json` yourself, and delete [Copilot CLI's hook](#the-hook-for-github-copilot-cli): they ask in every mode.
 
 ### The agents in GitHub Copilot CLI
 
@@ -106,7 +106,7 @@ They do the same work by the same rules. What is different:
 
 - **The worktree is an instruction there, and nothing enforces it.** Claude Code gives a worker or reviewer that the orchestrator starts a worktree of its own. Copilot CLI doesn't, so the agents are told to make one under `.claude/worktrees/`, such as `worker-app-12`, and to work only in there. A weaker model can miss that and change files, or switch the branch, in your own checkout. Don't use Claude Haiku 4.5 for workers: it did so when we tried it. To be sure, make a worktree yourself and start the worker in it. Git has to have the agents then, since Copilot CLI looks for them in the worktree only.
 - **You remove the worker's worktree**, with `git worktree remove <folder>`, once its item is done. SessionsAI only removes the ones it made.
-- **The [rules that ask](#the-rules-that-ask) don't work there.** Copilot CLI doesn't follow `permissions.ask` in `.claude/settings.json`, so with all tools allowed it can merge, release or publish without a question. The agents are still told to wait for your yes. To be asked, start Copilot CLI without `--allow-all-tools` or `--yolo`.
+- **The [rules that ask](#the-rules-that-ask) don't work there.** Copilot CLI doesn't follow `permissions.ask` in `.claude/settings.json`. Add Agents can add [a hook](#the-hook-for-github-copilot-cli) that has it ask before the same commands. Without the hook, a session with all tools allowed can merge, release or publish with no question. The agents are told to wait for your yes either way.
 - **The orchestrator starts workers and reviewers by itself** when you say so. Only its instructions keep it to those two kinds of agent. A worker that it started can't ask you anything, so it stops when its item is In review.
 - **The reviewer has no tool that edits files**, but it has a terminal, for the tests, and a command there can change a file. In Claude Code it is the same.
 - **A notice at the start** says that some fields, such as `isolation` and `effort`, are ignored. Those are Claude Code's, and you can leave them.
@@ -169,11 +169,12 @@ The worker and the reviewer are told never to merge, release or publish. The orc
 
 - **The permission mode.** In **Ask me** and **Accept edits**, Claude Code asks before it runs a command such as `gh pr merge`, unless one of your rules allows it. In **Auto**, its own check decides, and you may not be asked.
 - **Rules that always ask.** Claude Code asks about a command that an `ask` rule matches, in every permission mode and in your own sessions in the repo too. Where it can't ask, as in `claude -p` or the `dontAsk` mode, it refuses the command. SessionsAI offers to add such rules once the agents are added: see [below](#the-rules-that-ask). It can add them for [your own commands](#rules-for-your-own-commands) too.
+- **A hook that asks in GitHub Copilot CLI**, which doesn't follow those rules. SessionsAI offers it in the same message: see [The hook for GitHub Copilot CLI](#the-hook-for-github-copilot-cli).
 - **Branch protection on GitHub** can require a pull request and passing checks. It can't tell an agent from you, since the agent uses your `gh` login.
 
 #### The rules that ask
 
-After it adds the agents, **Add Agents to a Repo…** shows the rules it would add to the folder's `.claude/settings.json`, and whether Git tracks that file. They are for Claude Code: [GitHub Copilot CLI](#the-agents-in-github-copilot-cli) doesn't follow them. **Add Rules** adds them. **Not Now** leaves the file alone, and the agents stay added. To get the offer again, run the command again.
+After it adds the agents, **Add Agents to a Repo…** shows the rules it would add to the folder's `.claude/settings.json`, and whether Git tracks that file. They are for Claude Code. For GitHub Copilot CLI, which doesn't follow them, the same message offers [a hook](#the-hook-for-github-copilot-cli). **Add for Both** adds the rules and the hook, and **Only Claude Code** the rules alone. If only one of the two is missing, the button is **Add Rules** or **Add Hook**. **Not Now** changes nothing, and the agents stay added. To get the offer again, run the command again.
 
 Each of these commands gets a rule for Claude Code's Bash tool and one for its PowerShell tool. Merging on GitHub (`gh pr merge`) is in the list if the repo has a remote, and releasing (`gh release create`) if the folder has Git. For [local branches](#how-work-is-done-in-the-folder), `git merge` is in it too, since that is how the orchestrator merges. Claude Code then also asks when a worker takes the base branch into its own, at `git merge --abort`, and when you have it merge something in a session of your own there. If nothing fits, as in a folder of notes without Git, and you named no command, no rules are offered. The publish commands depend on what is at the folder's root:
 
@@ -215,9 +216,40 @@ A mod you installed in Claude Code can also approve a call before the question i
 
 **Commit the file if you want the rules everywhere.** **Start a Worker** passes them on to a worker in its own worktree even when they are not committed, and so does SessionsAI when you [continue the worker's session](#continuing-a-workers-session) later. A worktree you make yourself has only what is committed.
 
+#### The hook for GitHub Copilot CLI
+
+A hook is a small script that Copilot CLI runs before each shell command. This one looks for the commands above, and for [the ones you named](#rules-for-your-own-commands), and has Copilot CLI ask you before it runs them: also when all tools are allowed, in your own sessions in the folder, and when a subagent runs the command. It finds them with options between the words too, such as `git -C <folder> merge` or `gh -R owner/repo pr merge`, and with a version, such as `npx npm@latest publish`. A yes covers the whole command.
+
+The commands you named in an earlier run are in it too. SessionsAI reads them from their rules, in `.claude/settings.json` and in `.claude/settings.local.json`. So if you commit the hook's file, others get the commands you named only in `settings.local.json` too. **Other rules you wrote yourself aren't in the hook**, such as those for `npm run release` in the example above. If you have some for Bash or PowerShell, the message names one. To have the hook ask there too, [name the command later](#rules-for-your-own-commands), as the end of that part says.
+
+It is in a file of its own, `.github/hooks/sessionsai-ask-first.json`. Claude Code doesn't read it. The commands are listed near its end, under `env`. To take the hook away, delete the file.
+
+| Where Copilot CLI runs | What happens |
+|---|---|
+| A terminal | It asks you, yes or no. With **Assisted** permissions there, see below. In Autopilot it refuses the command. |
+| `copilot -p` | It refuses the command, since nobody is there to ask. With `--assisted-approval`, a model decides. |
+| [Chat here](chat-here.md#what-copilot-may-do), in **Ask me**, **Assisted** and **Allow all tools** | A card asks you. |
+| Chat here, in **Read only** and **Allow edits** | The command is declined, as every command is. |
+
+**What it doesn't stop.** It helps against a slip. The firm way to protect a branch is branch protection on GitHub.
+
+- **In Assisted, in a terminal, a model may answer the question for you.** Copilot CLI has a model look at each request first there. If the model says yes, the command runs and you aren't asked. That doesn't happen in Chat here.
+- **A folder you haven't trusted in Copilot CLI** asks nothing, because hooks don't run there.
+- **A worktree without the file** asks nothing. A worktree has only what is committed, so commit the file if you start Copilot CLI in one. A worker that your session in the main folder starts is covered.
+- **What the command doesn't say** isn't seen: a script file, `npm run release`, `gh api`, a push straight to the base branch, or a merge through GitHub's MCP server.
+- **Some other ways to write the command** aren't seen either, such as its name in a variable (`$g = "git"; & $g merge`), `Start-Process git` with the arguments in a list (`@('merge', 'side')`), `git -C $(…) merge` with a blank in the brackets, or the second word of a command you named in quotes (`kubectl "apply"`).
+- **It also asks where the words are only mentioned**, as in a commit message, a pull request's text or a search. `copilot -p` and the cloud agent refuse the command then.
+- **An agent can change the file**, and `disableAllHooks` in the repo's Copilot settings turns every hook off.
+
+**If you commit it, everyone who has the repo gets it.** So does Copilot's cloud agent on GitHub. It has nobody to ask, so by GitHub's documentation it refuses these commands.
+
+**It takes a moment:** on Windows about 0.4 seconds before each shell command.
+
+If you run Add Agents again and name other commands, they are added to the file, and the ones in it stay. If you changed the file yourself, SessionsAI leaves it as it is and gives you the new text to copy.
+
 #### Rules for your own commands
 
-If you choose **Ask before each change**, the agents wait for your yes before they [change anything outside the folder](#changes-outside-the-folder). SessionsAI can't know which commands do that, so **Add Agents to a Repo…** asks: "Which commands change something outside this folder?" Type them with commas between them, or leave the box empty. Their rules are then in the same offer as [the others](#the-rules-that-ask), and only **Add Rules** adds them.
+If you choose **Ask before each change**, the agents wait for your yes before they [change anything outside the folder](#changes-outside-the-folder). SessionsAI can't know which commands do that, so **Add Agents to a Repo…** asks: "Which commands change something outside this folder?" Type them with commas between them, or leave the box empty. Their rules are then in the same offer as [the others](#the-rules-that-ask), and so is [the hook](#the-hook-for-github-copilot-cli) that has Copilot CLI ask before them. Nothing is added before you click.
 
 Name the part that makes the change too, if there is one:
 
@@ -247,7 +279,7 @@ Name the part that makes the change too, if there is one:
 
 What does stop a change is a login that can only read.
 
-**To name another command later**, run Add Agents again. The box comes if all three agent files still say to ask first in the words SessionsAI wrote. If you or Claude changed those, add the rules to the settings file yourself, as in the example above. Do the same for pull requests, where this isn't asked. If you left changes to Claude Code's permission mode, SessionsAI adds no such rules, since they ask in every mode and would undo that choice.
+**To name another command later**, run Add Agents again. The box comes if all three agent files still say to ask first in the words SessionsAI wrote. If you or Claude changed those, or for pull requests, where this isn't asked, add the rules to the settings file yourself. Write them as in the table above, all of them for Bash and for PowerShell: for `npm run release`, those are `Bash(*npm* run release *)`, `Bash(*npm* run release)` and the same two for PowerShell. Then run Add Agents again, and it offers to add the command to [Copilot CLI's hook](#the-hook-for-github-copilot-cli). Don't change the hook's file by hand. If you left changes to Claude Code's permission mode, SessionsAI adds no such rules, since they ask in every mode and would undo that choice.
 
 ## Adding another project
 

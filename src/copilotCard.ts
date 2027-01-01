@@ -89,7 +89,8 @@ function detailOf(card: CopilotCard, ask: Record<string, unknown>): string | und
     }
     case 'hook': {
       const tool = str(ask.toolName);
-      return tool ? sub(str(ask.hookMessage)?.trim() || `One of your hooks asks before ${tool} runs.`) + json(ask.toolArgs) : undefined;
+      const covers = "A hook asks this. If you allow it, Copilot CLI asks nothing more about this call, also when it goes outside the session's folder.";
+      return tool ? sub(str(ask.hookMessage)?.trim() || `One of your hooks asks before ${tool} runs.`) + json(ask.toolArgs) + sub(covers) : undefined;
     }
     default:
       return undefined;

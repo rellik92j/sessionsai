@@ -7,7 +7,7 @@ const fs = require('node:fs');
 const fsp = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
-const { addRules, commandsProblem, githubCommands, namedRules, publishCommands, ruleOffer, rulesFor, rulesJson, typedCommands, withRules } = require('../out/vaultAgentRules');
+const { addRules, commandsProblem, githubCommands, namedBefore, namedRules, publishCommands, ruleOffer, rulesFor, rulesJson, typedCommands, withRules } = require('../out/vaultAgentRules');
 const { carriedSettings } = require('../out/workerSettings');
 
 const TEMP = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'sessionsai-vault-agent-rules-')));
@@ -167,6 +167,19 @@ test('what can not be a rule, or would ask about almost everything, is refused, 
   }
 });
 
+test('the commands named in an earlier run are read back from their rules, and nothing is guessed from a rule of another form', () => {
+  const typed = 'kubectl apply, psql, schtasks /delete, reg delete HKLM\\Software\\x, npm run release, wörk set, aws s3 rm';
+  assert.deepEqual(namedBefore([...namedRules('psql'), ...rulesFor('npm publish'), ...typedCommands(typed).flatMap(namedRules)]), ['psql', ...typedCommands(typed).filter((c) => c !== 'psql')]);
+  // Both ways to write the option, and not the second where only the first was named.
+  assert.deepEqual(namedBefore(namedRules('schtasks /delete')), ['schtasks /delete']);
+  assert.deepEqual(namedBefore(['schtasks /delete', 'schtasks //delete'].flatMap(namedRules)), ['schtasks /delete', 'schtasks //delete']);
+  for (const rules of [
+    namedRules('kubectl apply').slice(1), ['Bash(*psql*)'], ['Bash(*psql* *)', 'PowerShell(*psql* *)'], rulesFor('kubectl apply'), ['Bash', 'PowerShell'], ['Read(*psql*)', 'mcp__x'],
+    // What Add Agents would refuse, or write in another form.
+    ...['git', 'a|b', "x' calc", 'x"y z', '$(x) y', 'kubectl  apply', 'psql.exe', 'a,b', 'x\ny', 'del C:\\temp\\'].map(namedRules),
+  ]) assert.deepEqual(namedBefore(rules), [], JSON.stringify(rules));
+});
+
 test('the rules for named commands: after the others, only what is missing, nothing else in the file changed, and a worker gets them', async () => {
   const text = '{\r\n    "model": "opus",\r\n    "permissions": {\r\n        "allow": ["Read"],\r\n        "ask": [\r\n            "Bash(*psql*)"\r\n        ]\r\n    }\r\n}\r\n';
   const repo = repoWith(undefined, { [SETTINGS]: text, '.claude/settings.local.json': JSON.stringify({ permissions: { ask: BASE } }) });
@@ -181,6 +194,10 @@ test('the rules for named commands: after the others, only what is missing, noth
   // A worker in a worktree is given them, trusted or not (docs/dev/vault-ask-rules.md says that they then ask).
   const passed = carriedSettings({ shared: JSON.parse(after), trusted: false, localIsOwn: false, terminal: false, home: TEMP, worktree: [] });
   assert.deepEqual(passed.settings.permissions.ask, ['Bash(*psql*)', ...wanted]);
+
+  // With nothing typed, those that are there count as named all the same, and every rule for a shell is told.
+  const later = await ruleOffer(at(repo), saved);
+  assert.deepEqual([later.missing, later.named, later.shellAsks], [[], ['psql', 'kubectl apply'], ['Bash(*psql*)', ...wanted, ...BASE]]);
 
   // Without Git and with nothing that publishes, they are all there is.
   const plain = path.join(TEMP, `r${++made}`);

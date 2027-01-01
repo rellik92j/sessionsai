@@ -147,7 +147,7 @@ test('the other kinds show what they ask for, and one not known here shows as JS
   has(draw({ kind: 'mcp', serverName: 'srv', toolName: 'do_it', toolTitle: 'Do it', args: { key: '<v>' }, readOnly: true }), 'Do it, from the MCP server srv (it says it only reads)', '&lt;v&gt;');
   has(draw({ kind: 'custom-tool', toolName: 't', toolDescription: 'Does a thing', args: { n: 1 } }), 'Does a thing', '&quot;n&quot;: 1');
   has(draw({ kind: 'memory', fact: 'Uses tabs' }), 'Uses tabs');
-  has(draw({ kind: 'hook', toolName: 'view', hookMessage: 'Check first', toolArgs: { path: 'p' } }), 'Check first', '&quot;path&quot;: &quot;p&quot;');
+  has(draw({ kind: 'hook', toolName: 'view', hookMessage: 'Check first', toolArgs: { path: 'p' } }), 'Check first', '&quot;path&quot;: &quot;p&quot;', 'If you allow it, Copilot CLI asks nothing more about this call, also when it goes outside');
   has(draw({ kind: 'something-new', target: '<thing>' }), '&lt;thing&gt;');
   // A known kind with a field missing falls back to JSON too, rather than an empty card.
   has(draw({ kind: 'shell', script: 'rm it' }), 'rm it');
