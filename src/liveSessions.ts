@@ -1056,6 +1056,7 @@ export class LiveSessions {
   private readonly listeners = new Set<() => void>();
   private running?: Promise<void>;
   private again = false;
+  private known = false;
 
   constructor(
     private readonly dir: () => string,
@@ -1076,7 +1077,10 @@ export class LiveSessions {
     this.running = (async () => {
       do {
         this.again = false;
-        const procs = await liveOnly(await readRegistry(this.dir()), this.probe, this.checked).catch(() => this.procs);
+        const procs = await liveOnly(await readRegistry(this.dir()), this.probe, this.checked).then(
+          (found) => ((this.known = true), found),
+          () => this.procs,
+        );
         const key = JSON.stringify(procs.map((p) => [p.pid, p.sessionId, p.status, p.kind, p.entrypoint, p.startedAt]).sort());
         this.procs = procs;
         if (key !== this.shown) {
@@ -1094,6 +1098,11 @@ export class LiveSessions {
       this.running = undefined;
     });
     return this.running;
+  }
+
+  /** The registry was read at least once. Until then an empty list doesn't mean that nothing runs (SA-899). */
+  get read(): boolean {
+    return this.known;
   }
 
   /** The live processes that have the session open, other than those with a pid in `own` (this extension's chats). */

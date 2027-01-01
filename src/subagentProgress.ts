@@ -6,7 +6,7 @@
 import * as fs from 'fs/promises';
 import * as path from 'path';
 import { shortModelName } from './modelNames';
-import { isUserInterrupt, oneLine } from './sessionParser';
+import { endsTurn, isUserInterrupt, oneLine } from './sessionParser';
 import { UsageCollector } from './usage';
 
 /** The model a request ran on, and the effort level its record gives, if any. */
@@ -48,8 +48,6 @@ export interface SubagentProgress {
 
 /** The tool call that is a subagent's last act. */
 const HANDBACK = 'SubagentHandback';
-/** Stop reasons that end a turn; `tool_use` (or none, in older logs) leaves it running. */
-const ENDS_TURN = new Set(['end_turn', 'stop_sequence', 'max_tokens']);
 const MAX_STEP = 80;
 
 const str = (v: unknown): string | undefined => (typeof v === 'string' && v.trim() ? v : undefined);
@@ -165,7 +163,7 @@ export class ProgressTracker {
         this.ended = false;
       } else if (p?.type === 'text' && typeof p.text === 'string' && p.text.trim()) {
         this.step = 'Writing…';
-        this.ended = ENDS_TURN.has(r.message.stop_reason);
+        this.ended = endsTurn(r);
       }
     }
   }

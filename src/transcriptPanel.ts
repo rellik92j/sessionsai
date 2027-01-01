@@ -511,9 +511,17 @@ export async function loadPromptImages(file: string, byId: ReadonlyMap<string, L
 /**
  * A subagent's progress (its own log's counts and step) and whether it runs now, for its card, row and notice line. `stop`: it can be stopped from here
  * (`can`, SA-280), or a stop is on its way (`stopping`); none when it cannot be. `answered`: a foreground run whose
- * call has its result; one running all the same was resumed since (SA-581).
+ * call has its result; one running all the same was resumed since (SA-581). `launch`: where a background run stands.
  */
-export type RowProgress = SubagentProgress & { running: boolean; answered?: true; stop?: 'can' | 'stopping' };
+export type RowProgress = SubagentProgress & { running: boolean; answered?: true; stop?: 'can' | 'stopping'; launch?: LaunchState };
+
+/**
+ * Where a Claude Code session's background run stands, for the card where it was started (SA-899): it works, it waits on
+ * background work of its own, or the process that ran it is gone, so that it was cut off while it worked or waited.
+ * `waiting-unknown`: it waited when its session's log last spoke of it, and the processes that run now are not known yet.
+ * None when it ended, or when they are not known yet and it worked.
+ */
+type LaunchState = 'running' | 'waiting' | 'waiting-unknown' | 'cut-off' | 'cut-off-waiting';
 
 /** How long a subagent run's log must be quiet before its tab updates; runs write in bursts. */
 const RUN_UPDATE_DELAY = 500;
@@ -1842,7 +1850,9 @@ export class TranscriptPanels {
     const held = this.sessionLive(session);
     // A run's tab has no chat: the session's tab in this window may have one.
     const chatTab = tab.run ? this.tabs().find((t) => !t.run && !t.disposed && sessionKey(t.session) === sessionKey(session) && (t.chat ?? t.ending)) : tab;
-    const live = !!liveProc(held) || !!(chatTab?.chat ?? chatTab?.ending);
+    // A chat whose process has exited runs nothing, though its tab keeps it.
+    const live = !!liveProc(held) || !!(chatTab?.chat ?? chatTab?.ending)?.active;
+    const procs = this.processes(tab, chatTab, held.holders);
     // The tasks the Live notice lists too (SA-308): one a resuming process called unfinished runs only while a process
     // from before its launch holds the session.
     const tasks = liveTasks(held, tab.tasks ?? []);
@@ -1869,7 +1879,8 @@ export class TranscriptPanels {
         this.stopping.delete(`${key}#${a.agentId}`);
       }
       const stop = running && stopper ? (this.stopping.has(`${key}#${a.agentId}`) ? 'stopping' : 'can') : undefined;
-      out.set(a.agentId, { ...p, running, ...(!a.background && !a.pending ? { answered: true as const } : {}), ...(stop ? { stop } : {}) });
+      const launch = a.background ? this.launchState(tab, a.agentId, p.finished, procs) : undefined;
+      out.set(a.agentId, { ...p, running, ...(launch ? { launch } : {}), ...(!a.background && !a.pending ? { answered: true as const } : {}), ...(stop ? { stop } : {}) });
       if (running && (p.step || p.latestTokens || stop)) {
         runProgress.set(a.agentId, { step: p.step, tokens: p.latestTokens || undefined, model: p.model, effort: p.effort, earlier: p.earlier, stop, name: stopName(a.type, a.description) });
       }
@@ -1877,6 +1888,36 @@ export class TranscriptPanels {
     // The Live notice's steps are the session tab's; a run's tab has no notice.
     tab.runProgress = runProgress.size && !tab.run ? runProgress : undefined;
     return out;
+  }
+
+  /**
+   * The processes that can be running the session's background agents: `holders`, and this window's chat in `chatTab`
+   * from its start on, which Claude Code's list of processes has only a moment later.
+   */
+  private processes(tab: TranscriptTab, chatTab: TranscriptTab | undefined, holders: readonly LiveProcess[]): readonly LiveProcess[] {
+    const chat = chatTab?.chat ?? chatTab?.ending;
+    const pid = chat instanceof ClaudeChat ? chat.pid : undefined;
+    return pid === undefined || holders.some((p) => p.pid === pid) ? holders : [...holders, { pid, sessionId: tab.session.id, startedAt: (chat as ClaudeChat).startedAt }];
+  }
+
+  /**
+   * Where a background run stands (LaunchState). `ended`: its own log ends with a reply, a hand-back or a stop. `procs`:
+   * the processes that may run it. It was cut off only if the session's log still has no end for it, or its log is an
+   * original's: the log that says how it ended can be read a moment before the one it ended in.
+   */
+  private launchState(tab: TranscriptTab, agentId: string, ended: boolean, procs: readonly LiveProcess[]): LaunchState | undefined {
+    const task = tab.tasks?.find((t) => t.kind === 'agent' && t.id === agentId);
+    const copied = !!tab.copiedRuns?.has(agentId);
+    if (task && !copied && procs.some((p) => tasksOf([task], p).length)) {
+      return !ended ? 'running' : task.waiting ? 'waiting' : undefined;
+    }
+    if (!this.hooks.live?.read) {
+      return task?.waiting ? 'waiting-unknown' : undefined;
+    }
+    if (!task && !copied) {
+      return undefined;
+    }
+    return task?.waiting ? 'cut-off-waiting' : ended ? undefined : 'cut-off';
   }
 
   /**
@@ -7434,7 +7475,7 @@ type RunningCalls = Map<string, string | undefined>;
 /**
  * The foreground subagent entries whose run is running by the rule the details panel's rows use (subagentProgress):
  * no result for its call, no end in its own log, and a process with the session open. A background launch and a
- * hand-back are left out: each says what it is already. So is a call with its result whose run SendMessage resumed
+ * hand-back are left out: launchState has the first, and the second says what it is. So is a call with its result whose run SendMessage resumed
  * (SA-581): its card keeps the reply, and only its Agents row runs.
  */
 function runningCalls(entries: readonly TranscriptEntry[], progress: ReadonlyMap<string, RowProgress> | undefined): RunningCalls {
@@ -7453,16 +7494,44 @@ function runningCalls(entries: readonly TranscriptEntry[], progress: ReadonlyMap
 }
 
 /**
- * The running calls and their steps, and each subagent card's model and effort, as one string, to tell whether a
- * redraw would change anything: a card redraws when its label first shows or changes, not on every append.
+ * What the card of a background launch says of its run (SA-899), or undefined for one that says what it did before: its
+ * reply, that it was stopped, or that it started. One whose reply reached the main session stays as it is, also while it
+ * is resumed. A reply from before it went on stays when it is cut off, unless it had only said that it waits. `unknown`:
+ * that isn't its reply either, and nothing else is known.
+ */
+function shownLaunch(s: NonNullable<TranscriptEntry['subagent']>, parts: readonly TranscriptPart[], p: RowProgress | undefined): 'running' | 'waiting' | 'unknown' | 'cut-off' | undefined {
+  if (!p?.launch || !s.background || s.handback || !(s.unfinished || s.stopped || parts.length)) {
+    return undefined;
+  }
+  if (p.launch === 'running') {
+    return 'running';
+  }
+  if (s.stopped || p.stopped) {
+    return undefined;
+  }
+  if (p.launch === 'waiting' || p.launch === 'waiting-unknown') {
+    return p.launch === 'waiting' ? 'waiting' : 'unknown';
+  }
+  return p.launch === 'cut-off-waiting' || s.unfinished ? 'cut-off' : undefined;
+}
+
+/**
+ * The running calls and their steps, where each background launch stands, and each subagent card's model and effort, as
+ * one string, to tell whether a redraw would change anything: a card redraws when its label first shows or changes, not
+ * on every append. A background run's steps are not in it: its card doesn't show them, and it can work for hours.
  */
 function runningKey(entries: readonly TranscriptEntry[], progress: ReadonlyMap<string, RowProgress> | undefined): string {
   const models = new Map<string, string>();
   // Its Stop (offered, or on its way) and whether its own log says it was stopped: each redraws its card (SA-280).
   const stops = new Map<string, string>();
+  const launches = new Map<string, string>();
   for (const e of entries) {
     const id = e.role === 'subagent' ? e.subagent?.agentId : undefined;
     const p = id ? progress?.get(id) : undefined;
+    const launch = id ? shownLaunch(e.subagent!, e.parts, p) : undefined;
+    if (launch) {
+      launches.set(id!, launch);
+    }
     if (id && p?.model) {
       models.set(id, modelEffortTitle(p));
     }
@@ -7470,7 +7539,7 @@ function runningKey(entries: readonly TranscriptEntry[], progress: ReadonlyMap<s
       stops.set(id, `${p.stop ?? ''}${p.stopped ? ' stopped' : ''}`);
     }
   }
-  return JSON.stringify([[...runningCalls(entries, progress)], [...models], [...stops]]);
+  return JSON.stringify([[...runningCalls(entries, progress)], [...models], [...stops], [...launches]]);
 }
 
 /** How long a subagent Claude Code said it stopped keeps its "Stopping…" if its logs do not say so first (SA-280). */
@@ -7485,6 +7554,9 @@ const STOP_THEN_REWIND_CAP_MS = 60_000;
 
 /** What a stopped subagent's card says in place of its reply (SA-280). */
 const STOPPED_LABEL = 'Stopped before it replied.';
+/** What a background launch's card says in place of a reply while its run works, waits, or once it was cut off (SA-899). */
+const LAUNCH_LABELS = { running: 'Running in the background.', unknown: '', waiting: 'Waiting on its own background work.', 'cut-off': "Didn't finish, so there is no reply." };
+const CUT_OFF_TITLE = 'It stopped with the Claude Code process that ran it. If that one is still open, it goes on there.';
 
 /** The text a running subagent's card shows: that it runs, and its current step when its log has one. */
 function runningLabel(step: string | undefined): string {
@@ -7498,43 +7570,51 @@ function runningLabel(step: string | undefined): string {
 function renderSubagent(e: TranscriptEntry, running?: RunningCalls, progress?: ReadonlyMap<string, RowProgress>): string {
   const s = e.subagent ?? {};
   const name = s.name ?? 'Subagent';
-  // Still running: what its log holds so far is not its reply yet, so the card says it runs instead.
-  const isRunning = !!s.toolUseId && !!running?.has(s.toolUseId);
   const p = s.agentId ? progress?.get(s.agentId) : undefined;
+  const launch = shownLaunch(s, e.parts, p);
+  // Still running: what its log holds so far is not its reply yet, so the card says it runs instead.
+  const isRunning = launch === 'running' || (!!s.toolUseId && !!running?.has(s.toolUseId));
+  const runs = launch ? LAUNCH_LABELS[launch] : isRunning ? runningLabel(running!.get(s.toolUseId!)) : '';
   // Stopped before it replied (SA-280): the main log or its own says so, and it is not running again. A foreground
   // call's card keeps what its result said while a resumed run goes on.
   const stopped = !s.handback && !isRunning && !(p?.running && !p.answered) && (!!s.stopped || !!p?.stopped);
-  const reply = isRunning || stopped ? '' : e.parts.map((p) => (p.kind === 'text' ? p.text : '')).join('\n\n');
+  const reply = launch || isRunning || stopped ? '' : e.parts.map((p) => (p.kind === 'text' ? p.text : '')).join('\n\n');
   const open = reply.length <= SUBAGENT_OPEN_CHARS && lineCount(reply) <= SUBAGENT_OPEN_LINES;
   // A card the user closed still says, in its summary, that the run goes on.
-  const preview = isRunning ? runningLabel(running!.get(s.toolUseId!)) : stopped ? STOPPED_LABEL : reply.replace(/\s+/g, ' ').trim().slice(0, 160);
+  const preview = runs || (stopped ? STOPPED_LABEL : reply.replace(/\s+/g, ' ').trim().slice(0, 160));
   const prompt = s.prompt
     ? `<details class="subagent-prompt"${s.prompt.length <= SUBAGENT_PROMPT_OPEN_CHARS ? ' open' : ''}><summary><i class="codicon codicon-arrow-right"></i>Prompt <span>${lineCount(s.prompt)} lines</span></summary><div class="md">${renderMarkdown(s.prompt)}</div></details>`
     : '';
   const body = isRunning
-    ? `<div class="subagent-reply running"><i class="codicon codicon-loading codicon-modifier-spin"></i><span>${escapeHtml(runningLabel(running!.get(s.toolUseId!)))}</span></div>`
-    : stopped
-      ? `<div class="subagent-reply none stopped">${STOPPED_LABEL}</div>`
-      : reply
-        ? `<div class="subagent-reply"><div class="pane-label">Reply</div><div class="md">${renderMarkdown(reply)}</div></div>`
-        : s.background
-          ? '<div class="subagent-reply none">Started in the background. Its reply appears where it reached the main session.</div>'
-          : '<div class="subagent-reply none">No reply recorded.</div>';
+    ? `<div class="subagent-reply running"><i class="codicon codicon-loading codicon-modifier-spin"></i><span>${escapeHtml(runs)}</span></div>`
+    : launch && runs
+      ? `<div class="subagent-reply none ${launch}"${launch === 'cut-off' ? ` title="${CUT_OFF_TITLE}"` : ''}>${escapeHtml(runs)}</div>`
+      : stopped
+        ? `<div class="subagent-reply none stopped">${STOPPED_LABEL}</div>`
+        : reply
+          ? `<div class="subagent-reply"><div class="pane-label">Reply</div><div class="md">${renderMarkdown(reply)}</div></div>`
+          : s.background
+            ? '<div class="subagent-reply none">Started in the background. Its reply appears where it reached the main session.</div>'
+            : '<div class="subagent-reply none">No reply recorded.</div>';
   // A launch says it started in the background; a hand-back says it is the reply arriving; a running one that it runs.
   const state = s.handback
     ? '<span class="pill subagent-pill"><i class="codicon codicon-reply"></i>reply</span>'
     : isRunning
       ? '<span class="pill subagent-pill running"><i class="codicon codicon-loading codicon-modifier-spin"></i>running</span>'
-      : stopped
-        ? '<span class="pill subagent-pill stopped"><i class="codicon codicon-debug-stop"></i>stopped</span>'
-        : s.background && !reply
-          ? '<span class="pill subagent-pill"><i class="codicon codicon-run-all"></i>background</span>'
-          : '';
+      : launch === 'waiting'
+        ? '<span class="pill subagent-pill waiting"><i class="codicon codicon-watch"></i>waiting</span>'
+        : launch === 'cut-off'
+          ? `<span class="pill subagent-pill cut-off" title="${CUT_OFF_TITLE}"><i class="codicon codicon-circle-slash"></i>unfinished</span>`
+          : stopped
+            ? '<span class="pill subagent-pill stopped"><i class="codicon codicon-debug-stop"></i>stopped</span>'
+            : s.background && !reply
+              ? '<span class="pill subagent-pill"><i class="codicon codicon-run-all"></i>background</span>'
+              : '';
   const desc = s.handback ? (s.description ? `Reply: ${s.description}` : 'Reply') : s.description ?? 'Prompt and reply';
   // Nothing when its log records no model (none yet, or no log of its own): never a guess.
   const model = modelEffortHtml(p, escapeHtml);
   // Its Stop, after the chip, while the chat in this window can stop it (SA-280).
-  const stop = p?.stop && s.agentId && !s.handback ? stopButtonHtml(s.agentId, stopName(s.name, s.description), 'card', p.stop === 'stopping') : '';
+  const stop = p?.stop && s.agentId && !s.handback && launch !== 'cut-off' ? stopButtonHtml(s.agentId, stopName(s.name, s.description), 'card', p.stop === 'stopping') : '';
   // Only a run whose log was read has an agent id, so a missing log gets no control that would lead nowhere.
   const openRun = s.agentId
     ? `<button class="subagent-open" data-cmd="openSubagent" data-arg="${escapeHtml(s.agentId)}" title="Open this run's full log: its tool calls and messages"><i class="codicon codicon-go-to-file"></i>Open run</button>`

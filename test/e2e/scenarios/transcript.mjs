@@ -569,17 +569,17 @@ function runLog(log, prompt = RUN_PROMPT) {
 }
 
 /** The subagent's own log, beside the session's, in the layout Claude Code writes. */
-function runFiles({ id, cwd }) {
+function runFiles({ id, cwd }, last = {}, more = {}) {
   const side = (n, rec) => JSON.stringify({ isSidechain: true, agentId: AGENT, sessionId: id, cwd, uuid: `${AGENT}-${n}`, timestamp: new Date(Date.now() - 29 * 3600 * 1000 + n * 1000).toISOString(), ...rec });
   const lines = [
     side(1, { type: 'user', message: { role: 'user', content: 'Check that the release is ready to ship and report back.' } }),
     side(2, {
       type: 'assistant',
       effort: 'high',
-      message: { id: 'msg_e2e_run1', type: 'message', role: 'assistant', model: 'claude-sonnet-5-5', content: [{ type: 'text', text: 'Checked every item on the release list.' }], usage: { input_tokens: 500, output_tokens: 40 } },
+      message: { id: 'msg_e2e_run1', type: 'message', role: 'assistant', model: 'claude-sonnet-5-5', content: [{ type: 'text', text: 'Checked every item on the release list.' }], usage: { input_tokens: 500, output_tokens: 40 }, ...last },
     }),
   ];
-  const meta = { agentType: 'release-checker', description: 'Check the release', toolUseId: 'toolu_e2e_1', spawnDepth: 1, finished: true };
+  const meta = { agentType: 'release-checker', description: 'Check the release', toolUseId: 'toolu_e2e_1', spawnDepth: 1, finished: true, ...more };
   return {
     [`${id}/subagents/agent-${AGENT}.jsonl`]: lines.join('\n') + '\n',
     [`${id}/subagents/agent-${AGENT}.meta.json`]: JSON.stringify(meta),
@@ -3393,7 +3393,8 @@ export default {
       name: 'transcript-unfinished-agents',
       prompt: UNFINISHED_PROMPT,
       log: (info) => logOf(info, unfinishedLog),
-      files: runFiles,
+      // Cut off on its way to a tool call: its words are no reply (SA-899).
+      files: (info) => runFiles(info, { stop_reason: 'tool_use' }, { finished: undefined, requestShape: 'background' }),
       async run(ctx) {
         await openTranscript(ctx);
         const line = () =>
@@ -3415,6 +3416,14 @@ export default {
         assert(shown.count === 1 && shown.text === `3 background agents hadn't finished when Claude Code was started again ${UNFINISHED_NAMES.join(' · ')}`, `the line: ${JSON.stringify(shown)}`);
         assert(/All three are running/.test(shown.before) && /Where were we\?/.test(shown.after), `the line sits between the reply and the next prompt: ${JSON.stringify(shown)}`);
         assert(shown.inside, 'the names stay within the line');
+        const card = () =>
+          page(ctx).then((p) =>
+            p.evaluate((d) => {
+              const c = [...document.querySelectorAll('.conversation .msg.subagent')].find((m) => m.querySelector('.subagent-desc')?.textContent === d);
+              return `${c?.querySelector('.pill.subagent-pill.cut-off')?.textContent.trim()}: ${c?.querySelector('.subagent-reply')?.textContent.trim()}`;
+            }, UNFINISHED_NAMES[0]),
+          );
+        await waitFor("the agent's card to say that it did not finish", async () => (await card()) === "unfinished: Didn't finish, so there is no reply.", 15_000);
         const buttons = await text(ctx, '.unfinished-agent');
         assert(buttons.join() === UNFINISHED_NAMES[0], `only the run with a log opens: ${JSON.stringify(buttons)}`);
         await (await page(ctx)).click('.unfinished-agent');

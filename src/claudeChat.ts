@@ -3165,6 +3165,7 @@ export const REWIND_ENDING_REASON = 'Wait for the chat to finish ending';
 export class ClaudeChat implements SessionChat {
   readonly live = new LiveChat();
   private child?: ChatChild;
+  private childStartedAt?: number;
   private queue: ChatMessage[] = [];
   private busy = false;
   /** A permission-mode change needs a new process after the running turn; a mode the process switched to may cancel it. */
@@ -3694,6 +3695,11 @@ export class ClaudeChat implements SessionChat {
   /** The running process's pid, so its entry in Claude Code's registry of live sessions is known to be this chat. */
   get pid(): number | undefined {
     return this.child?.pid;
+  }
+
+  /** When the running process was started (ms since epoch). */
+  get startedAt(): number | undefined {
+    return this.child && this.childStartedAt;
   }
 
   /**
@@ -4398,6 +4404,7 @@ export class ClaudeChat implements SessionChat {
       return false;
     }
     this.child = child;
+    this.childStartedAt = Date.now();
     this.runningCliMode = this.following ? this.settingsMode : cliPermissionMode(this.mode);
     this.awaitingInitMode = argPermissionMode(args);
     this.settingsInitPending = this.following && !this.awaitingInitMode;

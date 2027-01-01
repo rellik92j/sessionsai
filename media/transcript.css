@@ -576,6 +576,12 @@ body.fork-on .msg-fork[aria-disabled="true"]:focus-visible { opacity: 0.35; curs
   color: var(--vscode-charts-yellow, #cca700);
 }
 .pill.subagent-pill.stopped { background: color-mix(in srgb, var(--red) 14%, transparent); color: var(--red); }
+/* A background subagent's card: it waits on work of its own, or it was cut off (SA-899). */
+.pill.subagent-pill.waiting {
+  background: color-mix(in srgb, var(--vscode-charts-blue, #75beff) 15%, transparent);
+  color: var(--vscode-charts-blue, #75beff);
+}
+.pill.subagent-pill.cut-off { background: var(--subtle-2); color: var(--muted); }
 .pill .codicon { font-size: 10.5px; vertical-align: -1px; margin-right: 3px; }
 /*
  * A running subagent's Stop (SA-280): on its card's speaker line after the model chip, its Session details row and its
@@ -685,7 +691,7 @@ body.fork-on .msg-fork[aria-disabled="true"]:focus-visible { opacity: 0.35; curs
 .subagent-prompt > summary span { opacity: 0.8; }
 .subagent-reply { padding: 6px 14px 4px; }
 .subagent-reply.none { color: var(--muted); font-style: italic; padding: 10px 14px; }
-/* A foreground subagent still at work: that it runs, and its current step, in the colour of the side panel's step. */
+/* A subagent still at work: that it runs, and a foreground one's current step, in the colour of the side panel's step. */
 .subagent-reply.running {
   display: flex;
   align-items: baseline;

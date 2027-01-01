@@ -471,6 +471,45 @@ with a chat here, and says so; the run's Stop (`stopBlock`) gives the same reaso
 reach a run in another process either. A press of either is checked again against the same rule, the Stop after its
 confirm too.
 
+### How a subagent's own log ends (SA-899)
+
+A run's log holds what the agent says on its way as well as its reply, in the same kind of record. Its last text is the
+reply only if the agent ended its turn with it. Checked on 2026-12-31 with 2.1.358 on Windows, against a stand-in for the
+API, with [`scripts/check-unfinished-agents-notice.mjs`](../../scripts/check-unfinished-agents-notice.mjs). "The session's
+log" is the last notice about a background run there.
+
+| How it ended | The end of its own log | Its meta file | The session's log | Its card |
+|---|---|---|---|---|
+| It replied | a message with text, no tool call, `stop_reason: "end_turn"` | `finished` | `Agent "…" finished` | The reply |
+| It handed back (section 1a) | a SubagentHandback call | `finished` | the report, as a message of its own | The reply, where it arrived |
+| It reached its turn limit | a tool result | `finished` | `finished` | Its last words, as Claude Code reports them |
+| The API failed | a synthetic message with `isApiErrorMessage`, `stop_reason: "stop_sequence"` | neither | `failed` | "The subagent failed: …" |
+| It was stopped (section 1b) | `[Request interrupted by user]` | `stoppedByUser` | `killed` | Stopped |
+| It waits on background work of its own | a message as for a reply | `finished` | `is waiting on its own background work` | Waiting, while a process runs it |
+| Its process ended | anything: a tool call, a tool result, its prompt alone | neither | nothing, or the next start's notice (section 3) | It didn't finish |
+
+- **A turn has ended** when its last message has no tool call and its `stop_reason` is `end_turn` or `stop_sequence`
+  (`endsTurn` in `src/sessionParser.ts`). The text and the tool call of one message are two records with the same
+  `message.id`, and a process can end between them: then the text has `tool_use` and no call follows.
+- **After `max_tokens`, `model_context_window_exceeded` and `refusal` the run goes on.** Claude Code adds an `isMeta` user
+  record that asks the model to go on. After about three replies that hit the output limit it gives up, with an API error
+  as above and the notice `failed`. `pause_turn` did end the run, with `finished` in the meta file, so its text shows
+  through that.
+- **`null` is a message still being written**, or one cut off there. In about 2,000 runs' logs each text with `null` had a
+  tool call of the same message after it, or nothing. Older versions logged no `stop_reason`, or `null` for every message:
+  a log with no other value is judged by the tool calls alone.
+- **A message that is still being streamed isn't in the log at all**, also not after a kill.
+- **A run can go on after its end:** it is sent a message (section 1b), or its own background work ends and Claude Code
+  wakes it, with a user record whose `origin` is `{"kind":"task-notification"}`. An earlier reply is still one when the run
+  is cut off after that. What it said before it was woken is not: it only waited. The next start's notice does not name an
+  agent that waits.
+
+Whether a run without a reply works, waits or was cut off is not in its log. The card says so from the session's log and
+from the processes that hold the session (`launchState` in `src/transcriptPanel.ts`): a run that the session's log has no
+end for works or waits while a process that may have launched it is open, and was cut off when none is. Until Claude Code's
+list of processes has been read, the card says none of this and shows no reply. The shapes are in
+`test/fixtures/claude-agent-ends/`.
+
 ## 2. The stdout events
 
 Every stdout line is one JSON object with a `type`. Every type below except `control_response` carries

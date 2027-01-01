@@ -327,6 +327,11 @@ export interface TranscriptEntry {
     handback?: true;
     /** The run was stopped before it handed back: its own log or meta file, or its Agent call's result, says so. */
     stopped?: true;
+    /**
+     * On a background launch: the run hasn't replied, by its own log and meta file (SA-899). Whether it still works or
+     * was cut off is not in the logs.
+     */
+    unfinished?: true;
   };
   /**
    * On a user prompt: where each of its images sits in the log, in the order sent (Claude Code; Copilot CLI since
@@ -580,9 +585,16 @@ export interface SubagentRun {
    */
   background?: boolean;
   prompt?: string;
+  /** What it sent back (see subagentRun); none while it works, or when it was stopped or cut off. */
   reply?: string;
-  /** When the reply was written. */
+  /** When it handed back or, before that, wrote its last text. */
   timestamp?: string;
+  /** When the reply was written, if it has written something since. */
+  repliedAt?: string;
+  /** The reply is the API error the run ended with. */
+  failed?: true;
+  /** It has no reply yet and nothing says that it ended: it still works, or was cut off. */
+  unfinished?: true;
   /** The log file it was read from (set by readSubagentRuns). */
   file?: string;
   /**
@@ -1402,10 +1414,11 @@ export function parseSession(
       continue;
     }
     owner = log.agentId ? subagentOwners.get(log.agentId) : undefined;
-    // The transcript shows each subagent's reply, so a search for it should find the session.
-    const reply = subagentRun(log).reply;
-    if (reply) {
-      search(reply);
+    // The transcript shows each subagent's reply, so a search for it should find the session. So does one for the last
+    // words of a run that hasn't replied.
+    const said = log.handback ?? (log.stoppedRow ? undefined : log.lastText);
+    if (said?.trim()) {
+      search(said);
     }
     // And so should one for a file it changed, as for the session's own.
     log.changed.forEach(search);
@@ -1641,6 +1654,8 @@ export interface SubagentLog {
   handback?: string;
   /** The text of its last message, when it did not hand back. */
   lastText?: string;
+  /** Its last message that ended a turn with text (see TurnEnds), when it did not hand back. */
+  ended?: EndedTurn;
   /** When it handed back or, before that, wrote its last text. */
   timestamp?: string;
   /** The log's last word is Claude Code's stop row: nothing the run wrote came after it. */
@@ -1660,7 +1675,72 @@ export interface SubagentLog {
   historyCommands: number;
 }
 
+/** A message of a subagent's that ended its turn. */
+export interface EndedTurn {
+  text: string;
+  /** When it was written. */
+  at?: string;
+  /** It is the API error the turn ended with. */
+  failed?: true;
+}
+
+/**
+ * The stop reasons after which a subagent's turn is over. After `max_tokens`, `model_context_window_exceeded` and
+ * `refusal` Claude Code asks the model to go on, and logs an API error when it gives up
+ * (docs/dev/claude-stream-json.md, "How a subagent's own log ends"). Null is a message that is still being written.
+ */
+const ENDS_TURN = new Set<unknown>(['end_turn', 'stop_sequence']);
+
+/** Whether an assistant record's stop reason ends the turn, for a message of text. An API error does, whatever its reason. */
+export const endsTurn = (r: any): boolean => r?.isApiErrorMessage === true || ENDS_TURN.has(r?.message?.stop_reason);
+
+/** Finds the last message in a subagent's log that ended a turn with text: what it replied, if it didn't hand back. */
+class TurnEnds {
+  private id: unknown;
+  private messages = 0;
+  private texts: string[] = [];
+  private calledTool = false;
+  /** What had ended a turn before the message now read. */
+  private before: EndedTurn | undefined;
+  last: EndedTurn | undefined;
+
+  /** `nullEnds`: no record of the log has a stop reason, as older Claude Code versions write them. */
+  constructor(private readonly nullEnds: boolean) {}
+
+  /** An assistant record: one content block of a message, or several. `texts`: its texts. */
+  add(r: any, texts: string[]): void {
+    const id = r.message.id ?? r.uuid;
+    if (id === undefined || id !== this.id) {
+      this.id = id;
+      this.messages++;
+      this.texts = [];
+      this.calledTool = false;
+      // A run that goes on after a failure has not replied.
+      this.before = this.last?.failed ? undefined : this.last;
+    }
+    this.texts.push(...texts);
+    this.calledTool ||= r.message.content.some((p: any) => p?.type === 'tool_use');
+    const reason = r.message.stop_reason;
+    // A log's only message may be one that is still being written.
+    const ends = endsTurn(r) || reason === undefined || (reason === null && this.nullEnds && this.messages > 1);
+    this.last =
+      ends && this.texts.length && !this.calledTool
+        ? { text: this.texts.join('\n\n'), ...(str(r.timestamp) ? { at: r.timestamp } : {}), ...(r.isApiErrorMessage === true ? { failed: true as const } : {}) }
+        : this.before;
+  }
+
+  /** Background work of its own ended and it goes on: it had only stopped to wait. */
+  resumed(): void {
+    this.id = undefined;
+    this.before = undefined;
+    this.last = undefined;
+  }
+}
+
 const REPLY_TYPE = Buffer.from('"assistant"');
+/** The origin of a notification in a log; text a record holds cannot match, since a quote inside it is escaped. */
+const NOTIFICATION = Buffer.from('"task-notification"');
+const STOP_REASON = Buffer.from('"stop_reason":"');
 const TYPE_KEY = Buffer.from('"type"');
 const RESULT_KEY = Buffer.from('"tool_use_id"');
 const NEWLINE = 0x0a;
@@ -1737,8 +1817,8 @@ function promptText(content: unknown): string {
 /**
  * Reads one subagent log. Most of its bytes are tool results and copies of requests, which nothing here needs, so only
  * these lines are decoded and parsed: every line until the ids and the prompt are known, the replies, the results of
- * the calls it asks for (`awaitResult`: its agent vault calls, edits and git commands), and what follows the last reply
- * (for the stop row).
+ * the calls it asks for (`awaitResult`: its agent vault calls, edits and git commands), the notifications it got, and
+ * what follows the last reply (for the stop row).
  */
 export function readSubagentLog(bytes: Buffer): SubagentLog {
   const log: SubagentLog = { stoppedRow: false, requests: [], vault: [], changed: [], commits: 0, made: [], quiet: [], historyCommands: 0 };
@@ -1754,6 +1834,7 @@ export function readSubagentLog(bytes: Buffer): SubagentLog {
   const edits = new Map<unknown, string[]>();
   let lastId: unknown;
   let lastText: string[] = [];
+  const ends = new TurnEnds(bytes.indexOf(STOP_REASON) < 0);
 
   /** Notes the files a tool call changes, and the commit it makes. */
   const noteWork = (p: any) => {
@@ -1810,6 +1891,7 @@ export function readSubagentLog(bytes: Buffer): SubagentLog {
         noteWork(p);
       }
     }
+    ends.add(r, texts);
     if (texts.length) {
       // One message is logged as one line per content block; keep the blocks of the last message together.
       const id = r.message.id ?? r.uuid;
@@ -1822,6 +1904,9 @@ export function readSubagentLog(bytes: Buffer): SubagentLog {
   };
   const user = (r: any) => {
     const content = r.message?.content;
+    if (r.origin?.kind === 'task-notification') {
+      ends.resumed();
+    }
     if (waiting.size && Array.isArray(content)) {
       for (const p of content) {
         const id = p?.type === 'tool_result' ? JSON.stringify(p.tool_use_id) : '';
@@ -1844,14 +1929,19 @@ export function readSubagentLog(bytes: Buffer): SubagentLog {
   /** Where the lines after the last reply start. */
   let tail = 0;
   let next = nextReply(bytes, 0);
+  let notice = bytes.indexOf(NOTIFICATION);
   for (let start = 0, end: number; start < bytes.length; start = end + 1) {
     end = lineEnd(start);
     const isReply = next >= 0 && next < end;
     if (isReply) {
       next = nextReply(bytes, end);
     }
+    const isNotice = notice >= 0 && notice < end;
+    if (isNotice) {
+      notice = bytes.indexOf(NOTIFICATION, end);
+    }
     const known = log.agentId !== undefined && log.sessionId !== undefined && log.prompt !== undefined;
-    if (known && !isReply && !(waiting.size && holdsResult(bytes.subarray(start, end), waiting))) {
+    if (known && !isReply && !isNotice && !(waiting.size && holdsResult(bytes.subarray(start, end), waiting))) {
       continue;
     }
     const r = recordAt(bytes, start, end);
@@ -1874,6 +1964,9 @@ export function readSubagentLog(bytes: Buffer): SubagentLog {
   if (log.handback === undefined && lastText.length) {
     log.lastText = lastText.join('\n\n');
   }
+  if (log.handback === undefined && ends.last) {
+    log.ended = ends.last;
+  }
   log.requests = usage.added();
   // An edit without a result counts, as in the main log.
   log.changed = [...new Set([...changed, ...[...edits.values()].flat()])];
@@ -1888,6 +1981,8 @@ export interface SubagentMeta {
   run?: Pick<SubagentRun, 'toolUseId' | 'agentType' | 'isBuiltIn' | 'description' | 'background'>;
   /** Stopped by the user, and not said to have finished since. */
   stopped: boolean;
+  /** Claude Code says that the run ended by itself. It takes this out again when the run goes on. */
+  finished?: true;
 }
 
 export function parseSubagentMeta(text: string): SubagentMeta {
@@ -1911,12 +2006,15 @@ export function parseSubagentMeta(text: string): SubagentMeta {
     },
     // A meta file that says it finished, written after a resumed run ended, outweighs a stop from before.
     stopped: meta.stoppedByUser === true && meta.finished !== true,
+    ...(meta.finished === true ? { finished: true as const } : {}),
   };
 }
 
 /**
  * One subagent's run, from its log and its meta file, if it has one: the prompt it was given and the reply it sent back.
- * The reply is its SubagentHandback message, or else the text of its last message. A new object each time.
+ * The reply is its SubagentHandback message, or else the text of its last message that ended a turn, or its last words
+ * when its meta file says it finished without one (it reached its turn limit). A run that was stopped has none, nor has
+ * one that is still at work or was cut off: that one is `unfinished`. A new object each time.
  */
 export function subagentRun(log: SubagentLog, meta?: SubagentMeta): SubagentRun {
   const run: SubagentRun = { ...meta?.run };
@@ -1929,9 +2027,18 @@ export function subagentRun(log: SubagentLog, meta?: SubagentMeta): SubagentRun 
   if (log.handback === undefined && (meta?.stopped || log.stoppedRow)) {
     run.stopped = true;
   }
-  const reply = log.handback ?? (run.stopped ? undefined : log.lastText);
+  const ended = run.stopped ? undefined : log.ended;
+  const reply = log.handback ?? ended?.text ?? (meta?.finished && !run.stopped ? log.lastText : undefined);
   if (reply?.trim()) {
     run.reply = reply;
+    if (ended?.failed) {
+      run.failed = true;
+    }
+    if (ended?.at && ended.at !== log.timestamp) {
+      run.repliedAt = ended.at;
+    }
+  } else if (!run.stopped && !meta?.finished && (log.prompt || log.lastText)) {
+    run.unfinished = true;
   }
   return run;
 }
@@ -2382,7 +2489,7 @@ function buildTranscript(text: string, options: TranscriptOptions, index?: Rewin
   const entries: TranscriptEntry[] = [];
   // Only runs that answered this session; a run with no session id is still tied to it by its tool call below.
   const runs = (options.subagents ?? []).filter(
-    (s) => (s.prompt || s.reply) && !(options.sessionId && s.sessionId && s.sessionId !== options.sessionId),
+    (s) => (s.prompt || s.reply || s.unfinished) && !(options.sessionId && s.sessionId && s.sessionId !== options.sessionId),
   );
   const placed = new Set<SubagentRun>();
   /** The tool call's run, by the meta file's toolUseId or the agentId its result names. */
@@ -2394,13 +2501,15 @@ function buildTranscript(text: string, options: TranscriptOptions, index?: Rewin
     const builtIn = run?.isBuiltIn ?? (!type || type === 'general-purpose');
     return builtIn ? undefined : type;
   };
+  const replyParts = (run: SubagentRun): TranscriptPart[] =>
+    run.reply ? [{ kind: 'text', text: run.failed ? `The subagent failed: ${run.reply}` : run.reply }] : [];
   const subagentEntry = (run: SubagentRun, call: ToolUsePart | undefined, ts?: string, background = false): TranscriptEntry => {
     placed.add(run);
     const entry: TranscriptEntry = {
       role: 'subagent',
       // A background run's block marks its launch; its reply is shown where it arrived.
-      timestamp: background ? ts ?? run.timestamp : run.timestamp ?? ts,
-      parts: run.reply && !background ? [{ kind: 'text', text: run.reply }] : [],
+      timestamp: background ? ts ?? run.timestamp : run.repliedAt ?? run.timestamp ?? ts,
+      parts: background ? [] : replyParts(run),
       subagent: {
         name: agentName(run, call),
         description: run.description ?? call?.args?.description,
@@ -3037,14 +3146,17 @@ function buildTranscript(text: string, options: TranscriptOptions, index?: Rewin
       entries.splice(at, 0, subagentEntry(run, toolUses.get(id)));
     }
   }
-  // A background run whose reply never reached this session (it ended first): show the reply from its log at the launch.
-  // Not in a fork that starts before the reply came (`until`).
+  // A background run whose reply never reached this session (it ended first): show the reply from its log at the launch,
+  // or that it has none. Not in a fork that starts before the reply came (`until`).
   for (const [agentId, { entry, run }] of launches) {
-    if (!ended && entry && run?.reply && !handedBack.has(agentId)) {
-      entry.parts = [{ kind: 'text', text: run.reply }];
-      if (run.timestamp) {
-        entry.timestamp = run.timestamp;
-      }
+    if (ended || !entry || !run || handedBack.has(agentId)) {
+      continue;
+    }
+    if (run.reply) {
+      entry.parts = replyParts(run);
+      entry.timestamp = run.repliedAt ?? run.timestamp ?? entry.timestamp;
+    } else if (run.unfinished) {
+      entry.subagent!.unfinished = true;
     }
   }
   return entries;
