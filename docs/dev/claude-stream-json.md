@@ -624,9 +624,11 @@ Checked again on 2026-12-31 with 2.1.358, against a stand-in for the API, with
   notice with **no `<tool-use-id>`**: a `<task-id>` for each, one more that is an internal marker
   (`__orphan_summary__:shell`), and `2 background shell command tasks didn't finish before the previous session ended.
   Task ids: …`.
-- **An agent that the user stopped gets a notice too**, when Stop ended the turn and the process with it, and the session
-  is then resumed: `stopped`, no `<tool-use-id>`, and `Background agent "Review the diff" was stopped`. At the stop itself
-  the log only got an `enqueue` with `killed` and a `<tool-use-id>`.
+- **An agent that the user stopped gets a notice too**, when Stop (an interrupt) ended the turn and the agent, the process
+  then ended, and the session is resumed: `stopped`, no `<tool-use-id>`, and `Background agent "Review the diff" was
+  stopped`. At the stop itself the log only got an `enqueue` with `killed` and a `<tool-use-id>`. Two cases get the
+  "didn't finish" notice instead (seen in the review of PR #694, not in the script): the agent was stopped on its own and
+  the process ended before another message, and a fork made after Stop.
 
 So neither `stopped` nor a missing `<tool-use-id>` says that agents didn't finish. Only the summary does. The transcript
 shows that notice, and the fork's, as a line across the conversation (`unfinishedNotice` in `src/sessionParser.ts`). Its
