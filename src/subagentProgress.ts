@@ -6,7 +6,7 @@
 import * as fs from 'fs/promises';
 import * as path from 'path';
 import { shortModelName } from './modelNames';
-import { isUserInterrupt, oneLine } from './sessionParser';
+import { endsTurn, isUserInterrupt, oneLine } from './sessionParser';
 import { UsageCollector } from './usage';
 
 /** The model a request ran on, and the effort level its record gives, if any. */
@@ -38,6 +38,11 @@ export interface SubagentProgress {
    * or the main session's whole-turn Stop) before it handed back.
    */
   stopped?: true;
+  /**
+   * Its own log ends with the notice that background work it started has ended: Claude Code woke it, and what it writes
+   * next isn't logged yet. `finished` is then about the turn before.
+   */
+  woken?: true;
   /** The model its latest request ran on, from that record's `message.model`; none before its first request. */
   model?: string;
   /** The effort its latest request ran at, from that same record's `effort`; none when the record has none. */
@@ -48,8 +53,6 @@ export interface SubagentProgress {
 
 /** The tool call that is a subagent's last act. */
 const HANDBACK = 'SubagentHandback';
-/** Stop reasons that end a turn; `tool_use` (or none, in older logs) leaves it running. */
-const ENDS_TURN = new Set(['end_turn', 'stop_sequence', 'max_tokens']);
 const MAX_STEP = 80;
 
 const str = (v: unknown): string | undefined => (typeof v === 'string' && v.trim() ? v : undefined);
@@ -101,6 +104,7 @@ export class ProgressTracker {
   private latest = 0;
   private handedBack = false;
   private ended = false;
+  private woken = false;
   private stopped = false;
   /** Each model and effort pair its requests used, in the order last used: the latest request's is last. */
   private readonly pairs: ModelEffort[] = [];
@@ -118,6 +122,7 @@ export class ProgressTracker {
       return;
     }
     if (r.type === 'user') {
+      this.woken = r.origin?.kind === 'task-notification';
       if (isUserInterrupt(r)) {
         // Claude Code's last row for a run that was stopped (docs/dev/claude-stream-json.md section 1b): it ended there.
         this.stopped = true;
@@ -139,6 +144,7 @@ export class ProgressTracker {
     if (r.type !== 'assistant' || !Array.isArray(r.message?.content)) {
       return;
     }
+    this.woken = false;
     this.usage.add(r, true);
     this.notePair(r);
     // A request after the stop: it was taken up again (SendMessage resumes a run that has ended).
@@ -165,7 +171,7 @@ export class ProgressTracker {
         this.ended = false;
       } else if (p?.type === 'text' && typeof p.text === 'string' && p.text.trim()) {
         this.step = 'Writing…';
-        this.ended = ENDS_TURN.has(r.message.stop_reason);
+        this.ended = endsTurn(r);
       }
     }
   }
@@ -201,6 +207,7 @@ export class ProgressTracker {
       ...(this.step ? { step: this.step } : {}),
       finished: this.handedBack || this.ended,
       ...(this.stopped && !this.handedBack ? { stopped: true as const } : {}),
+      ...(this.woken && !this.handedBack ? { woken: true as const } : {}),
       ...(latest ? { model: latest.model } : {}),
       ...(latest?.effort ? { effort: latest.effort } : {}),
       ...(this.pairs.length > 1 ? { earlier: this.pairs.slice(0, -1).map((p) => ({ ...p })) } : {}),

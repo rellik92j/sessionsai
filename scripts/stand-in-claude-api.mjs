@@ -2,7 +2,8 @@
 // (check-chat-agent-cards.mjs, check-unfinished-agents-notice.mjs). Not part of the extension.
 //
 // It answers "ok", or what the last prompt says after `#do`: a JSON list of steps, each
-// `{ text?, tools?: [{ name, input }], slow?, fail? }` (`slow`: ms between words; `fail`: answer with an API error).
+// `{ text?, tools?: [{ name, input }], slow?, stop?, hold?, fail? }` (`slow`: ms between words; `stop`: another stop reason;
+// `hold`: ms between the text and what follows it; `fail`: answer with an API error).
 
 import { randomUUID } from 'node:crypto';
 import { createServer } from 'node:http';
@@ -27,7 +28,8 @@ async function serve(req, res, data) {
     const text = blocks.filter((b) => b.type === 'text').map((b) => b.text).join('\n');
     const hit = [...text.matchAll(/#do (\[.*\])/g)].at(-1);
     if (hit) [at, steps] = [i, JSON.parse(hit[1])];
-    else if (plain(text) && !blocks.some((b) => b.type === 'tool_result')) [at, steps] = [i, []];
+    // Claude Code asks for more by itself after some stop reasons: the next step answers that.
+    else if (plain(text) && !blocks.some((b) => b.type === 'tool_result') && !steps.some((s) => s.stop)) [at, steps] = [i, []];
   });
   const step = steps[body.messages.slice(at + 1).filter((m) => m.role === 'assistant').length] ?? { text: 'ok' };
   if (step.fail) {
@@ -45,7 +47,7 @@ async function serve(req, res, data) {
     id: `msg_${id()}`, type: 'message', role: 'assistant', model: body.model, content: [], stop_reason: null, stop_sequence: null,
     usage: { input_tokens: 10, cache_creation_input_tokens: 0, cache_read_input_tokens: 1000, output_tokens: 5 },
   };
-  const stop_reason = step.tools ? 'tool_use' : 'end_turn';
+  const stop_reason = step.stop ?? (step.tools ? 'tool_use' : 'end_turn');
   if (!body.stream) {
     res.writeHead(200, { 'content-type': 'application/json' });
     return res.end(JSON.stringify({ ...message, content, stop_reason }));
@@ -65,6 +67,7 @@ async function serve(req, res, data) {
       send('content_block_delta', { index, delta: { type: 'input_json_delta', partial_json: JSON.stringify(block.input) } });
     }
     send('content_block_stop', { index });
+    if (block.type === 'text' && step.hold) await sleep(step.hold);
   }
   send('message_delta', { delta: { stop_reason, stop_sequence: null }, usage: { output_tokens: 5 } });
   send('message_stop', {});

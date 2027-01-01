@@ -342,6 +342,12 @@ export interface TaskTracker {
    * (SA-421). One resumed since is taken out, whether or not it has ended again.
    */
   cutByRewind(): Set<string>;
+  /**
+   * When the log last said of an agent that it ended by itself: a `completed` notice, or the result of the call that
+   * waited for it (SA-899). Not of one that waits on its own background work, nor of one resumed since. Older Claude
+   * Code versions say it of one that waits too, so what the agent did after that time is of a later run.
+   */
+  completed(): Map<string, number | undefined>;
 }
 
 /** `sidechain`: the log is a subagent's own, whose records are all sidechain records; otherwise those are skipped. */
@@ -388,6 +394,7 @@ export function trackTasks(options: { sidechain?: boolean } = {}): TaskTracker {
   let ended = 0;
   /** The agents a rewind ended (cutByRewind). */
   const cutAgents = new Set<string>();
+  const completed = new Map<string, { at: number | undefined; note?: string }>();
   const heard = (id: string, at: number | undefined) => {
     if (at !== undefined && at > (lastWord.get(id) ?? -Infinity)) {
       lastWord.set(id, at);
@@ -428,6 +435,7 @@ export function trackTasks(options: { sidechain?: boolean } = {}): TaskTracker {
     } else if (at !== undefined && last !== undefined && at <= last) {
       return;
     }
+    completed.delete(id);
     const listed = tasks.get(id);
     const before = gone.get(id);
     const task = listed ?? before?.task ?? (sent && foreground.get(id));
@@ -573,6 +581,10 @@ export function trackTasks(options: { sidechain?: boolean } = {}): TaskTracker {
           heard(was.id, at);
         }
       }
+      // The notice comes again when it is delivered, with that time; only its first is when the agent ended.
+      if (id && status === 'completed' && !waits && (r.type === 'queue-operation' || completed.get(id)?.note !== note)) {
+        completed.set(id, { at, note });
+      }
       return;
     }
     if (r.type === 'attachment' || (r.type === 'user' && r.isMeta)) {
@@ -611,6 +623,10 @@ export function trackTasks(options: { sidechain?: boolean } = {}): TaskTracker {
             toolUseId: p.tool_use_id,
             launchUuid: str(r.uuid),
           });
+        }
+        const ran = background || p.is_error ? undefined : id ?? AGENT_ID.exec(text)?.[1];
+        if (ran) {
+          completed.set(ran, { at: time(r.timestamp) });
         }
       } else if (isSendTool(call?.name)) {
         // The main session's message to an agent. To one that had ended, it resumes it. To one still running, it is
@@ -659,6 +675,7 @@ export function trackTasks(options: { sidechain?: boolean } = {}): TaskTracker {
       return new Set(root ? launchedUnder(root).map((t) => t.id) : []);
     },
     cutByRewind: () => new Set(cutAgents),
+    completed: () => new Map([...completed].map(([id, { at }]) => [id, at])),
   };
 }
 
@@ -1056,6 +1073,7 @@ export class LiveSessions {
   private readonly listeners = new Set<() => void>();
   private running?: Promise<void>;
   private again = false;
+  private known = false;
 
   constructor(
     private readonly dir: () => string,
@@ -1076,7 +1094,10 @@ export class LiveSessions {
     this.running = (async () => {
       do {
         this.again = false;
-        const procs = await liveOnly(await readRegistry(this.dir()), this.probe, this.checked).catch(() => this.procs);
+        const procs = await liveOnly(await readRegistry(this.dir()), this.probe, this.checked).then(
+          (found) => ((this.known = true), found),
+          () => this.procs,
+        );
         const key = JSON.stringify(procs.map((p) => [p.pid, p.sessionId, p.status, p.kind, p.entrypoint, p.startedAt]).sort());
         this.procs = procs;
         if (key !== this.shown) {
@@ -1094,6 +1115,11 @@ export class LiveSessions {
       this.running = undefined;
     });
     return this.running;
+  }
+
+  /** The registry was read at least once. Until then an empty list doesn't mean that nothing runs (SA-899). */
+  get read(): boolean {
+    return this.known;
   }
 
   /** The live processes that have the session open, other than those with a pid in `own` (this extension's chats). */

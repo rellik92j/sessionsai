@@ -1228,6 +1228,79 @@ function liveRunFiles({ id, cwd }) {
   };
 }
 
+/** Two background agents of a session open in a terminal (SA-899): one works, one waits on background work of its own. */
+const STATE_AGENTS = {
+  works: { id: 'ae2e0000000000899', description: 'Read the release notes', says: 'I start with the notes.', stop: 'tool_use' },
+  waits: { id: 'ae2e0000000000898', description: 'Watch the nightly build', says: 'I wait for the build.', stop: 'end_turn' },
+};
+const stateRun = (id, cwd, a, n, rec) => JSON.stringify({ isSidechain: true, agentId: a.id, sessionId: id, cwd, uuid: `${a.id}-${n}`, timestamp: new Date().toISOString(), ...rec }) + '\n';
+const stateSays = (a, n, text, stop_reason) => ({
+  type: 'assistant',
+  message: { id: `msg_${a.id}_${n}`, type: 'message', role: 'assistant', model: 'claude-stand-in', content: [{ type: 'text', text }], stop_reason, usage: { input_tokens: 50, output_tokens: 12 } },
+});
+
+/** Their own logs: the prompt and the agent's first words. */
+function stateFiles({ id, cwd }) {
+  return Object.fromEntries(
+    Object.values(STATE_AGENTS).flatMap((a) => [
+      [`${id}/subagents/agent-${a.id}.jsonl`, stateRun(id, cwd, a, 1, { type: 'user', message: { role: 'user', content: 'Do it.' } }) + stateRun(id, cwd, a, 2, stateSays(a, 2, a.says, a.stop))],
+      [`${id}/subagents/agent-${a.id}.meta.json`, JSON.stringify({ agentType: 'general-purpose', isBuiltIn: true, description: a.description, toolUseId: `toolu_${a.id}`, spawnDepth: 1, requestShape: 'background' })],
+    ]),
+  );
+}
+
+/**
+ * Opens the session in a terminal's Claude Code (a registry entry under this runner's own pid), with both agents launched
+ * and the notice that one waits. `reply` ends the working one with that reply; `exit` ends the process.
+ */
+function launchStateAgents(ctx) {
+  const now = Date.now();
+  const registry = path.join(ctx.s.registry, `${process.pid}.json`);
+  let n = 0;
+  const append = (...records) =>
+    appendFileSync(logPath(ctx.s, ctx.id), records.map((r) => JSON.stringify({ isSidechain: false, sessionId: ctx.id, cwd: ctx.s.work, version: '2.1.358', uuid: `${ctx.id}-s${++n}`, timestamp: new Date().toISOString(), ...r })).join('\n') + '\n');
+  const notice = (a, says) =>
+    append({ type: 'queue-operation', operation: 'enqueue', content: `<task-notification>\n<task-id>${a.id}</task-id>\n<tool-use-id>toolu_${a.id}</tool-use-id>\n<status>completed</status>\n<summary>Agent "${a.description}" ${says}</summary>\n</task-notification>` });
+  const agents = Object.values(STATE_AGENTS);
+  append(
+    { type: 'user', message: { role: 'user', content: 'Start both in the background.' } },
+    {
+      type: 'assistant',
+      message: {
+        id: `msg_states_${ctx.id.slice(-4)}`, role: 'assistant', model: 'claude-stand-in', stop_reason: 'tool_use', usage: { input_tokens: 3, output_tokens: 5 },
+        content: agents.map((a) => ({ type: 'tool_use', id: `toolu_${a.id}`, name: 'Agent', input: { subagent_type: 'general-purpose', description: a.description, prompt: 'Do it.', run_in_background: true } })),
+      },
+    },
+    ...agents.map((a) => ({
+      type: 'user',
+      message: { role: 'user', content: [{ tool_use_id: `toolu_${a.id}`, type: 'tool_result', content: `Async agent launched successfully.\nagentId: ${a.id}` }] },
+      toolUseResult: { isAsync: true, status: 'async_launched', agentId: a.id, description: a.description },
+    })),
+  );
+  notice(STATE_AGENTS.waits, 'is waiting on its own background work');
+  writeFileSync(registry, JSON.stringify({ pid: process.pid, sessionId: ctx.id, cwd: ctx.s.work, startedAt: now - 60_000, kind: 'interactive', entrypoint: 'cli', status: 'idle', updatedAt: now }));
+  return {
+    reply(text) {
+      appendFileSync(path.join(path.dirname(logPath(ctx.s, ctx.id)), ctx.id, 'subagents', `agent-${STATE_AGENTS.works.id}.jsonl`), stateRun(ctx.id, ctx.s.work, STATE_AGENTS.works, 3, stateSays(STATE_AGENTS.works, 3, text, 'end_turn')));
+      notice(STATE_AGENTS.works, 'finished');
+    },
+    exit: () => rmSync(registry, { force: true }),
+  };
+}
+
+/** What a background agent's card says: its label, its text in place of a reply, its reply, and if its line is one line. */
+const agentCard = async (ctx, description) =>
+  (await transcript(ctx)).evaluate((d) => {
+    const card = [...document.querySelectorAll('.conversation .msg.subagent')].find((m) => m.querySelector('.subagent-desc')?.textContent === d);
+    const mids = [...(card?.querySelector('.msg-meta')?.children ?? [])].map((c) => c.getBoundingClientRect()).map((r) => r.top + r.height / 2);
+    return {
+      pill: [...(card?.querySelectorAll('.pill.subagent-pill') ?? [])].map((p) => p.textContent.trim()).join(),
+      says: card?.querySelector('.subagent-reply.running, .subagent-reply.none')?.textContent.trim() || '',
+      reply: card?.querySelector('.subagent-reply .md')?.textContent.trim() || '',
+      oneLine: mids.length > 0 && Math.max(...mids) - Math.min(...mids) <= 4,
+    };
+  }, description);
+
 const noticeText = async (ctx) => (await transcript(ctx)).$eval('#live-elsewhere', (el) => (el.hidden ? '' : el.textContent || ''));
 /** Sets the notice's content width (what its container query measures), not its outer width. */
 const setNoticeWidth = async (ctx, px) =>
@@ -6735,6 +6808,35 @@ const SCENARIOS = [
     },
   },
   {
+    // SA-899: a background agent's card says how the agent stands, and shows a reply only once it has replied.
+    name: 'background-agent-card-states',
+    prompt: 'E2E how background agents stand',
+    files: stateFiles,
+    async run(ctx) {
+      const { works, waits } = STATE_AGENTS;
+      const live = launchStateAgents(ctx);
+      try {
+        await openTranscript(ctx);
+        await waitFor('the card to say that its agent runs', async () => (await agentCard(ctx, works.description)).says === 'Running in the background.', 15_000);
+        let card = await agentCard(ctx, works.description);
+        assert(/running$/.test(card.pill) && !card.reply && card.oneLine, `the running agent's card: ${JSON.stringify(card)}`);
+        card = await agentCard(ctx, waits.description);
+        assert(/waiting$/.test(card.pill) && card.says === 'Waiting on its own background work.' && !card.reply && card.oneLine, `the waiting agent's card: ${JSON.stringify(card)}`);
+        live.reply('The notes name three changes.');
+        await waitFor('its reply on the card', async () => (await agentCard(ctx, works.description)).reply === 'The notes name three changes.', 15_000);
+        card = await agentCard(ctx, works.description);
+        assert(!/running|waiting|unfinished|background/.test(card.pill) && !card.says, `the finished agent's card: ${JSON.stringify(card)}`);
+        live.exit();
+        await waitFor('the waiting one to say that it did not finish', async () => (await agentCard(ctx, waits.description)).says === "Didn't finish, so there is no reply.", 15_000);
+        card = await agentCard(ctx, waits.description);
+        assert(/unfinished$/.test(card.pill) && !card.reply && card.oneLine, `the unfinished agent's card: ${JSON.stringify(card)}`);
+        assert((await agentCard(ctx, works.description)).reply === 'The notes name three changes.', 'the reply went with the terminal');
+      } finally {
+        live.exit();
+      }
+    },
+  },
+  {
     // SA-892: a background subagent's card stays when the turn ends, and while another message is answered.
     name: 'background-agent-card-outlives-turn',
     prompt: 'E2E a background agent asks and the turn ends',
@@ -6907,6 +7009,9 @@ const SCENARIOS = [
           })),
         );
       assert(!(await rows()).length, 'the line shows before Claude Code has said anything');
+      // SA-899: no process runs it, so its card says so, before the notice as after it.
+      const unfinished = async () => (await agentCard(ctx, IDLE_TASK)).says === "Didn't finish, so there is no reply.";
+      await waitFor("the agent's card to say that it did not finish", unfinished, 15_000);
       await chatHere(frame);
       await send(frame, 'What did it find? A quick reply.');
       const { agentIds } = await waitEvent(ctx.s, ctx.id, 'unfinished-notice', undefined, 20_000);
@@ -6919,6 +7024,7 @@ const SCENARIOS = [
       assert(shown[0].agent === IDLE_AGENT && /What did it find\?/.test(shown[0].next), `the message is not straight under the line, or its name opens nothing: ${JSON.stringify(shown)}`);
       assert((await userBubbles(ctx, 'What did it find?')) === 1, 'the message shows more than once');
       assert(!/task-notification/.test(await (await transcript(ctx)).innerText('body')), 'the notice itself shows');
+      assert(await unfinished(), `the agent's card after the notice: ${JSON.stringify(await agentCard(ctx, IDLE_TASK))}`);
     },
   },
   {
