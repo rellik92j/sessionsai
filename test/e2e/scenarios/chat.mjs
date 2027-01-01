@@ -4111,6 +4111,53 @@ const COPILOT_SCENARIOS = [
     },
   },
   {
+    // SA-895: Copilot CLI killed in Assisted leaves the session's log so. Another mode picked says it once and starts no
+    // process. The next message puts Manual back. Killed again, Continue in terminal says it in a message, and after Back to
+    // chat here a message in Ask me puts Manual back too.
+    name: 'copilot-assisted-crash',
+    source: COPILOT,
+    prompt: 'E2E Copilot is killed in Assisted',
+    async run(ctx) {
+      const STILL = 'so the session still runs with Assisted permissions in the terminal.';
+      const said = async () => (await liveText(ctx)).split(STILL).length - 1;
+      const kill = async (n) => {
+        await waitFor(`turn ${n} to end`, () => turnEnds(ctx) === n, 30_000);
+        const { pid } = starts(ctx)[n - 1];
+        process.kill(pid);
+        await waitFor('Copilot CLI to be gone', () => pidGone(pid), 10_000);
+        await waitFor('the tab to know', async () => (await transcript(ctx)).$eval('#chat-end', (el) => el.hidden), 10_000);
+        assert(lastLoggedMode(ctx) === 'auto' && (await said()) === 0, `the log has ${lastLoggedMode(ctx)}, and the tab says: ${await liveText(ctx)}`);
+      };
+      const frame = await openTranscript(ctx);
+      await chatHere(frame);
+      await pickChatOption(frame, 'mode', 'assisted');
+      await send(await transcript(ctx), 'One line, quick reply.');
+      await kill(1);
+      for (const mode of ['ask', 'read']) {
+        await pickChatOption(await transcript(ctx), 'mode', mode);
+        await waitFor('the tab to say so', async () => (await said()) === 1, 5_000);
+      }
+      assert(starts(ctx).length === 1 && lastLoggedMode(ctx) === 'auto', 'picking a mode changed the session');
+      await send(await transcript(ctx), 'One more, quick reply.');
+      await waitFor('the log to have Manual again', () => lastLoggedMode(ctx) === 'off', 15_000);
+      await waitFor('the second turn to end', () => turnEnds(ctx) === 2, 30_000);
+      assert((await said()) === 0, 'the tab still says so');
+      await pickChatOption(await transcript(ctx), 'mode', 'assisted');
+      await send(await transcript(ctx), 'And another, quick reply.');
+      await kill(3);
+      await withTerminalStayingUp(ctx, async () => {
+        // A message goes away by itself, so it is looked for while the terminal opens.
+        await Promise.all([copilotToTerminal(ctx), waitFor('the message to say so', async () => (await toastText(ctx)).includes(STILL), 25_000)]);
+        await click(ctx, BACK_BUTTON);
+        await backInChat(ctx);
+        await pickChatOption(await transcript(ctx), 'mode', 'ask');
+        await send(await transcript(ctx), 'Back again, quick reply.');
+        await waitFor('the log to have Manual after coming back', () => lastLoggedMode(ctx) === 'off', 15_000);
+        await waitFor('the last turn to end', () => turnEnds(ctx) === 4, 30_000);
+      });
+    },
+  },
+  {
     // SA-880: where Copilot CLI refuses Assisted, the tab says so, the button goes to Ask me, and the message goes with
     // every request on a card.
     name: 'copilot-assisted-not-available',

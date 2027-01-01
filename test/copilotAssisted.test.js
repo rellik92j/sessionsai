@@ -7,7 +7,7 @@ const assert = require('node:assert/strict');
 const path = require('path');
 const { EventEmitter } = require('events');
 const { FrameReader, frame, judgeAllows, permissionAnswer, preCheckAnswer } = require('../out/copilotRuntime');
-const { CopilotChat, MODE_WAIT_MS } = require('../out/copilotChat');
+const { CopilotChat, MODE_WAIT_MS, TASKS_STOP_MS } = require('../out/copilotChat');
 const { judgeText } = require('../out/copilotCard');
 const { chatModes, renderLive, COPILOT_SPEAKER } = require('../out/chatView');
 const { COPILOT_DENY_FEEDBACK } = require('../out/denyMessages');
@@ -484,6 +484,166 @@ test('a Copilot CLI that exited in Assisted: the next one puts Manual back, or s
     procs[1].event({ type: 'user.message', id: 'rec-two', data: { content: 'two' } });
     await endTurn(procs[1]);
     assert.equal(state.log, 'manual', mode);
+  }
+});
+
+const STILL = /^Copilot CLI ended before it could take this session out of Assisted, so the session still runs with Assisted permissions in the terminal\./;
+const HERE = /Your next message here changes that\. You can also type \/permissions manual there\.$/;
+const THERE = /To change that, type \/permissions manual there\.$/;
+/** A chat in Assisted, its turn over, whose process is then gone; `left` has what it says once it has ended. */
+async function crashed(own = 'manual', opts = {}) {
+  const state = { log: own };
+  const procs = [];
+  const left = [];
+  const made = open(() => (procs.push(fakeRuntime(own, {}, state)), procs.at(-1)), { onLeft: (t) => left.push(t), ...opts });
+  await turn(made.chat, { event: (e) => procs[0].event(e) });
+  await endTurn(procs[0]);
+  procs[0].emit('exit', null, 'SIGKILL');
+  await settle();
+  return { ...made, procs, state, left, still: () => notices(made.chat).filter((n) => STILL.test(n)) };
+}
+
+test('Copilot CLI gone in Assisted, then another mode picked: the tab says once that the terminal still has Assisted', async () => {
+  const { chat, procs, state, left, still } = await crashed();
+  assert.deepEqual([notices(chat), chat.leftInAssisted], [[], true], 'nothing while Assisted is picked');
+  for (const mode of ['ask', 'assisted', 'read', 'all', 'ask']) chat.setMode(mode);
+  assert.equal(still().length, 1);
+  assert.match(still()[0], HERE);
+  assert.deepEqual([procs.length, state.log, chat.leftInAssisted], [1, 'assisted', false], 'no process is started for it');
+  chat.send('two');
+  await settle();
+  procs[1].event({ type: 'user.message', id: 'rec-two', data: { content: 'two' } });
+  await endTurn(procs[1]);
+  assert.deepEqual([state.log, notices(chat)], ['manual', []], 'the next message put it back');
+  procs[1].emit('exit', 1, null);
+  chat.setMode('edits');
+  await chat.end();
+  assert.deepEqual([notices(chat), left], [[], []]);
+});
+
+test('Copilot CLI gone in Assisted, then the chat ended: what the tab is told after the chat says so, once', async () => {
+  const { chat, procs, left } = await crashed();
+  await chat.end();
+  await chat.end();
+  assert.equal(left.length, 1);
+  assert.match(left[0], STILL);
+  assert.match(left[0], THERE);
+  assert.deepEqual([procs.length, notices(chat)], [1, []]);
+
+  const picked = await crashed();
+  picked.chat.setMode('ask');
+  await picked.chat.end();
+  assert.deepEqual([picked.still().length, picked.left], [1, []], 'said already');
+});
+
+test('nothing is said of a session that was in Assisted in the terminal already, or of one that no message started', async () => {
+  const { chat, left, still } = await crashed('assisted');
+  chat.setMode('ask');
+  await chat.end();
+  assert.deepEqual([still(), left], [[], []]);
+
+  const child = fakeRuntime();
+  const made = open(child, { sessionId: undefined, onLeft: (t) => left.push(t) });
+  made.chat.send('one');
+  await settle();
+  assert.equal(child.state.log, 'assisted');
+  child.emit('exit', 1, null);
+  await settle();
+  made.chat.setMode('ask');
+  await made.chat.end();
+  assert.deepEqual([notices(made.chat).filter((n) => STILL.test(n)), left], [[], []]);
+});
+
+test('Copilot CLI goes while it is being taken out of Assisted, or once the chat has ended: that is said as it goes', async () => {
+  for (const how of ['another mode', 'End chat', 'End chat during the turn']) {
+    const left = [];
+    const { chat, child } = await chatting(fakeRuntime(), { onLeft: (t) => left.push(t) });
+    if (how !== 'End chat during the turn') await endTurn(child);
+    child.replies[SET] = 'hang';
+    if (how === 'another mode') chat.setMode('ask');
+    else void chat.end();
+    await settle();
+    const said = () => [...notices(chat).filter((n) => STILL.test(n)), ...left];
+    assert.deepEqual(said(), [], `${how}: its process is still there`);
+    child.emit('exit', 1, null);
+    await settle();
+    assert.equal(said().length, 1, how);
+    assert.match(said()[0], how === 'another mode' ? HERE : THERE);
+    assert.equal(left.length, how === 'another mode' ? 0 : 1);
+  }
+});
+
+test('Copilot CLI goes while Assisted is still being turned on: that is said, whether another mode is picked or the chat ends', async () => {
+  for (const how of ['End chat', 'another mode', 'another mode, picked after it is gone']) {
+    const left = [];
+    const { chat, child } = await chatting(fakeRuntime(), { mode: 'ask', onLeft: (t) => left.push(t) });
+    await endTurn(child);
+    child.replies[SET] = 'hang';
+    chat.setMode('assisted');
+    await settle();
+    assert.equal(child.modes().at(-1), 'setMode assisted', 'asked, and not answered');
+    const later = how.endsWith('gone');
+    if (how === 'End chat') void chat.end();
+    else if (!later) chat.setMode('ask');
+    await settle();
+    assert.deepEqual([notices(chat), left], [[], []], `${how}: its process is still there`);
+    child.emit('exit', 1, null);
+    await settle();
+    if (later) chat.setMode('ask');
+    const said = [...notices(chat).filter((n) => STILL.test(n)), ...left];
+    assert.equal(said.length, 1, how);
+    assert.match(said[0], how === 'End chat' ? THERE : HERE);
+    assert.equal(left.length, how === 'End chat' ? 1 : 0);
+  }
+});
+
+test('nothing is said where Copilot CLI went before Assisted was asked for, or refused it', async () => {
+  for (const [how, method] of [['gone before', CONFIGURE], ['refused', SET]]) {
+    const { chat, child } = await chatting(fakeRuntime(), { mode: 'ask' });
+    await endTurn(child);
+    child.replies[method] = how === 'refused' ? { success: false } : 'hang';
+    chat.setMode('assisted');
+    await settle();
+    child.emit('exit', 1, null);
+    await settle();
+    chat.setMode('ask');
+    chat.setMode('read');
+    assert.deepEqual(notices(chat).filter((n) => STILL.test(n)), [], how);
+  }
+});
+
+test('a command left running and a session left in Assisted are told in one go, as the tab has one notice', async () => {
+  const left = [];
+  const { chat, child, fire } = await chatting(fakeRuntime(), { onLeft: (t) => left.push(t), killTrees: () => new Promise(() => undefined) });
+  child.replies['session.tasks.list'] = { tasks: [{ type: 'shell', id: '0', command: 'npm run build', status: 'running', attachmentMode: 'attached', executionMode: 'background', pid: 4000 }] };
+  await endTurn(child);
+  child.replies[SET] = 'hang';
+  void chat.end();
+  await settle();
+  fire(TASKS_STOP_MS);
+  await settle();
+  child.emit('exit', 1, null);
+  await settle();
+  assert.equal(left.length, 1);
+  assert.match(left[0], /^This may still be running, .*"npm run build"\. Copilot CLI ended before it could take this session out of Assisted, .*To change that, type \/permissions manual there\.$/);
+});
+
+test('a message that did not put the session back: the tab says it again, also where Stop or a failed start ended it', async () => {
+  for (const [how, next, fail, says] of [
+    ['Stop while it starts', () => fakeRuntime('manual', { connect: 'hang' }), ({ chat }) => chat.interrupt(), HERE],
+    ['no copilot', () => { throw new Error('gone'); }, () => undefined, HERE],
+    ['a process per message', () => fakeRuntime('manual', { connect: { ok: true, protocolVersion: 99 } }), () => undefined, THERE],
+  ]) {
+    const { chat, still } = await crashed();
+    chat.setMode('ask');
+    assert.equal(still().length, 1);
+    chat.opts.spawn = next;
+    chat.send('two');
+    await settle();
+    fail({ chat });
+    await settle();
+    assert.equal(still().length, 1, how);
+    assert.match(still()[0], says, how);
   }
 });
 

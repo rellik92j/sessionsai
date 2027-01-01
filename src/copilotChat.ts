@@ -493,6 +493,10 @@ const terminalModeNote = (mode: string | undefined): string =>
 /** The same once Assisted has been used here, which the session's log keeps: the terminal's own mode is not put back. */
 const terminalModeLost = (mode: string | undefined): string =>
   `${inTerminal(mode)} Using Assisted here changes that: once you pick another mode or end this chat, the session asks about everything there too, until you change it with /permissions.`;
+/** The session's log still says Assisted, and no process is there to change it. `next`: the message that puts it back, if one does. */
+const leftAssistedText = (next?: string): string =>
+  'Copilot CLI ended before it could take this session out of Assisted, so the session still runs with Assisted permissions in the terminal. ' +
+  (next ? `${next} changes that. You can also type /permissions manual there.` : 'To change that, type /permissions manual there.');
 const ASSISTED_REFUSED =
   "Copilot CLI didn't turn on Assisted permissions for this session. Your organization's policy may not allow them. This chat is in Ask me instead.";
 const ASSISTED_TOO_OLD = 'Assisted needs Copilot CLI 1.0.129 or later. This chat is in Ask me instead.';
@@ -1057,10 +1061,11 @@ export interface CopilotChatOptions {
   /** Whether a process has the id now, for tests. */
   isRunning?: (pid: number) => boolean;
   /**
-   * The chat has ended, and a command it had running may go on (leftRunningText): it did not end in time, or its process id
-   * may be another program's by now, which is not ended.
+   * The chat has ended and left something, which `text` says: a command it had running may go on (leftRunningText), as it
+   * did not end in time, or its process id may be another program's by now, which is not ended; or the session is still in
+   * Assisted for the terminal (stillAssisted).
    */
-  onLeftRunning?: (text: string) => void;
+  onLeft?: (text: string) => void;
   /**
    * Run every turn through one long-lived runtime process (SA-395), falling back to a process per message when its
    * protocol version is not one tested here (TESTED_PROTOCOL_VERSIONS) or it does not start. Off: a process per message.
@@ -1319,6 +1324,8 @@ export class CopilotChat implements SessionChat {
    * runtime that exited, as the session comes back in Assisted then.
    */
   private wroteAssisted = false;
+  /** The tab has said so since the last message, with no process there to change it (stillAssisted). */
+  private stillAssistedNoted = false;
   /** The change to or from Assisted under way, and the ones after it (syncAssisted). */
   private syncing: Promise<void> = Promise.resolve();
   /** The tab has said that the session's mode in the terminal is not the one here (followModeButton). */
@@ -1469,6 +1476,8 @@ export class CopilotChat implements SessionChat {
       return;
     }
     this.live.addUser(text, this.busy || this.queue.length > 0);
+    // What was said goes with it, and would be true again if this message doesn't put the session back.
+    this.stillAssistedNoted = false;
     this.queue.push(text);
     this.opts.onChange();
     this.pump();
@@ -1640,6 +1649,7 @@ export class CopilotChat implements SessionChat {
       this.proc = undefined;
       this.opts.log('Stopping: the runtime was still starting; killing it.');
       this.killRuntime(proc);
+      this.noteStillAssisted();
     } else if (this.proc && this.busy) {
       this.abortRuntimeTurn();
     } else {
@@ -1696,6 +1706,7 @@ export class CopilotChat implements SessionChat {
       if (!this.busy || this.rtSent) {
         void this.syncAssisted();
       }
+      this.noteStillAssisted();
     }
     this.opts.onChange();
   }
@@ -1747,6 +1758,7 @@ export class CopilotChat implements SessionChat {
         // A turn that still runs needs no more reviews: nobody is left for the judge to spare a question.
         void this.syncAssisted();
       }
+      this.noteStillAssisted();
       this.opts.onChange();
     }
     return this.finished();
@@ -2147,6 +2159,7 @@ export class CopilotChat implements SessionChat {
     this.queue = [];
     this.live.dropUnsent();
     this.live.notice(text, 'error');
+    this.noteStillAssisted();
     if (unsent.length) {
       this.opts.onUnsent(unsent);
     }
@@ -2454,6 +2467,7 @@ export class CopilotChat implements SessionChat {
     const text = `${reason}, so each message runs in a Copilot CLI process of its own.${asking}`;
     this.opts.log(`${text}${tail}`);
     this.live.notice(text, 'info');
+    this.noteStillAssisted();
     this.opts.onChange();
     this.pump();
   }
@@ -2721,10 +2735,17 @@ export class CopilotChat implements SessionChat {
    */
   private async enterAssisted(proc: RuntimeProc, session: NonNullable<CopilotChat['rtSession']>): Promise<void> {
     await this.skipFolderReads(proc, session.id);
+    if (this.rtSession !== session) {
+      return;
+    }
+    // Before the answer: a process that goes without one may have written it, and what is said then looks at this.
+    const wrote = this.wroteAssisted;
+    this.wroteAssisted ||= session.ownMode !== ASSISTED_MODE;
     const reply = await this.modeRequest(proc, session.id, 'setMode', { mode: ASSISTED_MODE });
     if (reply?.success !== false) {
       session.assisted = true;
-      this.wroteAssisted ||= session.ownMode !== ASSISTED_MODE;
+    } else {
+      this.wroteAssisted = wrote;
     }
     const now = reply?.success === true ? await this.modeNow(proc, session.id) : undefined;
     this.opts.log(`Permission mode: Assisted ${now === ASSISTED_MODE ? 'is on' : 'was not turned on'}.`);
@@ -2757,6 +2778,47 @@ export class CopilotChat implements SessionChat {
         this.wroteAssisted = false;
         session.ownMode = ASKING_MODE;
       }
+    }
+  }
+
+  /**
+   * This chat left the session in Assisted for the terminal: its process went before `manual` was back in the log. The tab
+   * has not said so yet. No process is started only to put it back; the next message does (followModeButton). A new
+   * session that never took a message has nothing to resume.
+   */
+  private get leftInAssisted(): boolean {
+    return this.wroteAssisted && !this.proc && this.sessionId !== undefined && !this.stillAssistedNoted;
+  }
+
+  /** What to say of that, once until the next message, when another mode is picked or the chat has ended. */
+  private stillAssisted(): string | undefined {
+    if (!this.leftInAssisted || (this.mode === 'assisted' && !this.disposed)) {
+      return undefined;
+    }
+    this.stillAssistedNoted = true;
+    return leftAssistedText(!this.disposed && this.useRuntime ? 'Your next message here' : undefined);
+  }
+
+  /**
+   * What to say of that as the session goes on in a terminal, where the tab's own notice covers the chat's. The chat is
+   * not ended for it: only this chat knows that the session's Assisted is not the terminal's own (wroteAssisted), so that
+   * a message sent after coming back takes it out.
+   */
+  stillAssistedInTerminal(): string | undefined {
+    if (!this.leftInAssisted) {
+      return undefined;
+    }
+    this.stillAssistedNoted = true;
+    return leftAssistedText(this.useRuntime ? 'A message sent in the chat with another mode picked' : undefined);
+  }
+
+  private noteStillAssisted(): void {
+    const text = this.stillAssisted();
+    if (text && this.disposed) {
+      this.opts.onLeft?.(text);
+    } else if (text) {
+      this.live.notice(text, 'info');
+      this.opts.onChange();
     }
   }
 
@@ -3717,9 +3779,12 @@ export class CopilotChat implements SessionChat {
     }
     // Stop says itself that the others end.
     const told = leftRunningText(stopped ? left.filter((t) => t.detached) : left);
-    if (told && this.disposed) {
-      // What the tab still shows of an ended chat goes with it.
-      this.opts.onLeftRunning?.(told);
+    if (this.disposed) {
+      // What the tab still shows of an ended chat goes with it. Told in one go, as the tab has room for one notice.
+      const says = [told, this.stillAssisted()].filter(Boolean).join(' ');
+      if (says) {
+        this.opts.onLeft?.(says);
+      }
     } else if (told) {
       this.live.notice(told, 'info');
     }
@@ -3737,6 +3802,10 @@ export class CopilotChat implements SessionChat {
     } else {
       this.opts.onChange();
       this.pump();
+    }
+    if (!this.disposed) {
+      // Another mode was picked, and it went before it was out of Assisted. A message that waited has started the next one.
+      this.noteStillAssisted();
     }
     if (this.maybeSent.length) {
       // Not taken before it exited, so never.
