@@ -192,6 +192,9 @@ report's replay as above but starting "Another Claude session sent a message:\n<
 `result` with the next `result_index`. A task notification can start such a turn too, with no replay at all. In one
 run an `init` and a `result` with nothing between them followed.
 
+**A background agent can wait for the user when the turn is over.** Its permission request, or a fork's question, stays
+open however many turns end meanwhile, and the agent hangs until it is answered (section 6, "A subagent's request").
+
 **What the chat does with this.**
 
 - A replay with `isSynthetic`, or an `origin` whose kind is not `human`, is none of the chat's messages
@@ -818,6 +821,58 @@ Replying with them is section 6a. Replying with an edited `updatedInput` is sect
 
 **So the permission-card task can go ahead.**
 
+### A subagent's request (SA-892)
+
+Tested on 2026-12-31 with Claude Code `2.1.358` on Windows, against a stand-in for the API, so with no model. The script is
+[`scripts/check-chat-agent-cards.mjs`](../../scripts/check-chat-agent-cards.mjs), which runs the chat's own code. Not
+checked: macOS and Linux, Remote Control, and agents started by a workflow or a team.
+
+A subagent's request has an `agent_id`: its `task_id` in `task_started`. The main session's has none. A foreground
+subagent's request has it too, and otherwise looks the same as a background one's.
+
+```json
+{"type":"control_request","request_id":"<request-id>","request":{"subtype":"can_use_tool","tool_name":"Write","display_name":"Write","input":{"file_path":"…","content":"…"},"description":"notes.txt","permission_suggestions":[{"type":"setMode","mode":"acceptEdits","destination":"session"}],"tool_use_id":"toolu_…","agent_id":"<task_id>"}}
+```
+
+**It can outlive the turn.** What becomes of a waiting request:
+
+| Case | What came |
+|---|---|
+| Background subagent or fork, answered after the main turn's `result` | The answer arrives and the agent goes on |
+| The same, with another turn run in between, after a turn that failed, or after `/clear` | The same |
+| `interrupt`, with a turn running or not | Withdrawn, and the agent is stopped |
+| `stop_task` on the agent, or on the parent of the one that asks | Withdrawn, and the agent is stopped |
+| The model stops the agent (TaskStop) | Withdrawn, and the agent is stopped |
+| Foreground subagent, or the main session, interrupted | Withdrawn before the `result` |
+| Stdin closes with the request open | Not withdrawn: the call fails with "Tool permission stream closed before response received". Later calls fail without asking |
+| An answer sent after a withdrawal | Ignored |
+
+- **Withdrawn** is `{"type":"control_cancel_request","request_id":"…"}`. The agent's own `task_notification` with
+  `status: "stopped"` follows at once, also for the child of a stopped parent.
+- **A parent's end says nothing about its child.** A background agent can end while a background agent it started still
+  waits for an answer.
+- **An agent's end doesn't always mean that nothing waits under its id.** An agent sent a message once it has ended runs
+  again with the same `task_id` (section 3, "Resumed by the main session's SendMessage"). In real logs its earlier run's
+  notice at times came after that, when the new run may already be asking. Here it always came first, so the script gives
+  it to the chat a second time. `task_started` and `task_notification` both have a `run_id`, a new one for each run. The
+  request has none. `tool_use_id` doesn't tell the runs apart: a run started by a queued message has the launch's.
+- **Older versions.** 2.1.200 sends `agent_id` and the withdrawals too. 2.1.89 never asks for a background subagent: it
+  refuses the call itself.
+
+**What the chat does with this.**
+
+- A `result` closes only the open cards with no `agent_id` (`LiveChat.result` in `src/claudeChat.ts`). A subagent's stays,
+  a log read leaves it, and a message can be sent meanwhile. Before, every card closed there, and the agent hung.
+- A subagent's card closes on the withdrawal. The `task_notification` of the run that asks, whatever its status, closes
+  it too, in case no withdrawal comes. That run is the agent's last `task_started` when the request came. With neither, or
+  with a `run_id` missing or another run's, it stays open: a stale card costs a click, and a card closed too early leaves
+  an agent waiting for good.
+- Cards are answered in order, so a subagent's that is left open holds up those after it.
+- Before a restart of Claude Code (another permission mode, say) an open card is denied while stdin is still open.
+  With Remote Control on, stdin stays open for up to a second more (section 10), and the denied agent did ask again in
+  that time. Such a request is denied at once, with no card.
+- A withdrawn card says "What asked for it was stopped first.", unless Remote Control is on (section 10).
+
 ## 6a. Allowing with `updatedPermissions`
 
 Finding for SA-37, tested on 2026-11-27 against the same `2.1.332` with the same driver (`--permissions allow
@@ -1323,8 +1378,9 @@ These need the remote side, which means opening the link, and that was out of sc
   `control_cancel_request` for it. That reads as: a `can_use_tool` prompt goes to both the extension's card and the
   remote surface, the first answer wins, and the other side is told to drop its copy. If the remote side answers
   first, the extension most likely receives a `control_cancel_request` (`{"type":"control_cancel_request",
-  "request_id":"…"}`) on stdout for the card it is showing. `src/claudeChat.ts` does not handle that type today, so a
-  build must close the card on it, and must not answer a request that was cancelled.
+  "request_id":"…"}`) on stdout for the card it is showing. The chat closes the card on it and never answers it. The same
+  event comes when what asked was stopped (section 6). So with Remote Control on, the card says that it was answered
+  there, unless its subagent's `stopped` notification comes within 2 s.
 - **The first-use confirmation.** The code has a path that refuses with "Remote Control asks for a one-time
   confirmation before it's first enabled, and this session can't show it. Run /remote-control from an interactive
   Claude Code session." It did not trigger here, likely because this account had already used Remote Control. A build
@@ -1945,6 +2001,8 @@ single choice and one multi-select, and then quote the tool result.
 ```
 
 It came the same way with `--permission-mode` `default`, `auto` and `plan`: no mode answers it on the user's behalf.
+A fork (`subagent_type: "fork"`) can ask too. Its request has the fork's `agent_id` and, with the fork in the background,
+stays open when the turn ends, as any subagent's request does (section 6).
 The `assistant` tool_use block's input also has a `caller` key (`{"type":"direct"}`), which the request leaves out.
 
 **What each answer did:**

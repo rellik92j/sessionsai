@@ -16,6 +16,8 @@ export const PLAN_DENY_MESSAGE = 'The user did not approve the plan yet. Stay in
 export const STOP_DENY_MESSAGE = 'Not approved: the user stopped the turn before answering. They can approve it in a later turn.';
 /** A card still open (or a request arriving) after the chat was ended: the tab closed, End chat, or the window closing. */
 export const ENDED_DENY_MESSAGE = 'Not approved: the chat was closed before the user answered. They can approve it in a later turn.';
+/** A subagent's card still open when the chat restarts Claude Code (a new permission mode, say): its agent ends with it. */
+export const RESTART_DENY_MESSAGE = 'Not approved: Claude Code was restarted before the user answered. They can approve it in a later turn.';
 /** Skip on a question card (AskUserQuestion): Claude carries on without the answers. */
 export const ASK_SKIP_MESSAGE = 'The user chose not to answer these questions. Carry on without the answers, or ask again in plain text if you need them.';
 /**
@@ -44,7 +46,7 @@ export function denyNoteMessage(note: string, plan: boolean): string {
   return (plan ? PLAN_DENY_NOTE_PREFIX : USER_DENY_NOTE_PREFIX) + note;
 }
 
-const OWN_DENY_MESSAGES = new Set([DENY_MESSAGE, USER_DENY_MESSAGE, PLAN_DENY_MESSAGE, STOP_DENY_MESSAGE, ENDED_DENY_MESSAGE, ASK_SKIP_MESSAGE, KEPT_MESSAGE]);
+const OWN_DENY_MESSAGES = new Set([DENY_MESSAGE, USER_DENY_MESSAGE, PLAN_DENY_MESSAGE, STOP_DENY_MESSAGE, ENDED_DENY_MESSAGE, RESTART_DENY_MESSAGE, ASK_SKIP_MESSAGE, KEPT_MESSAGE]);
 
 /** Whether a tool result's text is one of the chat's own deny messages, with or without the user's note. */
 export const ownDenyMessage = (text: string): boolean =>
