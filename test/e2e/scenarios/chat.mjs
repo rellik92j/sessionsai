@@ -6712,6 +6712,51 @@ const SCENARIOS = [
     },
   },
   {
+    // SA-892: a background subagent's card stays when the turn ends, and while another message is answered.
+    name: 'background-agent-card-outlives-turn',
+    prompt: 'E2E a background agent asks and the turn ends',
+    async run(ctx) {
+      const allow = `${WAITING_CARD} button[data-perm="allow"]`;
+      await chatHere(await openTranscript(ctx));
+      await send(await transcript(ctx), 'Start a background agent that asks.');
+      const { agentId } = await waitEvent(ctx.s, ctx.id, 'agent-asked');
+      await waitFor('the turn to end', () => turnEnds(ctx) === 1, 20_000);
+      await waitInTranscript(ctx, allow, "the subagent's card");
+      await waitFor('the bar to wait for the answer, with no turn', async () => /^Waiting for your answer/.test(await chatState(ctx)), 5_000);
+      await waitFor('Stop to go with the turn', async () => !(await (await transcript(ctx)).isVisible('#chat-stop')), 5_000);
+      await sendChecked(ctx, 'Meanwhile, quick reply.');
+      await waitFor('the message to be answered', () => turnEnds(ctx) === 2, 30_000);
+      await waitFor('the message in the logged conversation', () => logged(ctx, 'Meanwhile, quick reply.'), 15_000);
+      assert(await (await transcript(ctx)).$(allow), 'the card went with the turn');
+      assert(!events(ctx.s, ctx.id).some((e) => e.event === 'agent-answered'), 'the subagent was answered by itself');
+      await click(ctx, allow);
+      const answer = await waitEvent(ctx.s, ctx.id, 'agent-answered', undefined, 10_000);
+      assert(answer.behavior === 'allow' && answer.agentId === agentId, `the subagent got ${JSON.stringify(answer)}`);
+      await waitEvent(ctx.s, ctx.id, 'handback-turn-start', undefined, 10_000);
+      await waitFor('its report to be answered', () => turnEnds(ctx) === 3, 20_000);
+      await waitFor('the chat to be ready, with no card', async () => /^Ready/.test(await chatState(ctx)) && !(await (await transcript(ctx)).$('#chat-live .chat-permission')), 15_000);
+    },
+  },
+  {
+    // SA-892: the same for a fork's question card, which is answered once the turn is over.
+    name: 'background-fork-question-outlives-turn',
+    prompt: 'E2E a background fork asks and the turn ends',
+    async run(ctx) {
+      await chatHere(await openTranscript(ctx));
+      await send(await transcript(ctx), 'Start a background fork that asks.');
+      await waitEvent(ctx.s, ctx.id, 'agent-asked');
+      await waitFor('the turn to end', () => turnEnds(ctx) === 1, 20_000);
+      await waitInTranscript(ctx, `${ASK_CARD} [data-ask="submit"]`, "the fork's question card");
+      await waitFor('the bar to wait for the answer, with no turn', async () => /^Waiting for your answer/.test(await chatState(ctx)), 5_000);
+      await click(ctx, `${ASK_CARD} .ask-q[data-q="0"] input[data-ask-option][value="1"]`);
+      await click(ctx, `${ASK_CARD} [data-ask="submit"]`);
+      const answer = await waitEvent(ctx.s, ctx.id, 'agent-answered', undefined, 10_000);
+      assert(answer.behavior === 'allow' && answer.answers?.['Which colour should the label be?'] === 'Blue', `the fork got ${JSON.stringify(answer)}`);
+      await waitFor('its report to be answered', () => turnEnds(ctx) === 2, 20_000);
+      await waitFor('the chat to be ready', async () => /^Ready/.test(await chatState(ctx)), 15_000);
+    },
+  },
+  {
     // SA-279: a running background subagent is sent a message from its own run's view. The main session passes it on
     // with SendMessage, and the subagent's reply shows in that view.
     name: 'subagent-message-send',
