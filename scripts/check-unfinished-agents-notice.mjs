@@ -8,7 +8,7 @@
 //   node scripts/check-unfinished-agents-notice.mjs --dir <scratch-dir> [--claude <program>] [--raw] [case]...
 //
 // Cases: one, several, ended, mid-turn, still-open, fork, fork-still-open, shell, shells, agents-and-shells, stopped,
-// foreground, replied, turn-limit, failed, max-tokens, waiting, waiting-cut-off, message. All of them when none is named.
+// foreground, replied, turn-limit, foreground-turn-limit, failed, max-tokens, waiting, woken, waiting-cut-off, message. All of them when none is named.
 // `--raw` prints each notice's ids, status and summary. The exit code is 1 when a case doesn't do what it should.
 //
 // No model is called. Claude Code talks to a small server (stand-in-claude-api.mjs, a made-up key) and keeps its logs
@@ -26,6 +26,7 @@ const { ClaudeChat } = require('../out/claudeChat.js');
 const { parseTranscript } = require('../out/sessionParser.js');
 const { readRunningTasks } = require('../out/liveSessions.js');
 const { readSubagentRuns } = require('../out/sessionStore.js');
+const { parseTranscriptAndTasks } = require('../out/transcripts.js');
 
 const argv = process.argv.slice(2);
 const option = (name) => {
@@ -120,8 +121,8 @@ async function cards(id) {
   const file = path.join(projects, readdirSync(projects, { recursive: true }).find((f) => path.basename(f) === `${id}.jsonl`));
   const text = readFileSync(file, 'utf8');
   const tasks = await readRunningTasks(text, file, id);
-  return parseTranscript(text, { sessionId: id, subagents: await readSubagentRuns(file, id) })
-    .filter((e) => e.role === 'subagent' && !e.subagent.handback)
+  return parseTranscriptAndTasks({ id, filePath: file, source: 'claude' }, text, await readSubagentRuns(file, id))
+    .entries.filter((e) => e.role === 'subagent' && !e.subagent.handback)
     .map(({ parts, subagent: s }) => {
       const task = tasks.find((t) => t.id === s.agentId);
       return [parts[0]?.text ?? (s.stopped ? '(stopped)' : s.unfinished ? '(unfinished)' : '(none)'), task ? (task.waiting ? 'waiting' : 'listed') : 'not listed'].join(', ');
@@ -143,6 +144,14 @@ const shell = { name: 'Bash', input: { command: 'node -e "setTimeout(() => {}, 6
 /** A command that Claude Code waits for, and an agent that says something and then runs it. */
 const waits = { name: 'Bash', input: { command: 'node -e "setTimeout(() => {}, 60000)"', description: 'Wait' } };
 const WORKS = [{ text: 'I will start by waiting.', tools: [waits] }, { text: 'never said' }];
+/** The call of an agent that wants four turns and may have two. */
+const twoTurns = () => {
+  mkdirSync(path.join(cwd, '.claude', 'agents'), { recursive: true });
+  writeFileSync(path.join(cwd, '.claude', 'agents', 'brief.md'), '---\nname: brief\ndescription: Brief\nmaxTurns: 2\n---\nBe brief.\n');
+  const call = agent(NAMES[0], ...['First.', 'Second.', 'Third.', 'Fourth.'].map((text) => ({ text, tools: [{ name: 'Bash', input: { command: `echo ${text.length}` } }] })));
+  call.input.subagent_type = 'brief';
+  return call;
+};
 const NAMES = ['Review the diff', 'Check <a> & "b"', 'Draft the notes'];
 
 /** A session whose agents still run once its turn is over. */
@@ -151,12 +160,13 @@ async function launched(...names) {
   await r.say(start(...names));
   return r;
 }
-/** The log of the agent of `r`, '' when it has none yet. */
-const agentLog = (r) => {
+/** The log of the agent of `r`, '' when it has none yet, or its meta file. */
+const agentFile = (r, ending) => {
   const projects = path.join(ROOT, 'config', 'projects');
-  const file = r.sessionId && readdirSync(projects, { recursive: true }).find((f) => f.includes(r.sessionId) && /agent-[^\\/]*\.jsonl$/.test(f));
+  const file = r.sessionId && readdirSync(projects, { recursive: true }).find((f) => f.includes(r.sessionId) && /agent-[^\\/]*$/.test(f) && f.endsWith(ending));
   return file ? readFileSync(path.join(projects, file), 'utf8') : '';
 };
+const agentLog = (r) => agentFile(r, '.jsonl');
 /** Waits until an agent of `r` has a log of its own. Without one a resume's notice says `failed`, as a fork's does. */
 const agentRuns = (r) =>
   until('the agent to run', () => r.sessionId && readdirSync(path.join(ROOT, 'config', 'projects'), { recursive: true }).some((f) => f.includes(r.sessionId) && /agent-[^\\/]*\.jsonl$/.test(f)));
@@ -284,16 +294,21 @@ const cases = {
     await noticed(first, 'finished');
     await card('when it ended by itself', first.sessionId, 'All is well., not listed');
   },
-  /** It ends with a tool's result. Its meta file says that it finished, and Claude gets its last words. */
+  /**
+   * It ends with a tool's result, and Claude gets its last words. Its meta file says that it finished, or with an older
+   * Claude Code (2.1.296) only the session's log does.
+   */
   async 'turn-limit'() {
-    mkdirSync(path.join(cwd, '.claude', 'agents'), { recursive: true });
-    writeFileSync(path.join(cwd, '.claude', 'agents', 'brief.md'), '---\nname: brief\ndescription: Brief\nmaxTurns: 2\n---\nBe brief.\n');
     const first = new Run();
-    const echo = (text) => ({ text, tools: [{ name: 'Bash', input: { command: `echo ${text.length}` } }] });
-    const call = agent(NAMES[0], echo('First.'), echo('Second.'), echo('Third.'), echo('Fourth.'));
-    call.input.subagent_type = 'brief';
-    await first.say(doing({ tools: [call] }, { text: 'started' }));
+    await first.say(doing({ tools: [twoTurns()] }, { text: 'started' }));
     await noticed(first, '');
+    await card('at its turn limit', first.sessionId, 'Second., not listed');
+  },
+  async 'foreground-turn-limit'() {
+    const first = new Run(undefined, [], { CLAUDE_CODE_FORK_SUBAGENT: undefined });
+    const call = twoTurns();
+    call.input.run_in_background = false;
+    await first.say(doing({ tools: [call] }, { text: 'done' }));
     await card('at its turn limit', first.sessionId, 'Second., not listed');
   },
   async failed() {
@@ -326,6 +341,20 @@ const cases = {
     check('the card of one that waits is listed as waiting', (await cards(first.sessionId))[0].endsWith(', waiting'), (await cards(first.sessionId))[0]);
     await noticed(first, 'finished');
     await card('when its work ended and it replied', first.sessionId, 'ok, not listed');
+  },
+  /** Its own background work has ended, and it is cut off before the first word of its reply is logged. */
+  async woken() {
+    const first = new Run();
+    const brief = { ...shell, input: { ...shell.input, command: 'node -e "setTimeout(() => {}, 6000)"' } };
+    const reply = { text: 'It took a while to say that all is well with it.', slow: 3000 };
+    await first.say(doing({ tools: [agent(NAMES[0], { tools: [brief] }, { text: 'I wait for it.' }, reply)] }, { text: 'started' }));
+    await noticed(first, 'is waiting on its own background work');
+    await until('the agent to be woken', () => /"origin":\{"kind":"task-notification"/.test(agentLog(first)));
+    await sleep(1000);
+    if (raw) console.log(`      ${agentFile(first, '.meta.json')}`);
+    await card('once it was woken', first.sessionId, '(unfinished), waiting');
+    await first.kill();
+    await card('once it was cut off', first.sessionId, '(unfinished), waiting');
   },
   async 'waiting-cut-off'() {
     const first = new Run();

@@ -503,6 +503,17 @@ log" is the last notice about a background run there.
   wakes it, with a user record whose `origin` is `{"kind":"task-notification"}`. An earlier reply is still one when the run
   is cut off after that. What it said before it was woken is not: it only waited. The next start's notice does not name an
   agent that waits.
+- **Just after it was woken** an agent's log has that record and nothing else new, until the first block of its answer is
+  complete. Its own log alone then still looks ended (`woken` in `src/subagentProgress.ts`), and `finished` is gone from its
+  meta file. `settleWaiting` no longer lists it, so the page keeps it apart (`wokenTasks`) and its card says that it works,
+  or didn't finish. This takes the `toolUseResult` of the call that started the background work. Logs of `-p` and the
+  desktop app mostly lack it in an agent's own log: there the card goes on saying that the agent waits until its first
+  record after the wake-up. That corrects itself, and a cut-off one says that it didn't finish either way.
+- **Older versions don't write `finished`.** Checked with 2.1.296: at its turn limit, a run's own files look like those of
+  one that was cut off after a tool. Only the session's log tells: a `completed` notice ("stopped at its 2-turn limit
+  (partial result; …)"), or the result of the call that waited for it (`TaskTracker.completed`). Its last words are then
+  its reply. Not if the run was sent a message or resumed since, nor if it did anything after the notice: 2.1.296 says
+  `finished` of an agent that waits too, and has no other notice for that.
 
 Whether a run without a reply works, waits or was cut off is not in its log. The card says so from the session's log and
 from the processes that hold the session (`launchState` in `src/transcriptPanel.ts`): a run that the session's log has no

@@ -595,6 +595,12 @@ export interface SubagentRun {
   failed?: true;
   /** It has no reply yet and nothing says that it ended: it still works, or was cut off. */
   unfinished?: true;
+  /**
+   * The last thing an `unfinished` run wrote: its reply after all when the session's log says that it ended, and not
+   * before it was last active.
+   */
+  lastText?: string;
+  activeAt?: string;
   /** The log file it was read from (set by readSubagentRuns). */
   file?: string;
   /**
@@ -1658,6 +1664,8 @@ export interface SubagentLog {
   ended?: EndedTurn;
   /** When it handed back or, before that, wrote its last text. */
   timestamp?: string;
+  /** When it last did anything, or was last woken by background work of its own. */
+  activeAt?: string;
   /** The log's last word is Claude Code's stop row: nothing the run wrote came after it. */
   stoppedRow: boolean;
   requests: LoggedRequest[];
@@ -1871,6 +1879,7 @@ export function readSubagentLog(bytes: Buffer): SubagentLog {
   };
   const reply = (r: any) => {
     usage.add(r, true);
+    log.activeAt = str(r.timestamp) ?? log.activeAt;
     if (!Array.isArray(r.message?.content)) {
       return;
     }
@@ -1905,6 +1914,7 @@ export function readSubagentLog(bytes: Buffer): SubagentLog {
   const user = (r: any) => {
     const content = r.message?.content;
     if (r.origin?.kind === 'task-notification') {
+      log.activeAt = str(r.timestamp) ?? log.activeAt;
       ends.resumed();
     }
     if (waiting.size && Array.isArray(content)) {
@@ -2014,7 +2024,9 @@ export function parseSubagentMeta(text: string): SubagentMeta {
  * One subagent's run, from its log and its meta file, if it has one: the prompt it was given and the reply it sent back.
  * The reply is its SubagentHandback message, or else the text of its last message that ended a turn, or its last words
  * when its meta file says it finished without one (it reached its turn limit). A run that was stopped has none, nor has
- * one that is still at work or was cut off: that one is `unfinished`. A new object each time.
+ * one that is still at work or was cut off: that one is `unfinished`. Older Claude Code versions (seen up to
+ * 2.1.296) don't write that a run finished, so one that reached its turn limit is `unfinished` here too, until
+ * parseTranscript asks the session's log. A new object each time.
  */
 export function subagentRun(log: SubagentLog, meta?: SubagentMeta): SubagentRun {
   const run: SubagentRun = { ...meta?.run };
@@ -2039,6 +2051,10 @@ export function subagentRun(log: SubagentLog, meta?: SubagentMeta): SubagentRun 
     }
   } else if (!run.stopped && !meta?.finished && (log.prompt || log.lastText)) {
     run.unfinished = true;
+    if (log.lastText) {
+      run.lastText = log.lastText;
+      run.activeAt = log.activeAt;
+    }
   }
   return run;
 }
@@ -2107,6 +2123,11 @@ export interface TranscriptOptions {
    * the log (what still runs in the background) gets it from the same parse rather than a second one.
    */
   onRecord?: (record: any) => void;
+  /**
+   * When the log last said of an agent that it ended by itself (TaskTracker.completed), asked once `onRecord` has had
+   * every record. Such a run's last words are its reply when its own log and meta file don't say that it ended.
+   */
+  completed?: () => ReadonlyMap<string, number | undefined>;
   /**
    * The uuid of a record: only what comes before it is shown, as in a fork that starts there. Rewinds are still judged
    * from the whole log, and `onRecord` gets all of it.
@@ -2530,6 +2551,8 @@ function buildTranscript(text: string, options: TranscriptOptions, index?: Rewin
   };
   /** Background launches by agentId, so each hand-back can be labelled with the agent that sent it. */
   const launches = new Map<string, { entry?: TranscriptEntry; run?: SubagentRun; call?: ToolUsePart }>();
+  /** The runs whose call waited for them and has its result, with their entries. */
+  const waitedFor: { entry: TranscriptEntry; run: SubagentRun }[] = [];
   /** Agents whose hand-back reached the main session, and the deliveries already shown. */
   const handedBack = new Set<string>();
   const shownHandbacks = new HandbackDeliveries();
@@ -3047,6 +3070,9 @@ function buildTranscript(text: string, options: TranscriptOptions, index?: Rewin
             entry.parts = [];
           }
           answered.push(entry);
+          if (run && !background) {
+            waitedFor.push({ entry, run });
+          }
         }
         if (background) {
           // Kept even when the run's log is missing, so its hand-back can still be labelled from the call.
@@ -3146,12 +3172,27 @@ function buildTranscript(text: string, options: TranscriptOptions, index?: Rewin
       entries.splice(at, 0, subagentEntry(run, toolUses.get(id)));
     }
   }
+  // A run that the session's log says ended, though its own log and meta file don't (see subagentRun): its last words.
+  const completed = options.completed?.();
+  const settled = (run: SubagentRun): SubagentRun => {
+    if (!run.unfinished || !run.lastText || !run.agentId || !completed?.has(run.agentId)) {
+      return run;
+    }
+    const [active, at] = [parseTime(run.activeAt), completed.get(run.agentId)];
+    return active === undefined || at === undefined || active <= at ? { ...run, reply: run.lastText } : run;
+  };
+  for (const { entry, run } of waitedFor) {
+    if (!entry.subagent!.stopped) {
+      entry.parts = replyParts(settled(run));
+    }
+  }
   // A background run whose reply never reached this session (it ended first): show the reply from its log at the launch,
   // or that it has none. Not in a fork that starts before the reply came (`until`).
-  for (const [agentId, { entry, run }] of launches) {
-    if (ended || !entry || !run || handedBack.has(agentId)) {
+  for (const [agentId, { entry, run: read }] of launches) {
+    if (ended || !entry || !read || handedBack.has(agentId)) {
       continue;
     }
+    const run = settled(read);
     if (run.reply) {
       entry.parts = replyParts(run);
       entry.timestamp = run.repliedAt ?? run.timestamp ?? entry.timestamp;

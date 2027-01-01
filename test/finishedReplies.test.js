@@ -9,7 +9,8 @@ const path = require('node:path');
 const { parseSession, parseSubagentRun, parseTranscript } = require('../out/sessionParser');
 const { readSubagentRuns } = require('../out/sessionStore');
 const { subagentProgress } = require('../out/subagentProgress');
-const { LiveSessions } = require('../out/liveSessions');
+const { LiveSessions, trackTasks } = require('../out/liveSessions');
+const { parseTranscriptAndTasks } = require('../out/transcripts');
 const { activateWithSidebar, deactivateBundle, relocate, stopStandInsAndRemove, waitFor } = require('./helpers/activation');
 
 const ID = 'e8990000-1111-4222-8333-944455556666';
@@ -125,6 +126,84 @@ test('a run with its first words and no prompt still has its card, and an empty 
   assert.deepEqual([shown(noPrompt).subagent.agentId, shown(noPrompt).subagent.unfinished], [idOf('works'), true]);
   const empty = { ...parseSubagentRun('', meta), agentId: idOf('works') };
   assert.deepEqual([shown(empty).subagent.agentId, shown(empty).subagent.unfinished], [undefined, undefined]);
+});
+
+/** The meta file of `name` without `finished`: as Claude Code 2.1.296 writes it, and newer ones once the run goes on. */
+const unfinishedMeta = (name) => metaOf(name).replace(',"finished":true', '');
+const sends = (name, id, at) => [
+  { type: 'assistant', timestamp: at, message: { id: `m${id}`, role: 'assistant', content: [{ type: 'tool_use', id, name: 'SendMessage', input: { to: idOf(name), summary: 'Go on', message: 'Go on.' } }], stop_reason: 'tool_use' } },
+  { ...user([{ type: 'tool_result', tool_use_id: id, content: 'Resuming agent' }]), timestamp: at, toolUseResult: { success: true, message: 'Resuming agent', resumedAgentId: idOf(name) } },
+];
+const note = (name, toolUseId, at, summary, status = 'completed') => ({
+  type: 'queue-operation', operation: 'enqueue', timestamp: at,
+  content: `<task-notification>\n<task-id>${idOf(name)}</task-id>\n${toolUseId ? `<tool-use-id>${toolUseId}</tool-use-id>\n` : ''}${status ? `<status>${status}</status>\n` : ''}<summary>Agent "${AGENTS[name]}" ${summary}</summary>\n</task-notification>`,
+});
+const AT_LIMIT = 'stopped at its 2-turn limit (partial result; SendMessage to task-id to continue)';
+
+test("an older version's run at its turn limit: its last words are its reply once the session's log says that it ended", () => {
+  const first = 'I have the first half of the settings.';
+  const launch = recordsOf(fs.readFileSync(MAIN, 'utf8')).filter((r) => !/task-notification|agent-message/.test(JSON.stringify(r)));
+  const limit = { ...parseSubagentRun(jsonl(own('limit')), unfinishedMeta('limit')), agentId: idOf('limit') };
+  assert.deepEqual([limit.reply, limit.unfinished], [undefined, true], 'its own files do not say that it ended');
+  const shown = (run, ...records) => {
+    const e = launchesOf(parseTranscriptAndTasks({ id: ID, filePath: MAIN, source: 'claude' }, jsonl([...launch, ...records]), [run]).entries).limit;
+    return e.parts[0]?.text ?? (e.subagent.unfinished ? 'UNFINISHED' : 'NONE');
+  };
+  const ended = note('limit', 'toolu_L3', '2026-12-31T10:00:43.000Z', AT_LIMIT);
+  assert.equal(shown(limit), 'UNFINISHED');
+  assert.equal(shown(limit, ended), first);
+  assert.equal(shown(limit, { ...user(ended.content, { origin: { kind: 'task-notification' } }), timestamp: ended.timestamp }), first, 'in the turn that the notice starts');
+  assert.equal(shown(limit, note('limit', 'toolu_L3', ended.timestamp, 'is waiting on its own background work')), 'UNFINISHED');
+  assert.equal(shown(limit, note('limit', undefined, ended.timestamp, "didn't finish", 'stopped')), 'UNFINISHED');
+
+  // It goes on after that: what the log said of the run before says nothing of this one.
+  const again = { ...parseSubagentRun(jsonl([...own('limit'), user('Go on.', { isMeta: true, origin: { kind: 'coordinator' } }), said(text('Now the second half.'), 'tool_use', 'z'), said(tool, 'tool_use', 'z')]), unfinishedMeta('limit')), agentId: idOf('limit') };
+  const resumed = [ended, ...sends('limit', 'toolu_S1', '2026-12-31T10:20:00.000Z')];
+  assert.equal(shown(again, ...resumed), 'UNFINISHED', 'sent a message');
+  assert.equal(shown(again, ...resumed, { ...ended, timestamp: '2026-12-31T10:20:01.000Z' }), 'UNFINISHED', "the first run's notice, written late");
+  assert.equal(shown(again, ...resumed, note('limit', 'toolu_S1', '2026-12-31T10:25:00.000Z', AT_LIMIT)), 'Now the second half.');
+  // That version says `finished` of one that waits too, and nothing of its own work waking it.
+  const wakeUp = user('<task-notification>…</task-notification>', { isMeta: true, origin: { kind: 'task-notification' }, timestamp: '2026-12-31T10:10:00.000Z' });
+  const goesOn = (...records) => ({ ...parseSubagentRun(jsonl([...own('limit'), wakeUp, ...records.map((r) => ({ ...r, timestamp: '2026-12-31T10:10:05.000Z' }))]), unfinishedMeta('limit')), agentId: idOf('limit') });
+  const delivered = { ...user(ended.content, { origin: { kind: 'task-notification' } }), timestamp: '2026-12-31T10:30:00.000Z' };
+  for (const woken of [goesOn(), goesOn(said(text('Now the second half.'), 'tool_use', 'z'), said(tool, 'tool_use', 'z'))]) {
+    assert.equal(shown(woken, ended), 'UNFINISHED', 'woken after the notice');
+    assert.equal(shown(woken, ended, delivered), 'UNFINISHED', 'and the same notice delivered later');
+  }
+  assert.equal(shown(goesOn(said(text('Now the second half.'), 'tool_use', 'z'), said(tool, 'tool_use', 'z')), ended, note('limit', 'toolu_L3', '2026-12-31T10:10:10.000Z', AT_LIMIT)), 'Now the second half.');
+  assert.equal(shown(again, ended, note('limit', undefined, '2026-12-31T10:20:00.000Z', 'was resumed by the user', '')), 'UNFINISHED', 'resumed from a terminal');
+});
+
+test("an older version's foreground run at its turn limit: the call's result says that it ended, unless it was resumed since", () => {
+  const call = { type: 'assistant', uuid: 'a1', timestamp: '2026-12-31T10:00:03.000Z', message: { id: 'q', role: 'assistant', content: [{ type: 'tool_use', id: 'toolu_L3', name: 'Agent', input: { description: AGENTS.limit, prompt: 'List the settings, please.' } }], stop_reason: 'tool_use' } };
+  const answer = (content, more) => ({ ...user([{ type: 'tool_result', tool_use_id: 'toolu_L3', content, ...more }]), timestamp: '2026-12-31T10:00:43.000Z', toolUseResult: more ? 'Error' : { status: 'completed', agentId: idOf('limit'), content: [] } });
+  const limit = { ...parseSubagentRun(jsonl(own('limit')), unfinishedMeta('limit')), agentId: idOf('limit') };
+  const shown = (...records) => {
+    const entries = parseTranscriptAndTasks({ id: ID, filePath: MAIN, source: 'claude' }, jsonl([user('Go.', { uuid: 'u1' }), call, ...records]), [limit]).entries;
+    const cards = entries.filter((e) => e.subagent);
+    assert.equal(cards.length, 1);
+    return cards[0].parts.map((p) => p.text);
+  };
+  const first = ['I have the first half of the settings.'];
+  assert.deepEqual(shown(), [], 'no result: it works, or was cut off');
+  assert.deepEqual(shown(answer('It stopped at its limit.')), first);
+  assert.deepEqual(shown({ ...answer(`It stopped at its limit.\nagentId: ${idOf('limit')}`), toolUseResult: undefined }), first, 'the id in the text alone');
+  assert.deepEqual(shown(answer('No.', { is_error: true })), []);
+  assert.deepEqual(shown(answer('[Request interrupted by user for tool use]')), []);
+  const resumed = [answer('It stopped at its limit.'), ...sends('limit', 'toolu_S1', '2026-12-31T10:20:00.000Z')];
+  assert.deepEqual(shown(...resumed), []);
+  assert.deepEqual(shown(...resumed, note('limit', 'toolu_S1', '2026-12-31T10:25:00.000Z', AT_LIMIT)), first);
+});
+
+test('the log of a woken agent: woken until it writes again', () => {
+  const log = own('woken');
+  const at = log.findIndex((r) => r.origin?.kind === 'task-notification');
+  const state = (...records) => (({ finished, woken }) => [finished, !!woken])(subagentProgress(jsonl(records)));
+  assert.deepEqual(state(...log.slice(0, at)), [true, false]);
+  assert.deepEqual(state(...log.slice(0, at + 1)), [true, true]);
+  assert.deepEqual(state(...log.slice(0, at + 1), said({ type: 'thinking', thinking: 'Hm.' }, null)), [false, false]);
+  assert.deepEqual(state(...log.slice(0, at + 1), said(text('All is well.'), 'end_turn')), [true, false]);
+  assert.deepEqual([...trackTasks().completed()], []);
 });
 
 test('a foreground run that was cut off has no reply, and one that an agent started follows the same rule', () => {
@@ -406,5 +485,64 @@ test("agents that Chat here's own process runs: Running until it ends, and those
     cp.spawn = realSpawn;
     await deactivateBundle();
     await stopStandInsAndRemove(p.root, spawned);
+  }
+});
+
+/** What the log of an agent that waits for a build gets when that has ended: Claude Code wakes it. */
+const wakes = {
+  type: 'user', isMeta: true, isSidechain: true, sessionId: ID, agentId: idOf('waits'), timestamp: '2026-12-31T10:10:00.000Z', origin: { kind: 'task-notification', producer: 'session-task' },
+  message: { role: 'user', content: '[SYSTEM NOTIFICATION - NOT USER INPUT]\n\n<task-notification>\n<task-id>bshell5</task-id>\n<tool-use-id>toolu_4</tool-use-id>\n<status>completed</status>\n<summary>Background command "Build" completed (exit code 0)</summary>\n</task-notification>' },
+};
+const after = (name, content, reason) => ({ ...said(content, reason), isSidechain: true, sessionId: ID, agentId: idOf(name), timestamp: '2026-12-31T10:10:05.000Z' });
+/** Wakes `waits`, whose meta file then no longer says that it finished. */
+const wake = (dir) => {
+  fs.appendFileSync(logOf('waits', dir), jsonl([wakes]));
+  fs.writeFileSync(logOf('waits', dir).replace(/\.jsonl$/, '.meta.json'), unfinishedMeta('waits'));
+};
+/** The log of `woken`, up to its wake-up. */
+const justWoken = () => own('woken').slice(0, 5);
+
+test('an agent woken by its own background work: Running before its first tool call too, then its reply, or that it was cut off', async () => {
+  const p = await page({
+    registry: { [process.pid]: BEFORE },
+    before: ({ dir }) => {
+      wake(dir);
+      fs.writeFileSync(logOf('woken', dir), jsonl([...justWoken(), after('woken', { type: 'thinking', thinking: 'Hm.', signature: 'x' }, null)]));
+    },
+  });
+  try {
+    await waitFor(() => p.says('works') === 'running', 'the cards to say that they run');
+    assert.deepEqual(p.all(), { ...WORKING, waits: 'running' });
+    p.appendOwn('waits', after('waits', text('The build is fine.'), 'end_turn'));
+    await waitFor(() => p.says('waits') !== 'running', 'the card to stop saying that it runs');
+    assert.equal(p.says('waits'), 'background', "until the session's log has its end");
+    p.appendMain(notice('waits', 'finished'));
+    await waitFor(() => p.says('waits') === 'The build is fine.', 'its reply');
+    assert.equal(p.says('woken'), 'running');
+    p.unregister(process.pid);
+    await waitFor(() => p.says('woken') === 'cut-off', 'the card to say that it did not finish');
+    assert.deepEqual(p.all(), { ...CUT_OFF, waits: 'The build is fine.' });
+    assert.deepEqual(p.state.errors, []);
+  } finally {
+    await deactivateBundle();
+    await stopStandInsAndRemove(p.root);
+  }
+});
+
+test("a session opened after its process ended: an agent cut off just after it was woken didn't finish, and one that had replied keeps its reply", async () => {
+  const p = await page({
+    before: ({ dir }) => {
+      wake(dir);
+      fs.writeFileSync(logOf('woken', dir), jsonl([...justWoken(), after('woken', text('The checks are fine.'), 'end_turn')]));
+      // And an older version's run at its turn limit, which only the session's log says ended.
+      fs.writeFileSync(logOf('limit', dir).replace(/\.jsonl$/, '.meta.json'), unfinishedMeta('limit'));
+    },
+  });
+  try {
+    await waitFor(() => p.says('works') === 'cut-off', 'the cards to say that they did not finish');
+    assert.deepEqual(p.all(), { ...CUT_OFF, woken: 'The checks are fine.' });
+  } finally {
+    await deactivateBundle();
+    await stopStandInsAndRemove(p.root);
   }
 });

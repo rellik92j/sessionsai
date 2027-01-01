@@ -52,7 +52,7 @@ export function parseTranscriptAndTasks(
         }
         tracker.add(r);
       };
-      const entries = parseTranscript(text, { sessionId: session.id, subagents, onRecord, until });
+      const entries = parseTranscript(text, { sessionId: session.id, subagents, onRecord, completed: tracker.completed, until });
       // The agents a rewind ended (SA-439): their run's message box is off whatever their own log says.
       return { entries, tasks: tracker.tasks(), cutByRewind: tracker.cutByRewind(), pullRequests };
     }

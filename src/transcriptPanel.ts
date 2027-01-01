@@ -366,6 +366,11 @@ interface TranscriptTab {
   /** The background subagents and shells the log has no end for, as last read. */
   tasks?: RunningTask[];
   /**
+   * The subagents that the log says wait, but whose background work has ended by their own logs, so that `tasks` leaves
+   * them out (settleWaiting). Each was woken by that and works on its reply, has just replied, or was cut off.
+   */
+  wokenTasks?: RunningTask[];
+  /**
    * The agents a conversation rewind ended, by agent id, as the session's log was last read (SA-439): their runs'
    * message boxes are off whatever their own logs say. Undefined in a run's tab and before the log is read.
    */
@@ -517,7 +522,8 @@ export type RowProgress = SubagentProgress & { running: boolean; answered?: true
 
 /**
  * Where a Claude Code session's background run stands, for the card where it was started (SA-899): it works, it waits on
- * background work of its own, or the process that ran it is gone, so that it was cut off while it worked or waited.
+ * background work of its own, or the process that ran it is gone, so that it was cut off while it worked, or while it
+ * waited or before it replied after that (`cut-off-waiting`: what it had said is no reply).
  * `waiting-unknown`: it waited when its session's log last spoke of it, and the processes that run now are not known yet.
  * None when it ended, or when they are not known yet and it worked.
  */
@@ -1879,7 +1885,7 @@ export class TranscriptPanels {
         this.stopping.delete(`${key}#${a.agentId}`);
       }
       const stop = running && stopper ? (this.stopping.has(`${key}#${a.agentId}`) ? 'stopping' : 'can') : undefined;
-      const launch = a.background ? this.launchState(tab, a.agentId, p.finished, procs) : undefined;
+      const launch = a.background ? this.launchState(tab, a.agentId, p, procs) : undefined;
       out.set(a.agentId, { ...p, running, ...(launch ? { launch } : {}), ...(!a.background && !a.pending ? { answered: true as const } : {}), ...(stop ? { stop } : {}) });
       if (running && (p.step || p.latestTokens || stop)) {
         runProgress.set(a.agentId, { step: p.step, tokens: p.latestTokens || undefined, model: p.model, effort: p.effort, earlier: p.earlier, stop, name: stopName(a.type, a.description) });
@@ -1901,23 +1907,29 @@ export class TranscriptPanels {
   }
 
   /**
-   * Where a background run stands (LaunchState). `ended`: its own log ends with a reply, a hand-back or a stop. `procs`:
-   * the processes that may run it. It was cut off only if the session's log still has no end for it, or its log is an
-   * original's: the log that says how it ended can be read a moment before the one it ended in.
+   * Where a background run stands (LaunchState), with `own` what its own log says. `procs`: the processes that may run
+   * it. It was cut off only if the session's log still has no end for it, or its log is an original's: the log that says
+   * how it ended can be read a moment before the one it ended in.
    */
-  private launchState(tab: TranscriptTab, agentId: string, ended: boolean, procs: readonly LiveProcess[]): LaunchState | undefined {
-    const task = tab.tasks?.find((t) => t.kind === 'agent' && t.id === agentId);
+  private launchState(tab: TranscriptTab, agentId: string, own: SubagentProgress, procs: readonly LiveProcess[]): LaunchState | undefined {
+    const find = (tasks: RunningTask[] | undefined) => tasks?.find((t) => t.kind === 'agent' && t.id === agentId);
+    const listed = find(tab.tasks);
+    const woken = listed ? undefined : find(tab.wokenTasks);
+    const task = listed ?? woken;
+    const waits = !!listed?.waiting;
     const copied = !!tab.copiedRuns?.has(agentId);
+    // The end in the log of one that was woken can be from before, when it only waited.
+    const ended = own.finished && !(woken && own.woken);
     if (task && !copied && procs.some((p) => tasksOf([task], p).length)) {
-      return !ended ? 'running' : task.waiting ? 'waiting' : undefined;
+      return !ended ? 'running' : waits ? 'waiting' : undefined;
     }
     if (!this.hooks.live?.read) {
-      return task?.waiting ? 'waiting-unknown' : undefined;
+      return waits ? 'waiting-unknown' : undefined;
     }
     if (!task && !copied) {
       return undefined;
     }
-    return task?.waiting ? 'cut-off-waiting' : ended ? undefined : 'cut-off';
+    return waits || (woken && !ended) ? 'cut-off-waiting' : ended ? undefined : 'cut-off';
   }
 
   /**
@@ -5870,6 +5882,7 @@ export class TranscriptPanels {
     let bySubagents: SubagentWork | undefined;
     let runs: SubagentRun[] = [];
     let logText = '';
+    let wokenTasks: RunningTask[] | undefined;
     tab.copiedRuns = undefined;
     try {
       if (draft && !fork) {
@@ -5890,7 +5903,7 @@ export class TranscriptPanels {
         const nested = isClaude(session) && run.agentId ? await readNestedRuns(session.filePath, session.id, run.agentId, this.model.subagentLogs) : [];
         const raw = await fs.readFile(run.file);
         const tracker = trackTasks({ sidechain: true });
-        entries = parseTranscript(raw.toString('utf8'), { sidechain: true, sessionId: session.id, subagents: nested, onRecord: tracker.add });
+        entries = parseTranscript(raw.toString('utf8'), { sidechain: true, sessionId: session.id, subagents: nested, onRecord: tracker.add, completed: tracker.completed });
         fixImageRanges(raw, entries);
         tab.tasks = tracker.tasks();
       } else {
@@ -5933,6 +5946,7 @@ export class TranscriptPanels {
           bySubagents = subagentWork(runs, entries, from.id);
           logText = text;
           tab.tasks = tasks;
+          wokenTasks = read.tasks?.filter((t) => !tasks?.some((s) => s.id === t.id));
           tab.rewoundAgents = read.cutByRewind;
         }
       }
@@ -5943,6 +5957,7 @@ export class TranscriptPanels {
       }
       return;
     }
+    tab.wokenTasks = wokenTasks;
     const insights = collectInsights(entries, pullRequests);
     insights.bySubagents = bySubagents;
     // A Copilot CLI session's to-dos are in its database, not its log (SA-389); an update_todo list from the log stands
