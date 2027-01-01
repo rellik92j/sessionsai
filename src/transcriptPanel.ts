@@ -158,7 +158,7 @@ import { runGit, thisComputer } from './programs';
 import { NPM_PACKAGES, SCRIPT_ENV, shimProgram } from './terminalCommand';
 import { diffFile } from './proposedEdit';
 import { type MenuView, showFrom } from './rowPickers';
-import { AutoOnlyState, autoOnlyHolds, imagesLabel, LoggedImage, LOGGED_IMAGE_TYPES, parseTranscript, SessionInfo, SubagentRun, TranscriptEntry, TranscriptPart, TurnStats } from './sessionParser';
+import { AutoOnlyState, autoOnlyHolds, imagesLabel, LoggedImage, LOGGED_IMAGE_TYPES, parseTranscript, SessionInfo, SubagentRun, TranscriptEntry, TranscriptPart, TurnStats, UnfinishedAgents, unfinishedHeading, unfinishedMore } from './sessionParser';
 import { findSubagentRun, readNestedRuns, readShownRuns, runParent } from './sessionStore';
 import { commandsFromInitialize, copilotSlashMenu, fallbackReported, loadReported, ReportedCommands, sameReported, SlashCommand, slashMenu, storedKinds, storedNewest, storeReported, withMcpPrompts } from './slashCommands';
 import { trustQuestion, TrustAnswer, TrustAnswers } from './copilotTrust';
@@ -7579,6 +7579,18 @@ function renderPromptImages(images: readonly LoggedImage[]): string {
   return `<div class="prompt-images">${items.join('')}</div>`;
 }
 
+/** The line for background agents that hadn't finished when Claude Code was started again (SA-896). Each name opens its run. */
+function renderUnfinished(u: UnfinishedAgents): string {
+  const names = u.agents.map((a) =>
+    a.agentId
+      ? `<button type="button" class="unfinished-agent" data-cmd="openSubagent" data-arg="${escapeHtml(a.agentId)}" title="Open this run's full log: its tool calls and messages">${escapeHtml(a.description)}</button>`
+      : escapeHtml(a.description),
+  );
+  const list = [...names, unfinishedMore(u)].filter(Boolean).join(' · ');
+  const tip = 'They stop with the Claude Code process that ran them. If that one is still open, they go on there.';
+  return `<div class="divider system unfinished"><div><span title="${tip}"><i class="codicon codicon-hubot"></i>${escapeHtml(unfinishedHeading(u.total))}</span>${list ? `<div class="unfinished-agents">${list}</div>` : ''}</div></div>`;
+}
+
 function renderEntry(
   e: TranscriptEntry,
   showThinking: boolean,
@@ -7590,6 +7602,9 @@ function renderEntry(
 ): string {
   if (e.role === 'subagent') {
     return renderSubagent(e, running, progress);
+  }
+  if (e.unfinished) {
+    return renderUnfinished(e.unfinished);
   }
   if (e.role === 'system') {
     const text = e.parts.map((p) => ('text' in p ? p.text : '')).join(' ');

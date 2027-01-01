@@ -586,6 +586,27 @@ function runFiles({ id, cwd }) {
   };
 }
 
+// ---------- background agents that hadn't finished (SA-896) ----------
+
+const UNFINISHED_PROMPT = 'E2E transcript agents that had not finished';
+const UNFINISHED_NAMES = ['Check the release', 'Draft the <notes>', 'Review every page of the guide for links that no longer resolve'];
+
+/** Three agents launched in the background, then Claude Code's notice about them and a prompt. Only the first has a log (runFiles). */
+function unfinishedLog(log) {
+  const ids = [AGENT, 'ae2e0000000000896', 'ae2e0000000000897'];
+  log.user(0, UNFINISHED_PROMPT);
+  UNFINISHED_NAMES.forEach((description, i) => {
+    const call = log.tool(5 + i * 2, 'Agent', { subagent_type: 'release-checker', description, prompt: 'Do it.', run_in_background: true });
+    log.result(6 + i * 2, call, `Async agent launched successfully.\nagentId: ${ids[i]}`, { extra: { toolUseResult: { isAsync: true, status: 'async_launched', agentId: ids[i], description } } });
+  });
+  log.text(20, 'All three are running.');
+  const named = UNFINISHED_NAMES.map((n, i) => `"${n.replace(/</g, '&lt;').replace(/>/g, '&gt;')}" (${ids[i]})`).join(', ');
+  const notice = `<task-notification>\n${ids.map((id) => `<task-id>${id}</task-id>\n`).join('')}<status>stopped</status>\n<summary>3 background agents didn't finish before the previous session ended: ${named}.</summary>\n</task-notification>`;
+  log.user(60, notice, { origin: { kind: 'task-notification' }, promptSource: 'system' });
+  log.user(61, 'Where were we?');
+  log.text(65, 'Three agents had not finished.');
+}
+
 // ---------- details panel ----------
 
 const DETAILS_PROMPT = 'E2E transcript details panel';
@@ -3366,6 +3387,39 @@ export default {
         const all = (await text(ctx, '.conversation')).join(' ');
         assert(all.indexOf('The first answer.') < all.indexOf('A late answer') && all.indexOf('A late answer') < all.indexOf('The second question.'), 'the late answer sits between the first answer and the second question');
         assert(await (await page(ctx)).evaluate(() => window.__e2eKept === true), 'the tab was updated in place');
+      },
+    },
+    {
+      name: 'transcript-unfinished-agents',
+      prompt: UNFINISHED_PROMPT,
+      log: (info) => logOf(info, unfinishedLog),
+      files: runFiles,
+      async run(ctx) {
+        await openTranscript(ctx);
+        const line = () =>
+          page(ctx).then((p) =>
+            p.evaluate(() => {
+              const d = document.querySelectorAll('.divider.unfinished');
+              const box = d[0]?.getBoundingClientRect();
+              const inner = [...(d[0]?.querySelectorAll('div, button, span') ?? [])].map((e) => e.getBoundingClientRect());
+              return {
+                count: d.length,
+                text: (d[0]?.innerText || '').replace(/\s+/g, ' ').trim(),
+                before: d[0]?.closest('.block').previousElementSibling?.textContent || '',
+                after: d[0]?.closest('.block').nextElementSibling?.textContent || '',
+                inside: inner.every((r) => r.left >= box.left - 1 && r.right <= box.right + 1),
+              };
+            }),
+          );
+        const shown = await line();
+        assert(shown.count === 1 && shown.text === `3 background agents hadn't finished when Claude Code was started again ${UNFINISHED_NAMES.join(' · ')}`, `the line: ${JSON.stringify(shown)}`);
+        assert(/All three are running/.test(shown.before) && /Where were we\?/.test(shown.after), `the line sits between the reply and the next prompt: ${JSON.stringify(shown)}`);
+        assert(shown.inside, 'the names stay within the line');
+        const buttons = await text(ctx, '.unfinished-agent');
+        assert(buttons.join() === UNFINISHED_NAMES[0], `only the run with a log opens: ${JSON.stringify(buttons)}`);
+        await (await page(ctx)).click('.unfinished-agent');
+        const run = await frameWith(ctx.page, 'body.subagent-run', 'the subagent run');
+        assert(/Checked every item on the release list/.test(await run.innerText('.conversation')), "the run shows the subagent's own log");
       },
     },
     {

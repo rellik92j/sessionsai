@@ -604,16 +604,29 @@ writes its normal `completed` notice. On stdout the event is a `task_notificatio
 
 - a `queue-operation` `enqueue` whose `<task-notification>` has `<status>stopped</status>`, **no `<tool-use-id>`**, and
   a summary such as `Background agent "Sleep a while" didn't finish before the previous session ended`;
-- the same text again as a user record with `origin: {"kind": "task-notification"}` (no `producer` or `runId`).
+- the same text again as a user record with `origin: {"kind": "task-notification"}` (no `producer` or `runId`), just
+  before the record of the first message.
 
-With several such agents it is one notice with one `<task-id>` per agent and a summary such as `9 background agents
-didn't finish before the previous session ended: …`.
+With several such agents it is one notice with one `<task-id>` per agent. Its summary has each name with its id, and `<`,
+`>` and `&` in a name as entities: `3 background agents didn't finish before the previous session ended: "Review the
+diff" (<id>), "Check &lt;a&gt;" (<id>), "Draft the notes" (<id>).`
 
-Every real stop carries a `<tool-use-id>` (`killed` and `stopped` alike), so `stopped` with none is the resume's
-notice. `trackTasks` (src/liveSessions.ts) marks each task it names `orphaned` rather than ending it, and `tasksOf` and
+Checked again on 2026-12-31 with 2.1.358, against a stand-in for the API, with
+[`scripts/check-unfinished-agents-notice.mjs`](../../scripts/check-unfinished-agents-notice.mjs) (SA-896):
+
+- It comes after a kill, in mid-turn or not, after a normal end, and while the first process still runs. It comes once:
+  the next resume writes none.
+- **In a fork the status is `failed`**, with the same summary ([claude-fork.md](claude-fork.md), section 7).
+- **A background shell gets a notice of its own**, `Background shell command didn't finish before the previous session
+  ended`, with no name and **with a `<tool-use-id>`**.
+
+Every real stop of an agent carries a `<tool-use-id>` (`killed` and `stopped` alike), so an agent's `stopped` with none
+is the resume's notice. The transcript shows that notice, and the fork's, as a line across the conversation
+(`unfinishedNotice` in `src/sessionParser.ts`). Its words aren't Claude Code's, which are wrong while the first process
+is open. It is read from the log only, so it shows once, and it is no prompt. Other notices stay hidden. `trackTasks` (src/liveSessions.ts) marks each task it names `orphaned` rather than ending it, and `tasksOf` and
 `unorphaned` count an orphaned task as running only while some process holding the session now (this window's chats
 included) started before its launch. When none did, the notice was right, and the task is dropped as before. The
-shapes are in `test/fixtures/claude-code/resume-unfinished-notice*.jsonl`.
+shapes are in `test/fixtures/claude-code/resume-unfinished-notice*.jsonl` and `fork-unfinished-notice.jsonl`.
 
 ### "Was resumed by the user" (SA-307)
 

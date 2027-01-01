@@ -400,6 +400,11 @@ button.chip.fork:hover { background: var(--subtle-2); }
 .divider::before, .divider::after { content: ''; flex: 1; height: 1px; background: var(--hairline); }
 .divider span { display: inline-flex; align-items: center; gap: 6px; }
 .divider.system { font-weight: 500; font-style: italic; }
+/* Background agents that hadn't finished when Claude Code was started again: their names wrap under the line's text. */
+.divider.unfinished > div { min-width: 0; max-width: 80%; text-align: center; overflow-wrap: anywhere; }
+.unfinished-agents { margin-top: 3px; line-height: 1.6; }
+.unfinished-agent { max-width: 100%; padding: 0; border: none; background: none; color: var(--green); font: inherit; letter-spacing: inherit; cursor: pointer; }
+.unfinished-agent:hover { text-decoration: underline; }
 
 .msg { margin: 18px 0; }
 /* Only messages that arrived since the last reload of this session and were not on screen live (see transcript.js). */
