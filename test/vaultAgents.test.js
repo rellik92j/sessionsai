@@ -750,11 +750,15 @@ const settle = () => new Promise((r) => setTimeout(r, 100));
 const last = (ui) => ui.asked.at(-1);
 const TAILOR = 'Tailor with Claude…';
 const FITS = ' Claude can fit the agents there to how you work.';
-/** The command's last message as it first came, without what it says of Tailor (SA-867), which the test of that button checks. */
+/**
+ * The command's last message as it first came, without what it says of Tailor (SA-867), which the test of that button checks,
+ * or, when nothing was added, of using the worker (SA-878), which the tests in vaultProject.test.js check.
+ */
 const told = (ui) => {
   const { text } = ui.asked.findLast((a) => /^Added |so nothing was added/.test(a.text ?? '')) ?? assert.fail(JSON.stringify(ui.asked));
   assert.ok(text.endsWith(FITS), text);
-  return text.slice(0, -FITS.length);
+  const all = text.slice(0, -FITS.length);
+  return /so nothing was added/.test(all) ? all.replace(/ Start \w+'s workers in this (repo|folder) as worker from now on\?$/, '') : all;
 };
 const theFirst = () => true;
 const choose = (r) => /Choose a folder/.test(r.label);
@@ -930,13 +934,13 @@ test('Tailor with Claude…: the last message comes back with the button that wa
   // All three were there already: ones it can tailor, and ones it can't.
   const files = Object.fromEntries(Object.entries(await filled()).map(([role, text]) => [`.claude/agents/${role}.md`, text]));
   const there = await run([TAILOR], files);
-  assert.deepEqual([there.ui.tailored, there.shown().map(([, buttons]) => buttons)], [[there.repo], [[TAILOR]]]);
+  assert.deepEqual([there.ui.tailored, there.shown().map(([, buttons]) => buttons)], [[there.repo], [[USE, TAILOR], [USE]]]);
   const own = await run([], Object.fromEntries(ROLES.map((role) => [`.claude/agents/${role}.md`, agentFile(role)])));
-  assert.deepEqual(own.shown().map(([text, buttons]) => [/fit the agents/.test(text), buttons]), [[false, []]]);
+  assert.deepEqual(own.shown().map(([text, buttons]) => [/fit the agents/.test(text), buttons]), [[false, [USE]]]);
   // Of template 1: Tailor changes them over first (SA-872).
   const template1 = (role) => fs.readFileSync(path.join(EXT, 'templates', 'agents', 'template-1', `${role}.md`), 'utf8');
   const old = await run([TAILOR], Object.fromEntries(ROLES.map((role) => [`.claude/agents/${role}.md`, template1(role)])));
-  assert.deepEqual([old.ui.tailored, old.shown().map(([text, buttons]) => [text.endsWith(' Claude can change the agents there over to the new kind.'), buttons])], [[old.repo], [[true, [TAILOR]]]]);
+  assert.deepEqual([old.ui.tailored, old.shown().map(([text, buttons]) => [text.endsWith(' Claude can change the agents there over to the new kind.'), buttons])], [[old.repo], [[true, [USE, TAILOR]], [false, [USE]]]]);
 });
 
 test('Tailor with Claude… is not lost when Use for … Workers is refused or fails, or when Tailor still asks something from an earlier start (SA-867)', async () => {
@@ -1494,7 +1498,7 @@ test('a repo with no commit gets agents for work in the folder, and one that was
   };
   const first = await run('In the folder', { APP: { folder: repo, agent: 'worker' } });
   await waitFor(first, () => first.updates.length, 'the setting to be saved');
-  assert.match(told(first), /Start APP's workers in this repo as worker from now on\?$/);
+  assert.match(told(first), /Start APP's workers in this repo as worker from now on\? This saves "worktree": false, so they make no worktree\.$/);
   assert.deepEqual(first.updates[0][1], inFolder);
   assert.match(confirmed(first).detail, /Git will show the new files/);
 
@@ -1507,6 +1511,7 @@ test('a repo with no commit gets agents for work in the folder, and one that was
   git(repo, 'commit', '-qm', 'first');
   const back = await run('Local branches', inFolder);
   await waitFor(back, () => back.updates.length, 'the setting to be saved');
+  assert.match(told(back), / from now on\? This takes out "worktree": false, which is saved for them now\.$/);
   assert.deepEqual(back.updates[0][1], { APP: { folder: repo, agent: 'worker' } });
 });
 

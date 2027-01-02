@@ -57,6 +57,8 @@ A file that is already there is never written over. If it says to work in anothe
 
 SessionsAI then offers to [have Claude Code and Copilot CLI ask before a merge, release or publish](#what-keeps-the-agents-from-merging-by-themselves), and before the commands you named, and to use the new worker for that project. **Use for … Workers** saves the folder and the agent in `claudeSessions.agentVault.projects`, so [Start a Worker](#starting-a-worker-on-an-item) no longer asks for them. For work in the folder it also saves `"worktree": false`, so that Start a Worker makes no worktree. **Tailor with Claude…** is in the same message, which comes back with the other button after you click one.
 
+**If the project's workers start in another folder**, the button is **Move …'s Workers Here…** instead. It asks first, and says what changes in the setting. Nothing changes in the other folder. The question also says how to move the workers back. If the other folder's `worker.md` holds this project's agent named `worker`, run the command for that folder: the message offers the move also when the agents were all there already. Otherwise, change the project's entry in `claudeSessions.agentVault.projects` back yourself.
+
 **Commit them, or keep them to yourself.** Everyone who has the repo gets committed agents, along with your project's key. A repo that already has agents in Git needs these committed too before a worker can start as one of them in a worktree (see [Starting a worker on an item](#starting-a-worker-on-an-item)).
 
 **To plan and hand out work**, [start a new Claude Code session](continuing-sessions.md#start-a-new-session) in the repo and pick the `orchestrator` agent. It needs the vault too, so [turn that on](#turning-it-on) first.
@@ -304,7 +306,9 @@ You can leave step 5. The project stays, and the message that follows has **Add 
 The project's key is written in the agents' files, so they keep working on that project. Adding agents again doesn't change that, because files that are already there stay as they are. To put it right:
 
 1. **Delete `worker.md`, `reviewer.md` and `orchestrator.md`** from the repo's `.claude/agents/` folder. First copy anything you changed in them. Delete all three: one that you leave still works on the other project.
-2. **Check where the other project's workers start.** If you clicked **Use for … Workers** for it in this repo, they start here now, and **Add a Project to the Agent Vault…** says that this folder is that project's. Adding agents to its own repo again doesn't undo that. Correct its entry in `claudeSessions.agentVault.projects`, in your user settings, or take the entry out if the project has no folder of its own. The click set its `folder`, set `agent` to `worker`, and added or took out `"worktree": false`. So put your own agent's name back if its workers used another, and have `"worktree": false` there only if the project's work is done [in the folder itself](#how-work-is-done-in-the-folder):
+2. **Check where the other project's workers start.** If you clicked **Use for … Workers** or **Move …'s Workers Here…** for it in this repo, they start here now, and **Add a Project to the Agent Vault…** says that this folder is that project's. To move them back, run **SessionsAI: Add Agents to a Repo…** and pick the project's own repo. If it says that the project's folder is another one, click **Go On for …**. Then click **Move …'s Workers Here…** in the message at the end, and **Move Here**. That button is there only if the repo's `worker.md` holds an agent named `worker`.
+
+   The other way is to correct its entry in `claudeSessions.agentVault.projects`, in your user settings. Do that if its workers used an agent of another name, or take the entry out if the project has no folder of its own. The click set its `folder`, set `agent` to `worker`, and added or took out `"worktree": false`. So put your own agent's name back if its workers used another, and have `"worktree": false` there only if the project's work is done [in the folder itself](#how-work-is-done-in-the-folder):
 
    ```json
    "claudeSessions.agentVault.projects": {
@@ -312,7 +316,7 @@ The project's key is written in the agents' files, so they keep working on that 
    }
    ```
 
-3. **Add the right agents.** Run **SessionsAI: Add Agents to a Repo…** and pick this repo. If it asks whose agents these are, pick this repo's project, or **New project for this folder…** if the vault doesn't have it yet. If the message at the end has **Use for … Workers**, click it.
+3. **Add the right agents.** Run **SessionsAI: Add Agents to a Repo…** and pick this repo. If it asks whose agents these are, pick this repo's project, or **New project for this folder…** if the vault doesn't have it yet. If the message at the end has **Use for … Workers** or **Move …'s Workers Here…**, click it.
 4. **Commit the new files before you start a worker**, if Git has the agents and the new project's workers get [a worktree of their own](#starting-a-worker-on-an-item). The worktree is made from the commit, and would get the old ones.
 
 ## Turning it on

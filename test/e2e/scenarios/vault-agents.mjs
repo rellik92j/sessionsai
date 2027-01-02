@@ -689,6 +689,76 @@ export default {
       },
     },
     {
+      name: 'vault-agents-move-workers',
+      prompt: 'E2E vault agents move workers',
+      async run(ctx) {
+        const files = Object.fromEntries(FILES.map((f) => [f, olderRole(f)]));
+        await withSimpleDialog(ctx, () =>
+          withRepo(
+            ctx,
+            async ({ repo }) => {
+              const shop = secondRepo(repo);
+              const before = JSON.stringify(settings(ctx)[PROJECTS]);
+              const has = (text, ...parts) => parts.forEach((p) => assert(text.toLowerCase().includes(p.toLowerCase()), `no "${p}": ${text}`));
+              /** Picks `folder` in the folder dialog. */
+              const choose = async (folder) => {
+                await take(ctx, 'Add Agents to a Repo: folder', 'Choose a folder');
+                const title = widget(ctx).locator('.quick-input-title').first();
+                await waitFor('the folder dialog', async () => (await widget(ctx).isVisible()) && (await title.innerText()) === 'Add Agents to a Repo', 15_000);
+                await chooseIn(ctx, await box(ctx, 'Add Agents to a Repo'), folder);
+              };
+              /** Clicks Move DEMO's Workers Here… in the message that has `text`, and gives the question. */
+              const move = async (text, from, to) => {
+                const toast = ctx.page.locator('.notification-toast', { hasText: text });
+                await toast.waitFor({ state: 'visible', timeout: 10_000 });
+                assert(!(await button(toast, "Use for DEMO's Workers").count()), await toast.innerText());
+                await button(toast, "Move DEMO's Workers Here…").click();
+                const ask = await modal(ctx, "Move DEMO's workers from");
+                has(await ask.innerText(), `from ${from} to ${to}?`, `Agents in ${from} stay there as they are. To move the workers back, run Add Agents to a Repo… for that folder`);
+                return ask;
+              };
+              /** The command on `folder`, which has DEMO's agents already but is not its folder, which is `other`. */
+              const again = async (folder, other) => {
+                await choose(folder);
+                const go = await modal(ctx, 'has the agents of DEMO, whose folder is');
+                has(await go.innerText(), other);
+                await button(go, 'Go On for DEMO').click();
+                await button(await modal(ctx, 'Also have Claude Code and Copilot CLI ask before'), 'Not Now').click();
+                return move(`${path.basename(folder)}${path.sep}.claude${path.sep}agents already has`, other, folder);
+              };
+              const saved = (folder) => waitFor('the move to be saved', () => ((e) => e.agent === 'worker' && same(e.folder, folder))(settings(ctx)[PROJECTS].DEMO), 10_000);
+
+              await runCommand(ctx, COMMAND);
+              await choose(shop);
+              await take(ctx, 'Add Agents to a Repo: project', 'DEMO');
+              await takeFirst(ctx, WAY, 'Local branches');
+              await take(ctx, LIVE, "Leave it to Claude Code's permission mode");
+              await (await box(ctx, 'base branch')).press('Enter');
+              await (await box(ctx, 'test command')).press('Enter');
+              const agents = await modal(ctx, 'Add agents for DEMO to');
+              has(await agents.innerText(), `DEMO's folder is ${repo}. Its workers go on starting there.`);
+              await button(agents, 'Add').click();
+              await button(await rulesOffer(ctx), 'Not Now').click();
+              await button(await move('Added worker.md, reviewer.md and orchestrator.md', repo, shop), 'Cancel').click();
+              await ctx.page.locator('.notification-toast', { hasText: "Nothing was changed: DEMO's workers go on starting in" }).waitFor({ state: 'visible', timeout: 10_000 });
+              await new Promise((r) => setTimeout(r, 500));
+              assert(JSON.stringify(settings(ctx)[PROJECTS]) === before, `Cancel changed ${before} to ${JSON.stringify(settings(ctx)[PROJECTS])}`);
+
+              // With the agents there now, the same offer. Then the way back, in the first repo.
+              await fromMenu(ctx, COMMAND);
+              await button(await again(shop, repo), 'Move Here').click();
+              await saved(shop);
+              await runCommand(ctx, COMMAND);
+              await button(await again(repo, shop), 'Move Here').click();
+              await saved(repo);
+              for (const f of FILES) assert(readFileSync(path.join(agentsDir(repo), f), 'utf8') === files[f], `the first repo's ${f} was changed`);
+            },
+            { files },
+          ),
+        );
+      },
+    },
+    {
       name: 'vault-agents-add-project-cancel',
       prompt: 'E2E vault agents add project cancel',
       async run(ctx) {

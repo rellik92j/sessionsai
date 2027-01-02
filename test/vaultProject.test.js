@@ -860,3 +860,173 @@ test('Add Agents reads whose the files are again after Add, and a vault switched
     assert.deepEqual([ui.updates, projectFiles(second), fs.existsSync(path.join(agentsOf(at), 'reviewer.md'))], [[], START, false]);
   }
 });
+
+// ------------------------------------------------------------------ moving a project's workers (SA-878)
+
+const MOVE = "Move AAA's Workers Here…";
+const USE = "Use for AAA's Workers";
+const TAILOR_BUTTON = 'Tailor with Claude…';
+/** The command's last message as it first came. */
+const ended = (ui) => step(ui, /^Added |so nothing was added/);
+/** Add Agents on `repo`, with `answers` after the folder, and `setting` as the projects' entries. Waits for `count` messages from its last one on. */
+async function agentsIn(repo, vault, setting, answers, count = 1) {
+  const ui = { answers: [path.basename(repo), ...answers] };
+  command(ui, { vault, open: [repo], settings: { [PROJECTS]: setting } });
+  await ui.agents.run();
+  ui.after = () => ui.asked.slice(ui.asked.indexOf(ended(ui)));
+  await waitFor(ui, () => ui.asked.some((a) => /^Added |so nothing was added/.test(a.text ?? '')) && ui.after().length >= count, `${count} messages at the end`);
+  await settle(); // Nothing more is said or saved.
+  return ui;
+}
+
+test("Move …'s Workers Here…: asked first, with both folders and what the setting gets; Cancel changes nothing, Move Here saves, and the old repo offers the way back", async () => {
+  const vault = await makeVault();
+  const [first, second] = [repoWith(await agentsFor('AAA'), 'first'), repoWith({}, 'second')];
+  const before = { AAA: { folder: first, agent: 'builder' }, ZZZ: { folder: 'elsewhere', note: 'kept' } };
+  const add = ['AAA', ...AGENTS, LEAVE];
+
+  const cancelled = await agentsIn(second, vault, before, [...add, MOVE, LEAVE, LEAVE], 3);
+  assert.ok(ended(cancelled).text.includes(` Start AAA's workers in this repo as worker from now on in place of builder in ${first}? `), ended(cancelled).text);
+  assert.deepEqual(ended(cancelled).buttons, [MOVE, TAILOR_BUTTON]);
+  const [, box, after] = cancelled.after();
+  assert.deepEqual([box.text, box.buttons], [`Move AAA's workers from ${first} to ${second}?`, ['Move Here']]);
+  assert.equal(
+    box.detail,
+    `The AAA entry in the claudeSessions.agentVault.projects setting gets the folder ${second} and the agent worker, in place of builder. Start a Worker goes by it from then on.\n\nAgents in ${first} stay there as they are. To move the workers back, run Add Agents to a Repo… for that folder, which then offers it.`,
+  );
+  assert.deepEqual([after.text, after.buttons], [`Nothing was changed: AAA's workers go on starting in ${first}. Claude can fit the agents there to how you work.`, [TAILOR_BUTTON]]);
+  assert.deepEqual([cancelled.updates, cancelled.settings[PROJECTS]], [[], before]);
+
+  // Run again there, with all three files: the offer is still there.
+  const moved = await agentsIn(second, vault, before, ['Go On for AAA', LEAVE, MOVE, 'Move Here', LEAVE], 3);
+  assert.match(ended(moved).text, /so nothing was added\./);
+  assert.match(moved.after()[2].text, /^AAA's workers start in this repo as worker from now on\./);
+  const now = { ...before, AAA: { folder: second, agent: 'worker' } };
+  assert.deepEqual(moved.updates, [[PROJECTS, now, 1]]);
+
+  const back = await agentsIn(first, vault, now, ['Go On for AAA', LEAVE, MOVE, 'Move Here', LEAVE], 3);
+  assert.equal(back.after()[1].text, `Move AAA's workers from ${second} to ${first}?`);
+  assert.deepEqual(back.updates, [[PROJECTS, { ...before, AAA: { folder: first, agent: 'worker' } }, 1]]);
+
+  // Saved for this one already: nothing to offer.
+  const same = await agentsIn(first, vault, back.settings[PROJECTS], [LEAVE, LEAVE]);
+  assert.deepEqual(ended(same).buttons, [TAILOR_BUTTON]);
+});
+
+test('the question promises the way back only where a run in the old folder offers it; else it points to the setting', async () => {
+  const vault = await makeVault({ BBB: 'Second work' });
+  const files = await agentsFor('AAA');
+  const { '.claude/agents/worker.md': _, ...noWorker } = files;
+  const OFFERED = 'run Add Agents to a Repo… for that folder, which then offers it.';
+  const BY_HAND = 'change the AAA entry in claudeSessions.agentVault.projects back yourself.';
+  for (const [what, inOld, says, more] of [
+    ['its own agents', files, OFFERED],
+    ['a worker.md with an agent of another name', { ...files, '.claude/agents/worker.md': own('builder') }, BY_HAND],
+    ['no worker.md', noWorker, BY_HAND],
+    ['no agents', {}, BY_HAND],
+    ["another project's agents", await agentsFor('BBB'), BY_HAND],
+    ["another project's folder too", files, BY_HAND, (old) => ({ BBB: { folder: old } })],
+  ]) {
+    const [old, repo] = [repoWith(inOld, 'old'), repoWith(files)];
+    const setting = { AAA: { folder: old, agent: 'builder' }, ...more?.(old) };
+    const ui = await agentsIn(repo, vault, setting, ['Go On for AAA', LEAVE, MOVE, 'Move Here', LEAVE], 3);
+    assert.equal(ui.after()[1].detail.split('\n\n')[1], `Agents in ${old} stay there as they are. To move the workers back, ${says}`, what);
+    if (what === 'its own agents' || what.startsWith('a worker.md')) {
+      const back = await agentsIn(old, vault, ui.settings[PROJECTS], ['Go On for AAA', LEAVE, LEAVE]);
+      assert.equal(ended(back).buttons.includes(MOVE), says === OFFERED, what);
+    }
+  }
+});
+
+test("Use for … Workers stays, with no question, for a project with no folder, one that is gone, this one, or a folder in this repo; not with a worker.md of another name", async () => {
+  const vault = await makeVault();
+  const files = await agentsFor('AAA');
+  for (const entry of [() => undefined, () => ({ folder: path.join(TEMP, 'gone'), agent: 'worker' }), (repo) => ({ folder: repo }), (repo) => ({ folder: path.join(repo, 'packages'), agent: 'worker' })]) {
+    const repo = repoWith({ ...files, 'packages/x': '' });
+    const setting = entry(repo) ? { AAA: entry(repo) } : {};
+    const ui = await agentsIn(repo, vault, setting, [LEAVE, USE, LEAVE], 2);
+    assert.deepEqual(ended(ui).buttons, [USE, TAILOR_BUTTON], JSON.stringify(setting));
+    assert.ok(!ui.asked.some((a) => /^Move /.test(a.text ?? '')), 'it asked');
+    assert.deepEqual(ui.updates.map((u) => u[1]), [{ AAA: { folder: repo, agent: 'worker' } }]);
+  }
+  const other = repoWith({ ...files, '.claude/agents/worker.md': own('someone') });
+  const ui = await agentsIn(other, vault, { AAA: { folder: other } }, [LEAVE, LEAVE]);
+  assert.ok(!ended(ui).buttons.includes(USE), 'an agent that is not there was offered');
+});
+
+test('a folder saved while the last message or the question is open is asked about too; another vault by then saves nothing', async () => {
+  const vault = await makeVault();
+  const [one, two] = [repoWith({}, 'one'), repoWith({}, 'two')];
+  const save = (ui, folder) => void (ui.settings[PROJECTS] = { AAA: { folder, agent: 'worker' } });
+  const run = async (answers, count, setting = {}) => {
+    const repo = repoWith(await agentsFor('AAA'));
+    const ui = { repo, answers: ['demo-repo', LEAVE, ...answers.map((a) => (typeof a === 'function' ? () => a(ui) : a))] };
+    command(ui, { vault, open: [repo], settings: { [PROJECTS]: setting } });
+    await ui.agents.run();
+    const after = () => ui.asked.slice(ui.asked.indexOf(ended(ui)));
+    await waitFor(ui, () => after().length >= count, 'the end');
+    await settle();
+    return { ui, repo, after: after() };
+  };
+  // Use for … was offered, since nothing was saved then.
+  const meanwhile = await run([(ui) => (save(ui, one), USE), LEAVE, LEAVE], 3);
+  assert.equal(meanwhile.after[1].text, `Move AAA's workers from ${one} to ${meanwhile.repo}?`);
+  assert.deepEqual([meanwhile.ui.updates, meanwhile.ui.settings[PROJECTS]], [[], { AAA: { folder: one, agent: 'worker' } }]);
+
+  // And again, when it is another one by the time of Move Here.
+  const twice = await run([(ui) => (save(ui, one), USE), (ui) => (save(ui, two), 'Move Here'), 'Move Here', LEAVE], 4);
+  assert.deepEqual(twice.after.slice(1, 3).map((a) => a.text), [one, two].map((from) => `Move AAA's workers from ${from} to ${twice.repo}?`));
+  assert.deepEqual(twice.ui.updates.map((u) => u[1]), [{ AAA: { folder: twice.repo, agent: 'worker' } }]);
+
+  const stale = await run([(ui) => (save(ui, one), USE), (ui) => ((ui.settings['agentVault.folder'] = 'another'), 'Move Here'), LEAVE], 4);
+  assert.deepEqual([stale.after[2].text, stale.ui.updates], ['Nothing was saved: the agent vault folder setting has changed since.', []]);
+});
+
+test('"worktree": false goes by the three files; where they do not agree it is kept for the same folder and not taken to another', async () => {
+  const vault = await makeVault();
+  const first = repoWith({}, 'first');
+  const way = async (how) => {
+    const texts = await roleTexts(EXT, { key: 'AAA', base: 'main', tests: '' }, how);
+    return Object.fromEntries(ROLES.map((r) => [`.claude/agents/${r}.md`, texts[r]]));
+  };
+  const branches = await agentsFor('AAA');
+  const inFolder = await way({ way: 'in-the-folder', live: 'auto' });
+  const mixed = { ...branches, '.claude/agents/reviewer.md': inFolder['.claude/agents/reviewer.md'] };
+  const run = async (files, entry, button, moves) => {
+    const repo = repoWith(files);
+    const ui = { answers: ['demo-repo', ...(moves ? ['Go On for AAA'] : []), LEAVE, button, ...(moves ? ['Move Here'] : []), LEAVE] };
+    command(ui, { vault, open: [repo], settings: { [PROJECTS]: { AAA: entry(repo) } } });
+    await ui.agents.run();
+    await waitFor(ui, () => (button ? ui.updates.length : ended(ui)), 'the end');
+    await settle();
+    const { folder, ...saved } = ui.updates[0]?.[1].AAA ?? {};
+    assert.equal(folder, button && repo);
+    return { saved, ui, detail: moves && step(ui, /^Move AAA's/).detail };
+  };
+  const worktree = false;
+  const elsewhere = () => ({ folder: first, agent: 'worker', worktree });
+  const here = (agent) => (repo) => ({ folder: repo, agent, worktree });
+
+  const notTaken = await run(mixed, elsewhere, MOVE, true);
+  assert.deepEqual(notTaken.saved, { agent: 'worker' });
+  assert.ok(notTaken.detail.includes('"worktree": false, which has them start in the folder itself now, is taken out.'), notTaken.detail);
+  assert.deepEqual((await run(mixed, here('builder'), USE)).saved, { agent: 'worker', worktree });
+  assert.deepEqual(ended((await run(mixed, here('worker'), undefined)).ui).buttons, [TAILOR_BUTTON], 'it was offered with nothing to change');
+
+  const taken = await run(inFolder, () => ({ folder: first, agent: 'worker' }), MOVE, true);
+  assert.deepEqual(taken.saved, { agent: 'worker', worktree });
+  assert.ok(taken.detail.includes('It also gets "worktree": false, so they start in the folder itself.'), taken.detail);
+  assert.doesNotMatch((await run(inFolder, elsewhere, MOVE, true)).detail, /worktree/);
+  assert.deepEqual((await run(branches, here('worker'), USE)).saved, { agent: 'worker' });
+
+  // By the entry at the click, not the one there was when the message came.
+  for (const [atFirst, atClick] of [[{ worktree }, {}], [{}, { worktree }]]) {
+    const repo = repoWith(mixed);
+    const entry = { folder: repo, agent: 'builder' };
+    const ui = { answers: ['demo-repo', LEAVE, () => ((ui.settings[PROJECTS] = { AAA: { ...entry, ...atClick } }), USE), LEAVE] };
+    command(ui, { vault, open: [repo], settings: { [PROJECTS]: { AAA: { ...entry, ...atFirst } } } });
+    await ui.agents.run();
+    await waitFor(ui, () => ui.updates.length, 'the save');
+    assert.deepEqual(ui.updates[0][1].AAA, { folder: repo, agent: 'worker', ...atClick });
+  }
+});
