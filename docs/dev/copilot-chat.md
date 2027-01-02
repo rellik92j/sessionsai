@@ -1711,9 +1711,13 @@ of its own, so nothing of the user's is edited, and one Claude Code doesn't read
 - **No double quote in the PowerShell command.** With the sandbox on, Copilot CLI on Windows takes them out. A hook that prints
   its JSON in quotes then prints something else, and the command runs, even on a `deny`.
 - **What it searches** is the call's text after `toolArgs`, or all of it if that name isn't there. A `\n` in the JSON becomes a
-  blank first. `test/vaultCopilotHook.test.js` runs it in the computer's own shells on ways to write a command that it has to
-  catch and others it has to leave alone. It asks where a command is only mentioned as well: in quotes, or in the call's own
-  description.
+  blank first. Copilot CLI 1.0.129 sends `toolArgs` as an object. GitHub's
+  [tutorial](https://docs.github.com/en/copilot/tutorials/copilot-cli-hooks) and the cloud agent's
+  [page on hooks](https://docs.github.com/en/copilot/how-tos/use-copilot-agents/cloud-agent/use-hooks) show a JSON string, so
+  that is unescaped once and then searched the same way (SA-901). This goes by the docs: what the cloud agent really sends was
+  not tried. `test/vaultCopilotHook.test.js` runs both forms in the computer's own shells, on ways to write a command that the
+  hook has to catch and others it has to leave alone. It asks where a command is only mentioned as well: in quotes, or in the
+  call's own description.
 - **The commands named in an earlier run** are read back from `permissions.ask` in both settings files (`namedBefore`), so that
   whoever has the rules gets them in the hook too. Only a command with all the rules `namedRules` gives it counts. The offer
   names one of the other rules for Bash or PowerShell that the hook has no command for (`notCovered`). That runs in the
@@ -1728,10 +1732,6 @@ nothing asks, and nothing says so.
 
 **Not covered:**
 
-- **Arguments sent as a JSON string.** Copilot CLI 1.0.129 sends `toolArgs` as an object. GitHub's
-  [tutorial](https://docs.github.com/en/copilot/tutorials/copilot-cli-hooks) and the cloud agent's
-  [page on hooks](https://docs.github.com/en/copilot/how-tos/copilot-on-github/customize-copilot/customize-cloud-agent/use-hooks) show a string. In that,
-  a command at the start of a later line isn't found (`cd x\ngit merge side`); one after `;` is (SA-901).
 - **PowerShell in constrained language mode.** The hook's command fails there, so Copilot CLI would refuse every shell command.
   That was simulated, not seen in Copilot CLI.
 

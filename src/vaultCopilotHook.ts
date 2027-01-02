@@ -107,7 +107,8 @@ const REASON = `This folder asks before a merge, release, publish or another com
 
 /**
  * The two shells' commands. Both look only at the tool's arguments, if the call names them: the folder's path is in the call
- * too. A `\n` in the JSON becomes a blank, so that its letter is no part of the next word.
+ * too. GitHub's docs show those as a JSON string (SA-901), which is unescaped once first and then reads as the object Copilot
+ * CLI 1.0.129 sends. A `\n` in the JSON becomes a blank, so that its letter is no part of the next word.
  *
  * PowerShell's has no double quote in it: with the sandbox on, Copilot CLI 1.0.129 on Windows takes those out, and what is
  * left asks nothing. Bash's asks for every way `grep` can end but "not found", so one that fails asks too.
@@ -118,12 +119,14 @@ export function shellCommands(commands: AskCommands): { bash: string; powershell
   return {
     bash:
       `between=${quoted(between(BASH), "'\\''")}; ` +
-      `LC_ALL=C sed 's/^.*"toolArgs"//; s/\\\\\\\\/@@/g; s/\\\\[nrt]/ /g; s/@@/\\\\\\\\/g' | LC_ALL=C grep -Eiq ${quoted(pattern(commands, BASH), "'\\''", `'"$between"'`)}; ` +
+      `LC_ALL=C sed 's/^.*"toolArgs"//; /^[[:space:]]*:[[:space:]]*"/s/\\\\\\(["\\\\]\\)/\\1/g; s/\\\\\\\\/@@/g; s/\\\\[nrt]/ /g; s/@@/\\\\\\\\/g' | LC_ALL=C grep -Eiq ${quoted(pattern(commands, BASH), "'\\''", `'"$between"'`)}; ` +
       `[ $? -eq 1 ] || echo '${JSON.stringify({ permissionDecision: 'ask', permissionDecisionReason: REASON })}'`,
     powershell:
       `$between = ${quoted(between(POWERSHELL), "''")}; ` +
       '$call = (New-Object IO.StreamReader([Console]::OpenStandardInput(), [Text.Encoding]::UTF8)).ReadToEnd() ' +
-      "-replace '^.*\\x22toolArgs\\x22', '' -replace '(?<!\\\\)((\\\\\\\\)*)\\\\[nrt]', '$1 '; " +
+      "-replace '^.*\\x22toolArgs\\x22', ''; " +
+      "if ($call -match '^\\s*:\\s*\\x22') { $call = $call -replace '\\\\([\\x22\\\\])', '$1' }; " +
+      "$call = $call -replace '(?<!\\\\)((\\\\\\\\)*)\\\\[nrt]', '$1 '; " +
       `if ($call -match (${quoted(pattern(commands, POWERSHELL), "''", "' + $between + '")})) { @{ permissionDecision = 'ask'; permissionDecisionReason = '${REASON}' } | ConvertTo-Json -Compress }`,
   };
 }
