@@ -414,7 +414,8 @@
     let pending = null;
     /**
      * Enter (or Send) pressed on new text while a send was pending: the messages, as they were then (SA-703). They leave
-     * the box for bubbles of their own (renderUnsent), and go one by one, each once the one before it is taken.
+     * the box for bubbles of their own (renderUnsent), and go one by one, each once the one before it is taken. So does one
+     * sent while its images were still being read, with no send before it: it goes once they are in (SA-763).
      */
     let waiting = [];
     let waitingSeq = 0;
@@ -1756,7 +1757,7 @@
       input.style.height = `${input.scrollHeight}px`;
       sendBtn.disabled =
         (sending && unchanged()) ||
-        (!input.value.trim() && !newImages().length) ||
+        (!input.value.trim() && !newImages().length && !readsFor(null).length) ||
         // A rewind under way (SA-324): a message now would land on the branch it leaves. The box keeps the text.
         (target === 'here' && !!(chatStatus && chatStatus.rewinding));
     }
@@ -1768,7 +1769,7 @@
 
     /** The box holds just what the pending send took from it: nothing typed or added since. */
     function unchanged() {
-      return holdsPending() && !newImages().length;
+      return holdsPending() && !newImages().length && !readsFor(null).length;
     }
 
     /**
@@ -1798,12 +1799,12 @@
       return all.filter((t) => t.trim()).join('\n\n');
     }
 
-    /** What the note says while messages wait behind the pending send; '' when none does. */
+    /** What the note says while messages wait, behind the pending send or for the first one's images; '' when none does. */
     const waitingNote = () =>
       waiting.length > 1
-        ? `${waiting.length} messages queued. They send in order once the message before them is taken.`
+        ? `${waiting.length} messages queued. They send in order once ${sending ? 'the message before them is taken' : "the first one's images are read"}.`
         : waiting.length
-          ? 'Queued. Sends once the message before it is taken.'
+          ? `Queued. Sends once ${sending ? 'the message before it is taken' : 'its images are read'}.`
           : '';
 
     /**
@@ -1832,6 +1833,8 @@
             waiting = waiting.filter((x) => x !== m);
             waitingChanged();
           }
+          // The one behind it may have waited only for this one's images.
+          if (!sending && sendNext()) waitingChanged();
           input.focus();
         });
       }
@@ -1841,14 +1844,15 @@
       const had = f && unsentBox.contains(f) ? f.dataset : null;
       unsentBox.innerHTML = list
         .map((m) => {
-          const n = m.images.length;
+          const n = m.images.length + readsFor(m).length;
+          const why = !sending && m === waiting[0] ? 'Sent once its images are read' : 'Sent once the message before it is taken';
           const buttons =
             m === pending
               ? ''
               : `<span class="queued-actions"><button class="icon-btn" data-unsent="edit" data-id="${m.id}" title="Edit: back to the message box, out of the queue" aria-label="Edit queued message"><i class="codicon codicon-edit"></i></button>` +
                 `<button class="icon-btn" data-unsent="remove" data-id="${m.id}" title="Remove from the queue" aria-label="Remove queued message"><i class="codicon codicon-trash"></i></button></span>`;
           return (
-            `<div class="msg user chat-pending queued"><div class="msg-meta"><span class="pill" title="Sent once the message before it is taken"><i class="codicon codicon-history"></i>queued</span>${buttons}You</div>` +
+            `<div class="msg user chat-pending queued"><div class="msg-meta"><span class="pill" title="${why}"><i class="codicon codicon-history"></i>queued</span>${buttons}You</div>` +
             `<div class="bubble">${m.text ? `<div class="unsent-text">${esc(m.text)}</div>` : ''}` +
             (n ? `<div class="chat-images"><i class="codicon codicon-file-media"></i>${n === 1 ? '1 image' : `${n} images`}</div>` : '') +
             (m.contextLabel
@@ -1867,6 +1871,7 @@
 
     /** `waiting` or the box changed with no input event: the bubbles, the menus, the saved draft and the note follow. */
     function waitingChanged() {
+      if (!sending && !waiting.length) held = false;
       renderUnsent();
       renderContext();
       renderSlash();
@@ -1894,6 +1899,7 @@
         input.value = [...texts, ...(input.value.trim() ? [input.value] : [])].join('\n\n');
       }
       images = [...list.flatMap((m) => m.images), ...images];
+      readsToBox(list);
       waiting = waiting.filter((m) => !list.includes(m));
       keepDismissed(list);
       waitingChanged();
@@ -1908,12 +1914,17 @@
     const box = composer.querySelector('.composer-box');
     /** The images waiting to go: { mediaType, data (base64), size }. */
     let images = [];
-    /** Images still being read from the clipboard or the drop. */
-    let reading = 0;
-    /** The bytes of the images still being read. */
-    let readingBytes = 0;
+    /**
+     * The images still being read from the clipboard or a drop: { size, for }. `for` is null while one is the box's, or
+     * the waiting message it was added to, once Enter was pressed on that (SA-763).
+     */
+    let reads = [];
+    const readsFor = (m) => reads.filter((r) => r.for === m);
+    /** Messages come back to the box: so do their images still being read. */
+    const readsToBox = (list) => reads.forEach((r) => list.includes(r.for) && (r.for = null));
+    const bytesOf = (list) => list.reduce((n, x) => n + x.size, 0);
     /** The bytes of the images waiting to go, all together. */
-    const imageBytes = () => images.reduce((n, im) => n + im.size, 0);
+    const imageBytes = () => bytesOf(images);
     const mb =(n) => `${Math.round((n / 1024 / 1024) * 10) / 10} MB`;
 
     function note(text) {
@@ -1955,32 +1966,45 @@
           refused = `That image is ${mb(f.size)}; the limit is ${mb(can.maxBytes)} per image.`;
           continue;
         }
-        if (images.length + reading >= can.max) {
+        if (images.length + readsFor(null).length >= can.max) {
           refused = `A message can take up to ${can.max} images.`;
           break;
         }
-        if (imageBytes() + readingBytes + f.size > can.maxTotalBytes) {
+        if (imageBytes() + bytesOf(readsFor(null)) + f.size > can.maxTotalBytes) {
           refused = `That image would take this message's images past ${mb(can.maxTotalBytes)} in all. Send these first, or remove some.`;
           continue;
         }
-        reading++;
-        readingBytes += f.size;
+        const read = { size: f.size, for: null };
+        reads.push(read);
         const reader = new FileReader();
         reader.onload = () => {
-          reading--;
-          readingBytes -= f.size;
+          reads = reads.filter((r) => r !== read);
           const url = String(reader.result);
-          images.push({ mediaType: f.type, data: url.slice(url.indexOf(',') + 1), size: f.size });
-          renderImages();
+          const image = { mediaType: f.type, data: url.slice(url.indexOf(',') + 1), size: f.size };
+          if (!read.for) {
+            images.push(image);
+            renderImages();
+            return;
+          }
+          read.for.images.push(image);
+          if (!sending && sendNext()) waitingChanged();
         };
         reader.onerror = () => {
-          reading--;
-          readingBytes -= f.size;
-          note('An image could not be read.');
+          reads = reads.filter((r) => r !== read);
+          const at = waiting.indexOf(read.for);
+          if (at >= 0) {
+            // Not sent without it unasked. What was queued behind it comes back too, as behind a refused send.
+            takeBack(waiting.slice(at));
+            note('Not sent, as an image could not be read. It is back in the box without that image.');
+          } else if (!read.for) {
+            note('An image could not be read.');
+            grow();
+          }
         };
         reader.readAsDataURL(f);
       }
       note(refused);
+      grow();
       return true;
     }
 
@@ -2062,7 +2086,6 @@
       m.post = {
         command: 'chatSend',
         text,
-        images: imgs.length ? imgs.map((im) => ({ mediaType: im.mediaType, data: im.data })) : undefined,
         context: context ? editorCtx.id : undefined,
       };
       return m;
@@ -2074,6 +2097,8 @@
       pending = m;
       early = null;
       if (m.post.command === 'chatSend') {
+        // Taken here, not at Enter: some can have been still being read then.
+        m.post.images = m.images.length ? m.images.map((im) => ({ mediaType: im.mediaType, data: im.data })) : undefined;
         // The mode the picker shows now, not at Enter: it can have changed while the message waited, by a pick or as the
         // session went on elsewhere, and an older one would count as a new pick and switch the tab back (SA-703).
         m.post.permissionMode = modePick ? modePick.value : undefined;
@@ -2082,33 +2107,47 @@
       vscode.postMessage(m.post);
     }
 
+    /** Sends the first waiting message, unless its images are still being read; true when it went. */
+    function sendNext() {
+      const next = waiting[0];
+      if (!next || readsFor(next).length) return false;
+      waiting.shift();
+      // Out of the box since it was queued, so it is neither looked for there nor lost if it fails.
+      Object.assign(next, { queued: true, lifted: 'start', imagesOut: true, contextOut: true });
+      dispatch(next);
+      return true;
+    }
+
     function send(pickModel) {
       // While a send is pending the box can still hold what it took: that is on its way, and is not sent again.
       const text = holdsPending() ? '' : input.value.trim();
       const imgs = newImages();
-      if (!text && !imgs.length) {
+      const unread = readsFor(null);
+      const count = imgs.length + unread.length;
+      if (!text && !count) {
         setMenu(false);
         return;
       }
-      if (imgs.length && target !== 'here') {
+      if (count && target !== 'here') {
         note('Images go only with Chat here. Remove them, or pick Chat here in the ⌃ menu next to Send.');
         return;
       }
       // Messages taken back unsent can bring more back to the box than one message takes.
       const max = chat && chat.images ? chat.images.max : 0;
-      if (imgs.length > max) {
-        note(`A message can take up to ${max} images. Remove ${imgs.length - max} to send.`);
+      if (count > max) {
+        note(`A message can take up to ${max} images. Remove ${count - max} to send.`);
         return;
       }
       const maxTotal = chat && chat.images ? chat.images.maxTotalBytes : 0;
-      const bytes = imgs.reduce((n, im) => n + im.size, 0);
-      if (imgs.length && bytes > maxTotal) {
+      const bytes = bytesOf(imgs) + bytesOf(unread);
+      if (count && bytes > maxTotal) {
         note(`This message's images come to ${mb(bytes)}; one message takes up to ${mb(maxTotal)}. Remove some to send.`);
         return;
       }
-      if (sending) {
+      if (sending || waiting.length || unread.length) {
         // The send before is not taken yet. Enter again on the same text does nothing (it is on its way); new text waits
-        // its turn and goes once that one is taken, so a quick follow-up is neither dropped nor wiped (SA-265).
+        // its turn and goes once that one is taken, so a quick follow-up is neither dropped nor wiped (SA-265). With no
+        // send before it, a message whose images are still being read waits for them, and later ones behind it (SA-763).
         const before = waiting.at(-1) || pending;
         if (before && before.target !== 'here') {
           // Except behind a send to another tool: that one usually closes this tab once it has gone
@@ -2124,6 +2163,7 @@
         // It goes as it is now, and leaves the box to what is typed next (SA-703).
         const m = takeMessage(text, imgs, pickModel);
         m.id = ++waitingSeq;
+        for (const r of unread) r.for = m;
         waiting.push(m);
         if (text) {
           if (pending && !pending.lifted) {
@@ -2636,12 +2676,7 @@
         early = null;
         sending = false;
         pending = null;
-        const next = waiting.shift();
-        if (next) {
-          // Out of the box since it was queued, so it is neither looked for there nor lost if it fails.
-          Object.assign(next, { queued: true, lifted: 'start', imagesOut: true, contextOut: true });
-          dispatch(next);
-        } else held = false;
+        sendNext();
         // The box changed with no input event: the / and @ menus follow what it holds now, closed once it is empty
         // (SA-409).
         waitingChanged();
@@ -2653,6 +2688,7 @@
         const text = allText();
         if (text !== input.value) input.value = text;
         images = [...(took && took.imagesOut ? took.images : []).filter((im) => !images.includes(im)), ...waiting.flatMap((m) => m.images), ...images];
+        readsToBox(waiting);
         keepDismissed([...(took ? [took] : []), ...waiting]);
         sending = false;
         pending = null;

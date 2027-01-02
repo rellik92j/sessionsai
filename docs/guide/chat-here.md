@@ -315,6 +315,8 @@ The box takes PNG, JPEG, GIF and WebP images, up to 10 MB each, 8 per message, a
 
 Images go with **Chat here** only: pick it in the ⌃ menu next to **Send** to send them. Your message's bubble says how many images went with it, and once the session log has the message the transcript shows them as thumbnails under it.
 
+You can press Enter right after adding an image. If the image is still being read, the message shows as **queued** and goes with it a moment later. An image you add after pressing Enter goes with your next message. If an image can't be read, the message isn't sent: it comes back to the box, and a line above the box says why.
+
 If a message is taken back unsent (with **Stop**, say), its images return to the box with its text. Unsent text survives a reload of the window, but unsent images do not, so paste them again after a reload.
 
 ### Pasting text that comes with a picture
