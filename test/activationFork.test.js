@@ -487,7 +487,7 @@ for (const when of ['before', 'after']) {
         if (when === 'after') {
           await goesOn();
         }
-        await waitFor(() => posted('chatState').at(-1).mode === 'plan', 'the newest mode');
+        await waitFor(() => posted('chatState').at(-1)?.mode === 'plan', 'the newest mode');
         assert.match(notice(), /exited|stopped|ended/i);
         await send(panel, 'Second try');
         await waitFor(() => starts.length === 2, 'the second process');
@@ -585,7 +585,7 @@ for (const turn of [true, false]) {
         write(...(turn ? TO_PLAN.map((r) => ({ ...r, timestamp: now })) : [{ type: 'permission-mode', permissionMode: 'plan' }]));
         age(file);
         await reload();
-        await waitFor(() => posted('chatState').at(-1).mode === 'plan', 'the newest mode');
+        await waitFor(() => posted('chatState').at(-1)?.mode === 'plan', 'the newest mode');
         await send(panel, 'Second try');
         await waitFor(() => starts.length === 2, 'the second process');
         assert.deepEqual(modes(starts), ['acceptEdits', 'plan']);
