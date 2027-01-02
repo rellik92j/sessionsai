@@ -48,7 +48,11 @@ function shells(commands) {
   return [[windows ? gitBash() : 'bash', [file]], ...exes.map((exe) => [exe, ['-NoProfile', '-Command', powershell]])];
 }
 /** A call as the hook gets it. The folder has a named command in it, and what the call is for has the end of another. */
-const call = (command) => JSON.stringify({ sessionId: 's', timestamp: 1, cwd: 'C:\\new\\psql', toolName: 'powershell', toolArgs: { command, description: 'Check the pods before we apply' } });
+const callWith = (toolArgs) => JSON.stringify({ sessionId: 's', timestamp: 1, cwd: 'C:\\new\\psql', toolName: 'powershell', toolArgs });
+const argsOf = (command) => ({ command, description: 'Check the pods before we apply' });
+const call = (command) => callWith(argsOf(command));
+/** The same with its arguments as a JSON string, as GitHub's docs show them (SA-901). */
+const callAsString = (command) => callWith(JSON.stringify(argsOf(command)));
 const run = ([exe, args], input) =>
   new Promise((resolve, reject) => {
     const child = spawn(exe, args, { windowsHide: true });
@@ -73,14 +77,16 @@ async function answers(shell, inputs) {
   return all;
 }
 
-test("in this computer's own shells the hook asks at every way to write the commands, and leaves others alone", async () => {
+test("in this computer's own shells the hook asks at every way to write the commands, and leaves others alone, with the arguments as an object and as a JSON string", async () => {
   for (const shell of shells({ own: OWN, named: NAMED })) {
-    const got = await answers(shell, [...ASKS, ...LEAVES].map(call));
-    assert.deepEqual(got.filter((g) => g.code || g.err), [], shell[0]);
-    const asks = got.map(({ out }) => (out ? JSON.parse(out).permissionDecision : 'nothing'));
-    assert.deepEqual(ASKS.filter((_, i) => asks[i] !== 'ask'), [], `${shell[0]} doesn't ask`);
-    assert.deepEqual(LEAVES.filter((_, i) => asks[ASKS.length + i] !== 'nothing'), [], `${shell[0]} asks`);
-    assert.match(JSON.parse(got[0].out).permissionDecisionReason, /sessionsai-ask-first\.json/);
+    for (const [form, as] of [['object', call], ['string', callAsString]]) {
+      const got = await answers(shell, [...ASKS, ...LEAVES].map(as));
+      assert.deepEqual(got.filter((g) => g.code || g.err), [], `${shell[0]}, ${form}`);
+      const asks = got.map(({ out }) => (out ? JSON.parse(out).permissionDecision : 'nothing'));
+      assert.deepEqual(ASKS.filter((_, i) => asks[i] !== 'ask'), [], `${shell[0]} doesn't ask, ${form}`);
+      assert.deepEqual(LEAVES.filter((_, i) => asks[ASKS.length + i] !== 'nothing'), [], `${shell[0]} asks, ${form}`);
+      assert.match(JSON.parse(got[0].out).permissionDecisionReason, /sessionsai-ask-first\.json/);
+    }
   }
 });
 
