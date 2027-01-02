@@ -52,6 +52,8 @@ const progress = (running) =>
 const agentsOf = (html) => /<details class="side-section" data-section="agents"[\s\S]*?<\/details>/.exec(html)?.[0] ?? '';
 /** The rows of `html` as [description, hidden]. */
 const rows = (html) => [...html.matchAll(/<li( hidden data-extra)?[^>]*>[\s\S]*?<span class="side-main">([^<]*)<\/span>/g)].map((m) => [m[2], !!m[1]]);
+/** Each row's tag, by its description. */
+const tags = (html) => Object.fromEntries([...html.matchAll(/<span class="side-main">([^<]*)<\/span>(?:<span class="side-tag [^>]*>([^<]*)<)?/g)].map((m) => [m[1], m[2] ?? '']));
 /** A group's rows by its key ('running' or 'done'). */
 const group = (html, key) => {
   const m = new RegExp(`<div class="side-group" role="group" aria-labelledby="side-agents-${key}"><div class="side-group-head" id="side-agents-${key}">(\\w+)<span>(\\d+)</span></div><ul class="side-list">([\\s\\S]*?)</ul></div>`).exec(html);
@@ -387,4 +389,24 @@ test('MCP servers: a name a log gives is drawn as plain text, whatever is in it'
   const section = /<details class="side-section" data-section="mcp"[\s\S]*?<\/details>/.exec(html)?.[0] ?? '';
   assert.match(section, /<span class="side-main">&lt;img src=x onerror=&quot;go\(\)&quot;&gt; &amp; &#39;co&#39;<\/span><span class="side-badge">×2<\/span>/);
   assert.doesNotMatch(section, /<img/);
+});
+
+test("a background agent that was cut off is tagged Unfinished, by its card's rule", () => {
+  const states = [
+    ['cut off', { unfinished: true }, { launch: 'cut-off' }, 'Unfinished'],
+    ['cut off while it waited', { replied: true }, { launch: 'cut-off-waiting' }, 'Unfinished'],
+    ['cut off after a reply', { replied: true }, { launch: 'cut-off' }, ''],
+    ['its reply reached the session', {}, { launch: 'cut-off-waiting' }, ''],
+    ['stopped', { unfinished: true }, { launch: 'cut-off', stopped: true }, 'Stopped'],
+    ['stopped by its call', { stopped: true }, { launch: 'cut-off' }, ''],
+    ['waiting', { replied: true }, { launch: 'waiting' }, ''],
+    ['not known', { unfinished: true }, {}, ''],
+    ['running', { unfinished: true }, { launch: 'running', running: true }, ''],
+  ];
+  const list = subagents(states.length).map((a, i) => ({ ...a, description: states[i][0], background: true, ...states[i][1] }));
+  const read = progress([]);
+  states.forEach(([, , p], i) => read.set(agentId(i + 1), { ...read.get(agentId(i + 1)), ...p }));
+  const html = agentsOf(renderSideSections(insights({ subagents: list }), '', read));
+  assert.deepEqual(tags(html), Object.fromEntries(states.map(([name, , , tag]) => [name, tag])));
+  assert.match(html, /<span class="side-tag cut-off" title="It stopped with the Claude Code process that ran it\. [^"]*">Unfinished<\/span>/);
 });

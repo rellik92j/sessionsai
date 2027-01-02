@@ -7512,10 +7512,15 @@ function runningCalls(entries: readonly TranscriptEntry[], progress: ReadonlyMap
  * What the card of a background launch says of its run (SA-899), or undefined for one that says what it did before: its
  * reply, that it was stopped, or that it started. One whose reply reached the main session stays as it is, also while it
  * is resumed. A reply from before it went on stays when it is cut off, unless it had only said that it waits. `unknown`:
- * that isn't its reply either, and nothing else is known.
+ * that isn't its reply either, and nothing else is known. `replied`: the card has a text to show. Its row in Session
+ * details goes by this too, so that the two agree on one that was cut off (SA-904).
  */
-function shownLaunch(s: NonNullable<TranscriptEntry['subagent']>, parts: readonly TranscriptPart[], p: RowProgress | undefined): 'running' | 'waiting' | 'unknown' | 'cut-off' | undefined {
-  if (!p?.launch || !s.background || s.handback || !(s.unfinished || s.stopped || parts.length)) {
+function shownLaunch(
+  s: Pick<NonNullable<TranscriptEntry['subagent']>, 'background' | 'handback' | 'stopped' | 'unfinished'>,
+  replied: boolean,
+  p: RowProgress | undefined,
+): 'running' | 'waiting' | 'unknown' | 'cut-off' | undefined {
+  if (!p?.launch || !s.background || s.handback || !(s.unfinished || s.stopped || replied)) {
     return undefined;
   }
   if (p.launch === 'running') {
@@ -7543,7 +7548,7 @@ function runningKey(entries: readonly TranscriptEntry[], progress: ReadonlyMap<s
   for (const e of entries) {
     const id = e.role === 'subagent' ? e.subagent?.agentId : undefined;
     const p = id ? progress?.get(id) : undefined;
-    const launch = id ? shownLaunch(e.subagent!, e.parts, p) : undefined;
+    const launch = id ? shownLaunch(e.subagent!, e.parts.length > 0, p) : undefined;
     if (launch) {
       launches.set(id!, launch);
     }
@@ -7586,7 +7591,7 @@ function renderSubagent(e: TranscriptEntry, running?: RunningCalls, progress?: R
   const s = e.subagent ?? {};
   const name = s.name ?? 'Subagent';
   const p = s.agentId ? progress?.get(s.agentId) : undefined;
-  const launch = shownLaunch(s, e.parts, p);
+  const launch = shownLaunch(s, e.parts.length > 0, p);
   // Still running: what its log holds so far is not its reply yet, so the card says it runs instead.
   const isRunning = launch === 'running' || (!!s.toolUseId && !!running?.has(s.toolUseId));
   const runs = launch ? LAUNCH_LABELS[launch] : isRunning ? runningLabel(running!.get(s.toolUseId!)) : '';
@@ -8322,8 +8327,10 @@ export function renderSideSections(ins: SessionInsights, cwd: string, progress?:
         : '';
     // Stopped before it handed back (SA-280): said in a tag on the title line.
     const stoppedTag = p?.stopped && !p.running ? '<span class="side-tag stopped" title="Stopped before it handed back its reply">Stopped</span>' : '';
+    // Cut off with the process that ran it (SA-904): in the card's word, and by the card's rule.
+    const cutOffTag = !p?.running && shownLaunch(a, !!a.replied, p) === 'cut-off' ? `<span class="side-tag cut-off" title="${CUT_OFF_TITLE}">Unfinished</span>` : '';
     const gap = p?.stop ? '<span class="side-stop-gap" aria-hidden="true"></span>' : '';
-    const body = `<span class="side-main">${escapeHtml(a.description || a.type)}</span>${stoppedTag}${model}${gap}<span class="side-sub">${sub}</span>${step}`;
+    const body = `<span class="side-main">${escapeHtml(a.description || a.type)}</span>${stoppedTag}${cutOffTag}${model}${gap}<span class="side-sub">${sub}</span>${step}`;
     const cls = `side-row subagent-row${p?.running ? ' running' : ''}`;
     // Its Stop sits beside the row's button, over the end of its title line, while it can be stopped from here.
     const stop = p?.stop && a.agentId ? stopButtonHtml(a.agentId, stopName(a.type, a.description), 'row', p.stop === 'stopping') : '';
