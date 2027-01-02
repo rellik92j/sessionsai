@@ -913,6 +913,31 @@ test("Move …'s Workers Here…: asked first, with both folders and what the se
   assert.deepEqual(ended(same).buttons, [TAILOR_BUTTON]);
 });
 
+test('the question promises the way back only where a run in the old folder offers it; else it points to the setting', async () => {
+  const vault = await makeVault({ BBB: 'Second work' });
+  const files = await agentsFor('AAA');
+  const { '.claude/agents/worker.md': _, ...noWorker } = files;
+  const OFFERED = 'run Add Agents to a Repo… for that folder, which then offers it.';
+  const BY_HAND = 'change the AAA entry in claudeSessions.agentVault.projects back yourself.';
+  for (const [what, inOld, says, more] of [
+    ['its own agents', files, OFFERED],
+    ['a worker.md with an agent of another name', { ...files, '.claude/agents/worker.md': own('builder') }, BY_HAND],
+    ['no worker.md', noWorker, BY_HAND],
+    ['no agents', {}, BY_HAND],
+    ["another project's agents", await agentsFor('BBB'), BY_HAND],
+    ["another project's folder too", files, BY_HAND, (old) => ({ BBB: { folder: old } })],
+  ]) {
+    const [old, repo] = [repoWith(inOld, 'old'), repoWith(files)];
+    const setting = { AAA: { folder: old, agent: 'builder' }, ...more?.(old) };
+    const ui = await agentsIn(repo, vault, setting, ['Go On for AAA', LEAVE, MOVE, 'Move Here', LEAVE], 3);
+    assert.equal(ui.after()[1].detail.split('\n\n')[1], `Agents in ${old} stay there as they are. To move the workers back, ${says}`, what);
+    if (what === 'its own agents' || what.startsWith('a worker.md')) {
+      const back = await agentsIn(old, vault, ui.settings[PROJECTS], ['Go On for AAA', LEAVE, LEAVE]);
+      assert.equal(ended(back).buttons.includes(MOVE), says === OFFERED, what);
+    }
+  }
+});
+
 test("Use for … Workers stays, with no question, for a project with no folder, one that is gone, this one, or a folder in this repo; not with a worker.md of another name", async () => {
   const vault = await makeVault();
   const files = await agentsFor('AAA');
@@ -993,4 +1018,15 @@ test('"worktree": false goes by the three files; where they do not agree it is k
   assert.ok(taken.detail.includes('It also gets "worktree": false, so they start in the folder itself.'), taken.detail);
   assert.doesNotMatch((await run(inFolder, elsewhere, MOVE, true)).detail, /worktree/);
   assert.deepEqual((await run(branches, here('worker'), USE)).saved, { agent: 'worker' });
+
+  // By the entry at the click, not the one there was when the message came.
+  for (const [atFirst, atClick] of [[{ worktree }, {}], [{}, { worktree }]]) {
+    const repo = repoWith(mixed);
+    const entry = { folder: repo, agent: 'builder' };
+    const ui = { answers: ['demo-repo', LEAVE, () => ((ui.settings[PROJECTS] = { AAA: { ...entry, ...atClick } }), USE), LEAVE] };
+    command(ui, { vault, open: [repo], settings: { [PROJECTS]: { AAA: { ...entry, ...atFirst } } } });
+    await ui.agents.run();
+    await waitFor(ui, () => ui.updates.length, 'the save');
+    assert.deepEqual(ui.updates[0][1].AAA, { folder: repo, agent: 'worker', ...atClick });
+  }
 });

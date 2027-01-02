@@ -620,7 +620,8 @@ goes on into Add Agents with the project and folder answered (`AgentStart`).
   the base branch or the test command.
 - **Only a question moves a project's workers from a folder that is there** (SA-878, `workerOffer`). The entry is read again at the
   click and after the question, so what is replaced is always what the question named. A run that adds nothing makes the same
-  offer, which is the way back. Where the three files don't agree on how work is done, `"worktree": false` stays for the same
+  offer, which is the way back. The question promises that only where the old folder would offer it (`offersBack`), and else points
+  to the setting. Where the three files don't agree on how work is done, `"worktree": false` stays for the same
   folder and isn't taken to another.
 - An Add that started from Add a Project saves with no question, since its confirmation has said so.
 

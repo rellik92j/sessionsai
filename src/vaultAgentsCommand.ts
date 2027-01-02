@@ -197,8 +197,8 @@ export function confirmation(o: {
   ].join('\n');
 }
 
-/** Everything the user should know before a project's workers move to `to`, in words (SA-878). `before` is its entry now, and `after` the one that is saved. */
-export function moveConfirmation(project: string, before: Entry, after: Entry, to: string): string {
+/** Everything the user should know before a project's workers move to `to`, in words (SA-878). `before` is its entry now, and `after` the one that is saved. `offersBack`: Add Agents in the old folder would offer the way back. */
+export function moveConfirmation(project: string, before: Entry, after: Entry, to: string, offersBack: boolean): string {
   const other = before.agent && before.agent !== after.agent ? `, in place of ${before.agent}` : '';
   const worktree =
     after.worktree === before.worktree
@@ -208,7 +208,7 @@ export function moveConfirmation(project: string, before: Entry, after: Entry, t
         : ' "worktree": false, which has them start in the folder itself now, is taken out.';
   return [
     `The ${project} entry in the claudeSessions.${WORKER_PROJECTS_SETTING} setting gets the folder ${to} and the agent ${after.agent}${other}.${worktree} Start a Worker goes by it from then on.`,
-    `Agents in ${before.folder} stay there as they are. To move the workers back, run ${TITLE}… for that folder, which then offers it.`,
+    `Agents in ${before.folder} stay there as they are. To move the workers back, ${offersBack ? `run ${TITLE}… for that folder, which then offers it` : `change the ${project} entry in claudeSessions.${WORKER_PROJECTS_SETTING} back yourself`}.`,
   ].join('\n\n');
 }
 
@@ -844,6 +844,25 @@ export class AgentAdder {
   }
 
   /**
+   * Whether this command, run for `folder` once the project's workers start elsewhere, offers to move them back: its
+   * worker.md holds the agent `worker`, and nothing there makes the folder another project's, or one that can't be used.
+   */
+  private async offersBack(project: string, folder: string, vault: string): Promise<boolean> {
+    const place = await this.check(folder, vault);
+    if ('refused' in place) {
+      return false;
+    }
+    const setting = config().get<unknown>(WORKER_PROJECTS_SETTING);
+    const others = Object.keys(setting && typeof setting === 'object' ? setting : {}).flatMap((key) => (key === project ? [] : projectEntry(setting, key).folder ?? []));
+    const [agents, named, repos] = await Promise.all([listAgents(place.repo, this.deps.userAgents()), namedIn(place.dir), Promise.all(others.filter((f) => this.deps.probe.isDirectory(f)).map(repoOf))]);
+    return (
+      agents.some((a) => a.scope === 'project' && a.name === WORKER && path.basename(a.filePath).toLowerCase() === `${WORKER}.md`) &&
+      named.every((f) => f.keys.every((k) => k === project)) &&
+      !repos.some((r) => sameFolder(r, place.repo))
+    );
+  }
+
+  /**
    * The offer to start the project's workers as the new agent; undefined when they are already, or no such agent is there.
    * Only the click saves it, and only after a question when that takes them from another folder. `way` is undefined when
    * the files there don't agree on how work is done.
@@ -894,7 +913,7 @@ export class AgentAdder {
           if (!from || JSON.stringify(entry) === agreed || stale()) {
             return save();
           }
-          const detail = moveConfirmation(project, entry, entryOver(entry), repo);
+          const detail = moveConfirmation(project, entry, entryOver(entry), repo, await this.offersBack(project, from, setting));
           if ((await vscode.window.showInformationMessage(`Move ${project}'s workers from ${from} to ${repo}?`, { modal: true, detail }, MOVE)) !== MOVE) {
             return { left: `Nothing was changed: ${project}'s workers go on starting in ${from}.` };
           }

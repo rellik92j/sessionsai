@@ -714,7 +714,7 @@ export default {
                 assert(!(await button(toast, "Use for DEMO's Workers").count()), await toast.innerText());
                 await button(toast, "Move DEMO's Workers Here…").click();
                 const ask = await modal(ctx, "Move DEMO's workers from");
-                has(await ask.innerText(), `from ${from} to ${to}?`, `Agents in ${from} stay there as they are.`);
+                has(await ask.innerText(), `from ${from} to ${to}?`, `Agents in ${from} stay there as they are. To move the workers back, run Add Agents to a Repo… for that folder`);
                 return ask;
               };
               /** The command on `folder`, which has DEMO's agents already but is not its folder, which is `other`. */
