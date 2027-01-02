@@ -13,7 +13,7 @@ import { appendFileSync, mkdirSync, readFileSync, rmSync, utimesSync, writeFileS
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
-import { assert, clickCardAction, clickMenuItem, copied, events, frameWith, isExtensionTrace, logPath, selectText, waitFor, sidebar } from '../harness.mjs';
+import { assert, clickCardAction, copied, events, frameWith, isExtensionTrace, logPath, pickInMenu, selectText, waitFor, sidebar } from '../harness.mjs';
 import { assertVaultEntry, assertVaultRules, CHAT_HERE_CONTINUE_TIP, setSetting, withAgentVault, withSetting } from './resume.mjs';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -571,11 +571,10 @@ async function menuTitles(ctx, side, id) {
   return (await items.allTextContents()).map((t) => t.trim()).filter(Boolean);
 }
 
-/** Right-clicks the session's card and picks `label` (exactly) from the context menu (see clickMenuItem). */
+/** Right-clicks the session's card and picks `label` (exactly) from the context menu (see pickInMenu). */
 async function cardMenu(ctx, side, id, label) {
-  await side.click(cardSel(id), { button: 'right' });
   const item = ctx.page.locator('.monaco-menu .action-item', { hasText: new RegExp(`^\\s*${label}\\s*$`) }).first();
-  await clickMenuItem(item, { what: `"${label}" in the card's menu` });
+  await pickInMenu(() => side.click(cardSel(id), { button: 'right' }), item, `"${label}" in the card's menu`);
 }
 
 const text = async (frame, selector) => frame.$$eval(selector, (els) => els.map((e) => (e.textContent || '').replace(/\s+/g, ' ').trim()));
@@ -585,10 +584,17 @@ const has = async (frame, selector) => (await frame.$(selector)) !== null;
 
 const CHAT_BOX = '.interactive-session .interactive-input-editor';
 
-/** Runs `fn` with VS Code's own chat on, which the sandbox turns off, then puts that back. Nobody is signed in to it. */
+/**
+ * Runs `fn` with VS Code's own chat on, which the sandbox turns off, then puts that back. Nobody is signed in to it.
+ *
+ * The chat shows in the secondary side bar, which closes when the chat goes. It was open and empty before, so it is opened
+ * again: left closed, every scenario after this one had a wider editor area than when run alone, and four failed (SA-854).
+ */
 async function withVsCodeChat(ctx, fn) {
   const file = path.join(ctx.s.userData, 'User', 'settings.json');
   const set = (off) => writeFileSync(file, JSON.stringify({ ...JSON.parse(readFileSync(file, 'utf8')), 'chat.disableAIFeatures': off }, null, 2));
+  const bar = ctx.page.locator('.part.auxiliarybar');
+  const barWasOpen = await bar.isVisible();
   set(false);
   try {
     return await fn();
@@ -598,6 +604,12 @@ async function withVsCodeChat(ctx, fn) {
   } finally {
     set(true);
     await waitFor('the VS Code chat to go', async () => !(await ctx.page.locator(CHAT_BOX).isVisible()), 10_000);
+    if (barWasOpen) {
+      // It closes a moment after the chat has gone.
+      await bar.waitFor({ state: 'hidden', timeout: 5_000 }).catch(() => undefined);
+      if (!(await bar.isVisible())) await ctx.page.locator('.part.titlebar .action-label[aria-label*="Secondary Side Bar"]').first().click();
+      await bar.waitFor({ state: 'visible', timeout: 5_000 });
+    }
   }
 }
 

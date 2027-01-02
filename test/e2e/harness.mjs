@@ -1718,7 +1718,7 @@ export async function clickMenuItem(item, { what = 'the menu item', ran, timeout
     if (ran && (await ran())) return clicks;
     if (!(await item.isVisible())) {
       if (clicks) return clicks;
-      throw new Error(`the menu closed before ${what} could be clicked`);
+      throw Object.assign(new Error(`the menu closed before ${what} could be clicked`), { unclicked: true });
     }
     if (clicks && Date.now() > end) {
       throw new Error(`${what} still showed after ${clicks} click${clicks === 1 ? '' : 's'}: no click took effect`);
@@ -1732,12 +1732,29 @@ export async function clickMenuItem(item, { what = 'the menu item', ran, timeout
   }
 }
 
-/** Right-clicks the session's card in the sidebar and picks `label` from the context menu (see clickMenuItem). */
+/**
+ * Opens a context menu with `open` (a right-click) and clicks `item` in it (see clickMenuItem). When a menu or a question
+ * closes, VS Code gives the keyboard back to the page a moment later. A menu opened before that closes again as the
+ * keyboard leaves it, 3 times in 150 right-clicks made straight after Escape (SA-854). Nothing in it was clicked then,
+ * so it is opened again, up to twice and with a `note:` line; a menu that never stays open still fails.
+ */
+export async function pickInMenu(open, item, what) {
+  for (let again = 0; ; again++) {
+    await open();
+    try {
+      return await clickMenuItem(item, { what });
+    } catch (err) {
+      if (!err.unclicked || again === 2) throw err;
+      console.log(`     note: ${err.message}; opening it again`);
+    }
+  }
+}
+
+/** Right-clicks the session's card in the sidebar and picks `label` from the context menu (see pickInMenu). */
 export async function sidebarMenu(ctx, label) {
   const side = await sidebar(ctx);
-  await side.click(`.card[data-id$=":${ctx.id}"]`, { button: 'right' });
   const item = ctx.page.locator('.monaco-menu .action-item', { hasText: label }).first();
-  await clickMenuItem(item, { what: `"${label}" in the sidebar menu` });
+  await pickInMenu(() => side.click(`.card[data-id$=":${ctx.id}"]`, { button: 'right' }), item, `"${label}" in the sidebar menu`);
 }
 
 /**

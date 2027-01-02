@@ -2840,6 +2840,8 @@ function descriptionEditorScenarios() {
           await waitFor('Ctrl+B on a chip to close the side bar', async () => !(await sideBar()), 5_000);
           await keyboard.press('Control+B');
           await waitFor('the side bar to open again', sideBar, 5_000);
+          // The side bar takes the keyboard a moment after it shows, and would take it from the line clicked next (SA-854).
+          await settle();
 
           await selectLine(ctx, frame, `${RICH} > p`);
           for (const [press, tag] of [['Control+B', 'strong'], ['Control+I', 'em'], ['Control+E', 'code']]) {

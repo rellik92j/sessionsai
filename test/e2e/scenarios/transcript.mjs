@@ -3930,7 +3930,8 @@ export default {
         // Text selected outside the conversation offers nothing: the header, the top bar, the side panel (opened first),
         // and a selection that starts in the conversation but ends in the header. A selection made in script is enough,
         // since it is the page's own selection that decides.
-        await frame.click('#side-toggle');
+        // Open already where the tab is wide enough to dock it, and then the click would close it (SA-859).
+        if (!(await frame.$eval('body', (b) => b.classList.contains('side-open')))) await frame.click('#side-toggle');
         await frame.waitForSelector('#side-body', { state: 'visible' });
         const selectOutside = (selector, from) => frame.evaluate(([sel, start]) => {
           const el = document.querySelector(sel);

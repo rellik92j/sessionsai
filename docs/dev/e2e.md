@@ -274,6 +274,21 @@ still goes beside the terminal, as it does for users.
 The panel is there because `terminal-round-trip` moves its terminal into it. When that scenario failed, the terminal
 stayed there, over the lower part of the editor area, and the scenarios after it failed too (SA-854).
 
+The secondary side bar is not part of the reset: it starts open and empty, and a scenario that closes it opens it again.
+`other-tools-vscode-chat-other-folder` turns VS Code's own chat on and off, and the bar closed with the chat. Every later
+scenario in a full run then had a wider editor area than when run alone: Session details started docked, Done was on
+screen without scrolling, and a window narrowed to fit a panel was too narrow for the View menu. Four scenarios failed in
+full runs only (SA-854). `withVsCodeChat` in `scenarios/other-tools.mjs` now puts the bar back.
+
+Three more races came from keys and clicks faster than a person's, each measured in that item:
+
+- **Ctrl+A in a page's text box.** The page selects all at once, and VS Code has it select all again a moment later. Text
+  typed in between ends up selected (44 of 60 tries). Empty a box with `fill('')`, or Backspace for one character.
+- **A click right after the side bar is shown with Ctrl+B.** The side bar takes the keyboard a moment later, away from what
+  was clicked (7 of 20, none after 700 ms).
+- **A right-click right after a menu or question closes.** VS Code then gives the keyboard back to the page, which closes
+  the new menu (3 of 150). `pickInMenu` in `harness.mjs` opens it again when nothing in it was clicked.
+
 Before the key, the reset blurs whatever has focus, so the key is pressed in the workbench rather than in a webview. A
 key pressed in a transcript closes the transcript's own webview while the key is still down. That left the window
 with focus nowhere (`document.hasFocus()` false), and once a scenario hung in the reset until its 90 s ran out. After

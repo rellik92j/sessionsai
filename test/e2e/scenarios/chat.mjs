@@ -2430,9 +2430,9 @@ const buttonShown = async (ctx, id) => (await transcript(ctx)).$eval(id, (b) => 
 const tipOf = async (ctx, id) => (await transcript(ctx)).$eval(id, (b) => b.getAttribute('data-tip') || b.title);
 /** Empties the box and types `/` in it, and gives the menu's rows. */
 async function slashRowsNow(ctx) {
+  // Not Ctrl+A: see copilot-slash-menu-refresh.
+  await (await transcript(ctx)).fill('#composer-input', '');
   await (await transcript(ctx)).click('#composer-input');
-  await ctx.page.keyboard.press('Control+A');
-  await ctx.page.keyboard.press('Backspace');
   await waitFor('the menu to be closed', async () => !(await slashOpen(ctx)), 3_000);
   await ctx.page.keyboard.type('/');
   await waitFor('the / menu to open', () => slashOpen(ctx), 10_000);
@@ -3968,8 +3968,9 @@ const COPILOT_SCENARIOS = [
       const marker = path.join(ctx.s.copilot, 'e2e-skills-late');
       const clock = path.join(ctx.s.copilot, 'e2e-skills-clock');
       try {
+        // Backspace alone takes the / out. After Ctrl+A, VS Code selects all in the page once more a moment later, which
+        // selected the / typed next and closed its menu (SA-854).
         // The tab stays open: the box is emptied, the list has a new skill, and its age is past ten minutes.
-        await ctx.page.keyboard.press('Control+A');
         await ctx.page.keyboard.press('Backspace');
         await waitFor('the menu to close', async () => !(await slashOpen(ctx)), 3_000);
         writeFileSync(marker, 'late');
@@ -3979,7 +3980,6 @@ const COPILOT_SCENARIOS = [
         // Put the window's list back as the other scenarios expect it: the skill is gone, and a list that old is read again.
         rmSync(marker, { force: true });
         writeFileSync(clock, String(24 * 60_000));
-        await ctx.page.keyboard.press('Control+A');
         await ctx.page.keyboard.press('Backspace');
         await waitFor('the menu to close', async () => !(await slashOpen(ctx)), 3_000);
         await ctx.page.keyboard.type('/');
