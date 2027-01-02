@@ -10,7 +10,7 @@
 
 import { mkdirSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
-import { assert, centreCard, checkTooltipAccessibility, checkTooltipFocus, checkTooltipHover, clickMenuItem, copied, events, focusState, frameWith, logPath, openCommandPalette, projectDirName, scrolledWebviews, sidebar, transcript, waitFor, waitForKeyboard } from '../harness.mjs';
+import { assert, centreCard, checkTooltipAccessibility, checkTooltipFocus, checkTooltipHover, clickMenuItem, copied, events, focusState, frameWith, logPath, openCommandPalette, pickInMenu, projectDirName, scrolledWebviews, sidebar, transcript, waitFor, waitForKeyboard } from '../harness.mjs';
 import { asAPersonWould, clickEditor, editorHasFocus, runCommand, showsWhichIsOn, textEditor, vaultExpanded, vaultHeader } from './vault.mjs';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -555,11 +555,10 @@ async function cardMenu(page, frame, id) {
   return labels;
 }
 
-/** Right-clicks the card `id` and picks `label` (see clickMenuItem). */
+/** Right-clicks the card `id` and picks `label` (see pickInMenu). */
 async function cardMenuPick(page, frame, id, label) {
-  await frame.click(cardSel(id), { button: 'right' });
   const item = page.locator('.monaco-menu .action-item', { hasText: label }).first();
-  await clickMenuItem(item, { what: `"${label}" in the card's menu` });
+  await pickInMenu(() => frame.click(cardSel(id), { button: 'right' }), item, `"${label}" in the card's menu`);
 }
 
 /** The card's cache tag: its text, and whether it shows the session as kept warm. */
@@ -789,7 +788,9 @@ const scenarios = [
         });
         try {
           await waitFor('the active mark to go', async () => (await active()) === 'false,false', 40_000);
-          assert((await frame.$eval(`${cardSel(ctx.id)} time`, (t) => t.textContent)) === '10m', "the card's time did not follow");
+          // 11m when the page looked more than 30 s after the log was written: it rounds to the nearest minute (SA-854).
+          const time = await frame.$eval(`${cardSel(ctx.id)} time`, (t) => t.textContent);
+          assert(time === '10m' || time === '11m', `the card's time did not follow: it says ${time}`);
         } finally {
           await frame.evaluate(() => window.__e2eNow());
         }
