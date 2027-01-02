@@ -5509,6 +5509,32 @@ const promptThumbnails = async (ctx) =>
   (await transcript(ctx)).$$eval('.msg.user .prompt-image', (els) => els.filter((el) => !el.closest('#chat-live')).map((el) => el.querySelector('img')?.getAttribute('src') || ''));
 /** The image open full size over the page, or null when none is. */
 const overlayImage = async (ctx) => (await transcript(ctx)).evaluate(() => document.querySelector('.image-overlay img')?.getAttribute('src') ?? null);
+/**
+ * Holds back the page's reads of pasted and dropped images until `releaseReads`, which makes a short read last as long
+ * as a step needs (SA-763). With `fail`, each held read fails instead, as for a file that has gone.
+ */
+const holdReads = async (ctx) =>
+  (await transcript(ctx)).evaluate(() => {
+    if (!window.__e2eReads) {
+      const read = FileReader.prototype.readAsDataURL;
+      window.__e2eReads = { holding: false, held: [] };
+      FileReader.prototype.readAsDataURL = function (blob) {
+        const go = (fail) => (fail ? this.dispatchEvent(new ProgressEvent('error')) : read.call(this, blob));
+        if (window.__e2eReads.holding) window.__e2eReads.held.push(go);
+        else go(false);
+      };
+    }
+    window.__e2eReads.holding = true;
+  });
+/** Lets the held reads go, or fail; returns how many. Throws if the page holding them has gone (rebuilt). */
+const releaseReads = async (ctx, { fail = false } = {}) =>
+  (await transcript(ctx)).evaluate((fail) => {
+    if (!window.__e2eReads) throw new Error('the page was rebuilt while an image read was held');
+    window.__e2eReads.holding = false;
+    const held = window.__e2eReads.held.splice(0);
+    for (const go of held) go(fail);
+    return held.length;
+  }, fail);
 const composerNote = async (ctx) =>(await transcript(ctx)).$eval('#composer-note', (el) => (el.hidden ? '' : el.textContent || ''));
 
 // ---------- text beside a picture on the clipboard, and Paste as Plain Text (SA-226) ----------
@@ -6469,6 +6495,106 @@ const SCENARIOS = [
       await waitFor('the second image full size', async () => (await overlayImage(ctx)) === `data:image/png;base64,${PNG}`, 5_000);
       await page.click('.image-overlay');
       await waitFor('a click to close the full-size image', async () => (await overlayImage(ctx)) === null, 5_000);
+    },
+  },
+  {
+    // SA-763: Enter before a pasted image is read. The message waits for it, with and without a send pending before it,
+    // and is not sent without it when it cannot be read.
+    name: 'image-read-after-enter',
+    prompt: 'E2E press Enter before a pasted image is read',
+    async run(ctx) {
+      const png = [{ name: 'a.png', type: 'image/png', data: PNG }];
+      const one = [{ mediaType: 'image/png', bytes: PNG_BYTES }];
+      const first = 'First with a slow image, quick reply.';
+      const second = 'Second with the later image, quick reply.';
+      const third = 'Third with no image, quick reply.';
+      const fourth = 'Fourth with a slow image, quick reply.';
+      const lost = 'Its image cannot be read.';
+      const behind = 'Typed behind it.';
+      const turns = () => events(ctx.s, ctx.id).filter((e) => e.event === 'turn-start');
+      const frame = await openTranscript(ctx);
+      await chatHere(frame);
+
+      // Enter while the image is read: nothing goes yet. An image added after Enter stays in the box for the next one.
+      await holdReads(ctx);
+      await giveImages(await transcript(ctx), png);
+      await send(await transcript(ctx), first);
+      await waitFor('the first to wait for its image', async () => /its images are read/.test(await composerNote(ctx)), 5_000);
+      assert(/First with a slow image.*1 image/.test((await waitingInPage(ctx))[0] || ''), `waiting in the page: ${JSON.stringify(await waitingInPage(ctx))}`);
+      assert((await composerText(ctx)) === '', `the box holds "${await composerText(ctx)}" while the first waits`);
+      await giveImages(await transcript(ctx), png);
+      assert(/its images are read/.test(await composerNote(ctx)), `the note says "${await composerNote(ctx)}" after the later image`);
+      assert(!turns().length, 'the first was sent without its image');
+      assert((await releaseReads(ctx)) === 2, 'two reads were not held');
+      const start = await waitEvent(ctx.s, ctx.id, 'turn-start', (e) => e.text === first, 30_000);
+      assert(JSON.stringify(start.images) === JSON.stringify(one), `Claude got ${JSON.stringify(start.images)} with the first`);
+      await waitFor('the first to leave the page', async () => !(await waitingInPage(ctx)).length && !(await composerNote(ctx)), 5_000);
+      await waitFor('the later image in the box', async () => (await thumbnails(ctx)).length === 1, 5_000);
+      await send(await transcript(ctx), second);
+      const next = await waitEvent(ctx.s, ctx.id, 'turn-start', (e) => e.text === second, 30_000);
+      assert(JSON.stringify(next.images) === JSON.stringify(one), `Claude got ${JSON.stringify(next.images)} with the second`);
+      await waitFor('the second to leave the box', async () => (await composerText(ctx)) === '' && !(await thumbnails(ctx)).length, 5_000);
+
+      // The same behind a send not taken yet: once that one is taken, it still waits for its image.
+      await holdSent(ctx);
+      await send(await transcript(ctx), third);
+      await waitFor('the extension to take the third', async () => (await heldSent(ctx)) === 1, 15_000);
+      await holdReads(ctx);
+      await giveImages(await transcript(ctx), png);
+      await send(await transcript(ctx), fourth);
+      await waitFor('the fourth to wait for the third', async () => /message before it is taken/.test(await composerNote(ctx)), 5_000);
+      assert((await releaseSent(ctx)) === 1, 'no sent message was held for the third');
+      await waitFor('the fourth to wait for its image', async () => /its images are read/.test(await composerNote(ctx)), 5_000);
+      assert((await waitingInPage(ctx)).length === 1, 'the fourth left the page without its image');
+      assert((await releaseReads(ctx)) === 1, 'no read was held for the fourth');
+      const last = await waitEvent(ctx.s, ctx.id, 'turn-start', (e) => e.text === fourth, 30_000);
+      assert(JSON.stringify(last.images) === JSON.stringify(one), `Claude got ${JSON.stringify(last.images)} with the fourth`);
+      await waitFor('the fourth to leave the page', async () => !(await waitingInPage(ctx)).length, 5_000);
+
+      // An image that cannot be read: the message and the one behind it are back in the box, unsent, and the note says why.
+      await holdReads(ctx);
+      await giveImages(await transcript(ctx), png);
+      await send(await transcript(ctx), lost);
+      await send(await transcript(ctx), behind);
+      await waitFor('both to wait', async () => (await waitingInPage(ctx)).length === 2, 5_000);
+      assert((await releaseReads(ctx, { fail: true })) === 1, 'no read was held for the last');
+      await waitFor('both back in the box', async () => (await composerText(ctx)) === `${lost}\n\n${behind}`, 5_000);
+      assert(/^Not sent, as an image could not be read/.test(await composerNote(ctx)), `the note says "${await composerNote(ctx)}"`);
+      assert(!(await waitingInPage(ctx)).length && !(await thumbnails(ctx)).length, 'something still waits, or an image showed');
+      await new Promise((r) => setTimeout(r, 1_000));
+      const sent = turns().map((e) => e.text);
+      assert(JSON.stringify(sent) === JSON.stringify([first, second, third, fourth]), `the turns were ${JSON.stringify(sent)}`);
+      await (await transcript(ctx)).fill('#composer-input', '');
+
+      // The same behind a send not taken yet, alone and with another message queued between: the note stays as those
+      // before it are taken, so the message in the box is not left there with nothing saying why.
+      const fifth = 'Fifth with no image, quick reply.';
+      const sixth = 'Sixth with no image, quick reply.';
+      const between = 'Seventh queued between, quick reply.';
+      for (const [ahead, mid] of [[fifth, ''], [sixth, between]]) {
+        await holdSent(ctx);
+        await send(await transcript(ctx), ahead);
+        await waitFor(`the extension to take "${ahead}"`, async () => (await heldSent(ctx)) === 1, 15_000);
+        if (mid) await send(await transcript(ctx), mid);
+        await holdReads(ctx);
+        await giveImages(await transcript(ctx), png);
+        await send(await transcript(ctx), lost);
+        await waitFor('it to wait behind the one before', async () => (await waitingInPage(ctx)).some((t) => t.includes(lost)) && /queued/i.test(await composerNote(ctx)), 5_000);
+        assert((await releaseReads(ctx, { fail: true })) === 1, `no read was held behind "${ahead}"`);
+        await waitFor('it back in the box', async () => (await composerText(ctx)) === lost, 5_000);
+        assert((await releaseSent(ctx)) === 1, `no sent message was held for "${ahead}"`);
+        await waitEvent(ctx.s, ctx.id, 'turn-start', (e) => e.text === (mid || ahead), 30_000);
+        await waitFor('the page to be done with those before it', async () => !(await waitingInPage(ctx)).length, 5_000);
+        await new Promise((r) => setTimeout(r, 1_000));
+        assert(/^Not sent, as an image could not be read/.test(await composerNote(ctx)), `the note says "${await composerNote(ctx)}" once "${mid || ahead}" was taken`);
+        assert((await composerText(ctx)) === lost, `the box holds "${await composerText(ctx)}"`);
+        assert(!turns().some((e) => e.text === lost), 'it was sent without its image');
+        if (!mid) await (await transcript(ctx)).fill('#composer-input', '');
+      }
+      // Sent again as it is, it goes, and the note with it.
+      await (await transcript(ctx)).press('#composer-input', 'Enter');
+      await waitEvent(ctx.s, ctx.id, 'turn-start', (e) => e.text === lost, 30_000);
+      await waitFor('the note to go', async () => !(await composerNote(ctx)) && (await composerText(ctx)) === '', 5_000);
     },
   },
   {
