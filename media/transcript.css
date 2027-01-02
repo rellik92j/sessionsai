@@ -1243,7 +1243,9 @@ button.side-row:hover, a.side-row:hover { background: var(--vscode-list-hoverBac
 .side-list li.has-stop { position: relative; }
 .side-list li.has-stop > .side-stop { position: absolute; top: 1px; right: 8px; }
 .subagent-row > .side-stop-gap { flex: none; width: 18px; }
-.side-tag.stopped { flex: none; margin-left: 0; background: color-mix(in srgb, var(--red) 14%, transparent); color: var(--red); align-self: center; }
+.side-tag.stopped, .side-tag.cut-off { flex: none; margin-left: 0; align-self: center; }
+.side-tag.stopped { background: color-mix(in srgb, var(--red) 14%, transparent); color: var(--red); }
+.side-tag.cut-off { background: var(--subtle-2); color: var(--muted); }
 .side-badge { flex: none; color: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; }
 .side-tag {
   margin-left: 6px;

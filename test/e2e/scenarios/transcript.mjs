@@ -3424,6 +3424,41 @@ export default {
             }, UNFINISHED_NAMES[0]),
           );
         await waitFor("the agent's card to say that it did not finish", async () => (await card()) === "unfinished: Didn't finish, so there is no reply.", 15_000);
+        // Its row in Session details says so too (SA-904), also in a narrow panel: there its name gives way, not the tag.
+        const frame = await page(ctx);
+        if (!(await frame.$eval('body', (b) => b.classList.contains('side-open')))) await frame.click('#side-toggle');
+        const row = (px) =>
+          frame.evaluate(
+            ({ id, px }) => {
+              const side = document.getElementById('side');
+              if (px) side.style.setProperty('--side', `${px}px`);
+              else side.style.removeProperty('--side');
+              const el = document.querySelector(`#side-body details[data-section="agents"] [data-agent="${id}"]`);
+              const [main, tag, chip] = ['.side-main', '.side-tag.cut-off', '.subagent-model'].map((s) => el?.querySelector(s));
+              const [m, t, c, r] = [main, tag, chip, el].map((e) => e?.getBoundingClientRect());
+              const mid = (b) => b.top + b.height / 2;
+              return {
+                tag: tag?.textContent || '',
+                width: r?.width ?? 0,
+                whole: !!tag && t.width > 0 && tag.scrollWidth <= tag.clientWidth && (!chip || chip.scrollWidth <= chip.clientWidth),
+                inOrder: !!t && !!m && !!c && m.width > 0 && m.right <= t.left && t.right <= c.left && c.right <= r.right,
+                oneLine: !!t && !!m && !!c && Math.abs(mid(t) - mid(m)) <= 4 && Math.abs(mid(c) - mid(m)) <= 4,
+                titleCut: !!main && main.scrollWidth > main.clientWidth,
+              };
+            },
+            { id: AGENT, px },
+          );
+        for (const px of [0, 230]) {
+          let r;
+          await waitFor(`the agent's row to say that it did not finish, ${px ? 'in a narrow panel' : 'at the usual width'}`, async () => {
+            r = await row(px);
+            return r.tag === 'Unfinished' && r.whole && r.inOrder && r.oneLine && r.titleCut === !!px;
+          }, 10_000).catch((e) => {
+            throw new Error(`${e.message}: ${JSON.stringify(r)}`);
+          });
+        }
+        await row(0);
+        await frame.click('#side-toggle');
         const buttons = await text(ctx, '.unfinished-agent');
         assert(buttons.join() === UNFINISHED_NAMES[0], `only the run with a log opens: ${JSON.stringify(buttons)}`);
         await (await page(ctx)).click('.unfinished-agent');

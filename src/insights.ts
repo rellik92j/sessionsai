@@ -78,9 +78,10 @@ export interface SessionInsights {
   /**
    * Agent calls; `callId` is the call's tool_use id, which it has from the start and keeps wherever a forked log
    * places the call; `agentId` when the run's log was read, so its full run can be opened. `background` when it was
-   * launched in the background, `pending` when it ran in the foreground and its call has no result yet.
+   * launched in the background, `pending` when it ran in the foreground and its call has no result yet. Of a background
+   * launch also what its card goes by (TranscriptEntry.subagent): `replied` when it has a text, `unfinished`, `stopped`.
    */
-  subagents: { type: string; description: string; callId?: string; agentId?: string; background?: true; pending?: true }[];
+  subagents: { type: string; description: string; callId?: string; agentId?: string; background?: true; pending?: true; replied?: true; unfinished?: true; stopped?: true }[];
   web: { kind: 'fetch' | 'search'; text: string }[];
   /** MCP servers whose tools were called, with call counts. */
   mcpServers: { name: string; count: number }[];
@@ -243,13 +244,13 @@ export function collectInsights(entries: TranscriptEntry[], logged: Iterable<str
   // Runs whose log was read, by the Agent call that started them.
   const runs = new Map<string, string>();
   // Agent calls that launched their run in the background.
-  const background = new Set<string>();
+  const background = new Map<string, TranscriptEntry>();
   for (const e of entries) {
     if (e.subagent?.toolUseId && e.subagent.agentId) {
       runs.set(e.subagent.toolUseId, e.subagent.agentId);
     }
     if (e.subagent?.toolUseId && e.subagent.background) {
-      background.add(e.subagent.toolUseId);
+      background.set(e.subagent.toolUseId, e);
     }
   }
 
@@ -319,7 +320,8 @@ export function collectInsights(entries: TranscriptEntry[], logged: Iterable<str
         }
       } else if ((name === 'agent' || name === 'task') && (p.args?.description || p.args?.subagent_type || p.args?.agent_type)) {
         const agentId = p.id ? runs.get(p.id) : undefined;
-        const bg = (!!p.id && background.has(p.id)) || /^Async agent launched\b/.test(p.result?.text ?? '');
+        const launch = p.id ? background.get(p.id) : undefined;
+        const bg = !!launch || /^Async agent launched\b/.test(p.result?.text ?? '');
         subagents.push({
           // Claude Code's Agent call names the agent `subagent_type`, Copilot CLI's `task` call `agent_type` (SA-343).
           type: p.args?.subagent_type || p.args?.agent_type || 'general-purpose',
@@ -327,6 +329,9 @@ export function collectInsights(entries: TranscriptEntry[], logged: Iterable<str
           ...(p.id ? { callId: p.id } : {}),
           ...(agentId ? { agentId } : {}),
           ...(bg ? { background: true as const } : !p.result ? { pending: true as const } : {}),
+          ...(launch?.parts.length ? { replied: true as const } : {}),
+          ...(launch?.subagent?.unfinished ? { unfinished: true as const } : {}),
+          ...(launch?.subagent?.stopped ? { stopped: true as const } : {}),
         });
       } else if ((name === 'webfetch' || name === 'web_fetch' || name === 'fetch') && p.args?.url) {
         web.push({ kind: 'fetch', text: p.args.url });

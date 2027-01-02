@@ -50,7 +50,7 @@ The card of a subagent that Claude started in the background says how that subag
 
 - **running**: it is still working. Its row in **Session details** shows what it is doing now.
 - **waiting**: it has nothing to do until something it started in the background itself, such as a build, has ended.
-- **unfinished**, with **Didn't finish, so there is no reply.**: the Claude Code process that ran it ended first. What it had written until then is in its run, which **Open run** shows.
+- **unfinished**, with **Didn't finish, so there is no reply.**: the Claude Code process that ran it ended first. What it had written until then is in its run, which **Open run** shows. Its row in **Session details** has an **Unfinished** tag.
 - **stopped**, with **Stopped before it replied.**: you or Claude stopped it.
 - No label: it has finished, and its reply is on the card.
 - **background**: its reply shows where it reached Claude, or it isn't known yet whether it is still working.

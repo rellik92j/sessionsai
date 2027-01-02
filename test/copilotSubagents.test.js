@@ -106,7 +106,7 @@ test('Session details lists every run with its agent type, its Open run, and whe
   assert.deepEqual(ins.subagents, [
     { type: 'explore', description: 'Find the line reader', callId: 'call_sync', agentId: SYNC },
     { type: 'general-purpose', description: 'Run the slow check', callId: 'call_stop', agentId: STOPPED },
-    { type: 'general-purpose', description: 'Check the docs', callId: 'call_bg', agentId: BACKGROUND, background: true },
+    { type: 'general-purpose', description: 'Check the docs', callId: 'call_bg', agentId: BACKGROUND, background: true, replied: true },
     { type: 'general-purpose', description: 'Fix the typo', callId: 'call_fail', agentId: FAILED },
     { type: 'general-purpose', description: 'Watch the build', callId: 'call_live', agentId: RUNNING, pending: true },
   ]);

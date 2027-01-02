@@ -298,9 +298,17 @@ async function page({ registry = {}, before, chat } = {}) {
   };
   const drawn = (name) => posts.flatMap((m) => (m.type === 'update' && m.patch ? m.patch.blocks : [])).map((b) => cardIn(b.html, name)).filter(Boolean);
   const card = (name) => drawn(name).at(-1) ?? cardIn(panel.webview.html, name);
+  /** The tag on its row in Session details, as last sent; '' when it has none. */
+  const tag = (name) => {
+    const side = posts.filter((m) => m.type === 'update' && m.side).at(-1)?.side ?? panel.webview.html;
+    const agents = /<details class="side-section" data-section="agents"[\s\S]*?<\/details>/.exec(side)[0];
+    const row = agents.split('<li').find((li) => li.includes(`<span class="side-main">${AGENTS[name]}</span>`));
+    assert.ok(row, `the row of "${AGENTS[name]}"`);
+    return [...row.matchAll(/<span class="side-tag [^>]*>([^<]*)</g)].map((m) => m[1]).join();
+  };
   const change = (pattern) => state.watchers.filter((w) => !w.disposed && (w.pattern.pattern ?? w.pattern) === pattern).forEach((w) => w.change.forEach((f) => f()));
   return {
-    root, dir, mainLog, panel, posts, state, card, drawn, register,
+    root, dir, mainLog, panel, posts, state, card, drawn, tag, register,
     /** What the card says: one of TEXT's keys, or its reply. Its label and its summary have to agree with its text. */
     says(name) {
       const html = card(name);
@@ -313,8 +321,12 @@ async function page({ registry = {}, before, chat } = {}) {
       assert.ok(!(key && reply), 'a state or a reply, not both');
       return reply ?? key;
     },
+    /** Every card, each with its row's tag checked against it: one that was cut off or stopped has one (SA-904). */
     all() {
-      return Object.fromEntries(Object.keys(AGENTS).map((k) => [k, this.says(k)]));
+      const said = Object.fromEntries(Object.keys(AGENTS).map((k) => [k, this.says(k)]));
+      const tags = { 'cut-off': 'Unfinished', stopped: 'Stopped' };
+      assert.deepEqual(Object.fromEntries(Object.keys(AGENTS).map((k) => [k, tag(k)])), Object.fromEntries(Object.entries(said).map(([k, v]) => [k, tags[v] ?? ''])), 'the tags in Session details');
+      return said;
     },
     appendMain(...records) {
       fs.appendFileSync(mainLog, jsonl(records));
