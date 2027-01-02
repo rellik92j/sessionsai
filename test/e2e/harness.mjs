@@ -36,9 +36,15 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
  * locked one (SA-272). Unlocking the group that is left, in the same key, gives every scenario the single unlocked
  * group it gets when it runs alone. `runCommands` runs the two in order, waiting for the close (and any Don't Save
  * question) before the unlock.
+ *
+ * Then the panel: `terminal-round-trip` moves its terminal there, and when it failed the terminal stayed, over the lower
+ * part of the editor area, for the scenarios after it (SA-854). Closing the editors does not reach it, so its terminals
+ * are ended and the panel closed.
  */
 const RESET_COMMAND = 'runCommands';
-const RESET_ARGS = { commands: ['workbench.action.closeAllGroups', 'workbench.action.unlockEditorGroup'] };
+const RESET_ARGS = {
+  commands: ['workbench.action.closeAllGroups', 'workbench.action.unlockEditorGroup', 'workbench.action.terminal.killAll', 'workbench.action.closePanel'],
+};
 const RESET_KEY = 'ctrl+alt+shift+f12';
 const RESET_PRESS = 'Control+Alt+Shift+F12';
 
@@ -709,9 +715,9 @@ async function waitForExtensionHost(s) {
 
 /**
  * Puts the workbench back to one empty, unlocked editor group before a scenario: closes whatever picker or menu is open,
- * then every editor and editor group, and unlocks the group that is left (see RESET_COMMAND). Resume, Continue and Send
- * open their terminal beside the active editor, so each adds a group; left open over a full run they squeeze the side bar
- * to its narrowest, where a card's hover buttons no longer fit and clicking one fails. A transcript closed here with a
+ * then every editor and editor group, unlocks the group that is left and closes the panel (see RESET_COMMAND). Resume,
+ * Continue and Send open their terminal beside the active editor, so each adds a group; left open over a full run they
+ * squeeze the side bar to its narrowest, where a card's hover buttons no longer fit and clicking one fails. A transcript closed here with a
  * chat still replying lets the reply finish, as closing its tab does.
  */
 export async function resetWorkbench(page) {
@@ -720,7 +726,8 @@ export async function resetWorkbench(page) {
   const editors = page.locator('.part.editor .tabs-container .tab');
   const groups = page.locator('.part.editor .editor-group-container');
   const locked = page.locator('.part.editor .editor-group-container.locked');
-  const reset = async () => (await editors.count()) === 0 && (await groups.count()) <= 1 && (await locked.count()) === 0;
+  const panel = page.locator('.part.panel');
+  const reset = async () => (await editors.count()) === 0 && (await groups.count()) <= 1 && (await locked.count()) === 0 && !(await panel.isVisible());
   if (await reset()) return;
   const closed = async () => {
     // An editor with unsaved text (an untitled file a scenario opened, or a proposed edit's side it typed into) asks
@@ -738,7 +745,7 @@ export async function resetWorkbench(page) {
   });
   await page.keyboard.press(RESET_PRESS);
   try {
-    await waitFor('every editor and editor group to close and the group left to be unlocked', closed, 4_000);
+    await waitFor('every editor, editor group and the panel to close and the group left to be unlocked', closed, 4_000);
     return afterReset(page);
   } catch {}
   // The key did not reach the workbench. Seen after a markdown preview was the last editor opened: the keyboard stayed
@@ -749,7 +756,7 @@ export async function resetWorkbench(page) {
     document.querySelector('.part.editor .tabs-container .tab')?.focus();
   });
   await page.keyboard.press(RESET_PRESS);
-  await waitFor('every editor and editor group to close and the group left to be unlocked', closed, 6_000).catch(async (err) => {
+  await waitFor('every editor, editor group and the panel to close and the group left to be unlocked', closed, 6_000).catch(async (err) => {
     throw new Error(`${err.message}; the workbench: ${JSON.stringify(await workbenchState(page))}`);
   });
   return afterReset(page);
@@ -767,6 +774,7 @@ async function workbenchState(page) {
       tabs: [...document.querySelectorAll('.part.editor .tabs-container .tab')].map((t) => (t.textContent || '').trim()),
       groups: document.querySelectorAll('.part.editor .editor-group-container').length,
       lockedGroups: document.querySelectorAll('.part.editor .editor-group-container.locked').length,
+      panel: !!document.querySelector('.part.panel')?.getClientRects().length,
       dialog: (document.querySelector('.monaco-dialog-box')?.textContent || '').trim() || null,
     }))
     .catch(() => ({}));

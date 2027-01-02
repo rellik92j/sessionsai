@@ -4080,8 +4080,11 @@ const COPILOT_SCENARIOS = [
         await send(await transcript(ctx), `Change notes in ${mode}.`);
         await waitFor(`the write in ${mode} to be answered`, () => toolNotes(ctx).length === n + 1, 15_000);
         assert(toolNotes(ctx)[n].answer === answer && changed() === (mode === 'all'), `the write in ${mode}: ${JSON.stringify(toolNotes(ctx)[n])}`);
-        assert(!(await liveText(ctx)).includes(NOTE), 'the tab says it again');
+        // The first turn's note goes when this message is sent, but the page is drawn a moment after the write is answered
+        // (SA-854). One said again would stay until the next message, so it is looked for once the turn has ended too.
+        await waitFor(`the terminal's mode not to be said again in ${mode}`, async () => !(await liveText(ctx)).includes(NOTE), 5_000);
         await waitFor(`the turn in ${mode} to end`, () => turnEnds(ctx) === n + 1, 30_000);
+        assert(!(await liveText(ctx)).includes(NOTE), 'the tab says it again');
       }
       assert(events(ctx.s, ctx.id).filter((e) => e.event === 'permission-asked').length === 3, 'a write was not asked about');
       assert(modeRecords(ctx) === 1, `the log has ${modeRecords(ctx)} records of the mode`);
@@ -11971,8 +11974,11 @@ const SCENARIOS = [
             assert(offered.length === 5 && offered.every((e) => e.disabled === (e.value === 'max')), `the levels under a managed effort capped at Extra high: ${JSON.stringify(offered)}`);
             // High picked over it: the chip shows High, and Default is still the managed level.
             await pickChatOption(await transcript(ctx), 'effort', 'high');
-            const over = await expectEffort('high', 'High', 'the picked effort over the managed one');
-            assert(!/managed settings give|settings decide it/.test(over.title), `the effort tooltip reads: ${over.title}`);
+            await expectEffort('high', 'High', 'the picked effort over the managed one');
+            // The page changes the chip at once, and its tooltip when the extension has answered (SA-854).
+            await waitFor('the effort tooltip to follow the pick', async () => !/No level picked|managed settings give|settings decide it/.test((await effort()).title), 5_000).catch(async () =>
+              assert(false, `the effort tooltip reads: ${(await effort()).title}`),
+            );
             const blank = (await chatPickerEntries(await transcript(ctx), 'effort'))[0];
             assert(blank.value === '' && blank.text === 'Low (managed settings)' && !blank.disabled && !blank.selected, `the Default entry: ${JSON.stringify(blank)}`);
             // Default picked again: back to the managed level.

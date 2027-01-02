@@ -256,10 +256,11 @@ first. Otherwise it passes in an area run, where an earlier scenario activated S
 ## Between scenarios
 
 All scenarios share one VS Code window, so before each one the runner calls `resetWorkbench` (in `harness.mjs`): it
-presses Escape to close any picker or menu left open, then closes every editor and editor group and unlocks the group
-that is left, and waits until the editor area is one empty, unlocked group. One key does both: Ctrl+Alt+Shift+F12, bound
-in the sandbox's `keybindings.json` to `runCommands` with `workbench.action.closeAllGroups` and then
-`workbench.action.unlockEditorGroup`. The sandbox sets `terminal.integrated.confirmOnKill` to `never` so closing the
+presses Escape to close any picker or menu left open, then closes every editor and editor group, unlocks the group
+that is left and closes the panel with its terminals, and waits until the editor area is one empty, unlocked group and
+no panel shows. One key does it all: Ctrl+Alt+Shift+F12, bound in the sandbox's `keybindings.json` to `runCommands` with
+`workbench.action.closeAllGroups`, `workbench.action.unlockEditorGroup`, `workbench.action.terminal.killAll` and
+`workbench.action.closePanel`. The sandbox sets `terminal.integrated.confirmOnKill` to `never` so closing the
 terminals asks nothing, and lists `runCommands` in `terminal.integrated.commandsToSkipShell` so the key works while a
 terminal has focus.
 
@@ -269,6 +270,9 @@ Groups keeps that locked group, so before the unlock, every editor a scenario op
 group to the right of an empty locked one, and each scenario started in a different layout from the one it got when run
 alone (SA-272). The sandbox leaves `autoLockGroups` at its default, so within a scenario an editor opened after a Resume
 still goes beside the terminal, as it does for users.
+
+The panel is there because `terminal-round-trip` moves its terminal into it. When that scenario failed, the terminal
+stayed there, over the lower part of the editor area, and the scenarios after it failed too (SA-854).
 
 Before the key, the reset blurs whatever has focus, so the key is pressed in the workbench rather than in a webview. A
 key pressed in a transcript closes the transcript's own webview while the key is still down. That left the window
