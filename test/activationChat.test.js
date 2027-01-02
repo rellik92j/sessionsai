@@ -45,11 +45,15 @@ test('Chat here: refuses a second writer, shows start errors in the tab, and spa
     const posted = (type) => state.panelPosts.filter((m) => m.type === type);
 
     // The log was written moments ago, perhaps by another Claude Code: asked first, and refused when not confirmed.
+    // Its time is set right before each send, so a slow run can't make it old (SA-856).
+    const writtenNow = () => fs.utimesSync(log, new Date(), new Date());
+    writtenNow();
     assert.equal(await chatSend('hello'), 'sendFailed');
     assert.match(warnings.pop(), /written \d+s ago.*fork its log/);
     assert.deepEqual(buttons, [["Don't Chat", 'Chat Anyway']]);
     // `/rc` then: taken at once (the box empties) and shown as turning on while the question is up (SA-94). Not
     // confirmed, it is off again, and `/rc` comes back only to an empty box, so nothing typed meanwhile is lost.
+    writtenNow();
     assert.equal(await chatSend('/rc'), 'sent');
     assert.equal(posted('sendFailed').length, 0);
     assert.match(warnings.pop(), /written \d+s ago.*fork its log/);
