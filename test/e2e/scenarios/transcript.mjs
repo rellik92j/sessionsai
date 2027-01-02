@@ -3458,7 +3458,7 @@ export default {
           });
         }
         await row(0);
-        await frame.click('#side-toggle');
+        await frame.click('#side-close');
         const buttons = await text(ctx, '.unfinished-agent');
         assert(buttons.join() === UNFINISHED_NAMES[0], `only the run with a log opens: ${JSON.stringify(buttons)}`);
         await (await page(ctx)).click('.unfinished-agent');
