@@ -423,6 +423,11 @@
     let early = null;
     /** Enter (or Send) pressed on new text while a send to another tool was pending: not sent, and the note says so. */
     let held = false;
+    /**
+     * What the note says since an image could not be read, kept while the sends before it are taken, or '' (SA-763). An
+     * edit of the box or a new send ends that: from then on the note changes as any other does.
+     */
+    let unreadNote = '';
 
     const info = () => cfg.targets.find((t) => t.id === target) || cfg.targets[0];
     // "Chat here" (Claude Code and Copilot CLI sessions): the reply streams into this tab from the CLI in the background.
@@ -1877,7 +1882,7 @@
       renderSlash();
       renderMention();
       saveDraft();
-      if (!held) note(waitingNote());
+      if (!held) note(unreadNote || waitingNote());
       renderImages();
     }
 
@@ -1976,6 +1981,7 @@
         }
         const read = { size: f.size, for: null };
         reads.push(read);
+        unreadNote = '';
         const reader = new FileReader();
         reader.onload = () => {
           reads = reads.filter((r) => r !== read);
@@ -1995,15 +2001,17 @@
           if (at >= 0) {
             // Not sent without it unasked. What was queued behind it comes back too, as behind a refused send.
             takeBack(waiting.slice(at));
-            note('Not sent, as an image could not be read. It is back in the box without that image.');
+            unreadNote = 'Not sent, as an image could not be read. It is back in the box without that image.';
+            note(unreadNote);
           } else if (!read.for) {
-            note('An image could not be read.');
+            unreadNote = unreadNote || 'An image could not be read.';
+            note(unreadNote);
             grow();
           }
         };
         reader.readAsDataURL(f);
       }
-      note(refused);
+      note(refused || waitingNote());
       grow();
       return true;
     }
@@ -2037,6 +2045,7 @@
       const b = e.target.closest('button[data-remove-image]');
       if (!b) return;
       images.splice(Number(b.dataset.removeImage), 1);
+      unreadNote = '';
       note('');
       renderImages();
       input.focus();
@@ -2144,6 +2153,7 @@
         note(`This message's images come to ${mb(bytes)}; one message takes up to ${mb(maxTotal)}. Remove some to send.`);
         return;
       }
+      unreadNote = '';
       if (sending || waiting.length || unread.length) {
         // The send before is not taken yet. Enter again on the same text does nothing (it is on its way); new text waits
         // its turn and goes once that one is taken, so a quick follow-up is neither dropped nor wiped (SA-265). With no
@@ -2631,6 +2641,7 @@
     }
 
     input.addEventListener('input', () => {
+      unreadNote = '';
       grow();
       saveDraft();
       renderSlash();

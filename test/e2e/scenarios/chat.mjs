@@ -6523,6 +6523,7 @@ const SCENARIOS = [
       assert(/First with a slow image.*1 image/.test((await waitingInPage(ctx))[0] || ''), `waiting in the page: ${JSON.stringify(await waitingInPage(ctx))}`);
       assert((await composerText(ctx)) === '', `the box holds "${await composerText(ctx)}" while the first waits`);
       await giveImages(await transcript(ctx), png);
+      assert(/its images are read/.test(await composerNote(ctx)), `the note says "${await composerNote(ctx)}" after the later image`);
       assert(!turns().length, 'the first was sent without its image');
       assert((await releaseReads(ctx)) === 2, 'two reads were not held');
       const start = await waitEvent(ctx.s, ctx.id, 'turn-start', (e) => e.text === first, 30_000);
@@ -6564,6 +6565,36 @@ const SCENARIOS = [
       const sent = turns().map((e) => e.text);
       assert(JSON.stringify(sent) === JSON.stringify([first, second, third, fourth]), `the turns were ${JSON.stringify(sent)}`);
       await (await transcript(ctx)).fill('#composer-input', '');
+
+      // The same behind a send not taken yet, alone and with another message queued between: the note stays as those
+      // before it are taken, so the message in the box is not left there with nothing saying why.
+      const fifth = 'Fifth with no image, quick reply.';
+      const sixth = 'Sixth with no image, quick reply.';
+      const between = 'Seventh queued between, quick reply.';
+      for (const [ahead, mid] of [[fifth, ''], [sixth, between]]) {
+        await holdSent(ctx);
+        await send(await transcript(ctx), ahead);
+        await waitFor(`the extension to take "${ahead}"`, async () => (await heldSent(ctx)) === 1, 15_000);
+        if (mid) await send(await transcript(ctx), mid);
+        await holdReads(ctx);
+        await giveImages(await transcript(ctx), png);
+        await send(await transcript(ctx), lost);
+        await waitFor('it to wait behind the one before', async () => (await waitingInPage(ctx)).some((t) => t.includes(lost)) && /queued/i.test(await composerNote(ctx)), 5_000);
+        assert((await releaseReads(ctx, { fail: true })) === 1, `no read was held behind "${ahead}"`);
+        await waitFor('it back in the box', async () => (await composerText(ctx)) === lost, 5_000);
+        assert((await releaseSent(ctx)) === 1, `no sent message was held for "${ahead}"`);
+        await waitEvent(ctx.s, ctx.id, 'turn-start', (e) => e.text === (mid || ahead), 30_000);
+        await waitFor('the page to be done with those before it', async () => !(await waitingInPage(ctx)).length, 5_000);
+        await new Promise((r) => setTimeout(r, 1_000));
+        assert(/^Not sent, as an image could not be read/.test(await composerNote(ctx)), `the note says "${await composerNote(ctx)}" once "${mid || ahead}" was taken`);
+        assert((await composerText(ctx)) === lost, `the box holds "${await composerText(ctx)}"`);
+        assert(!turns().some((e) => e.text === lost), 'it was sent without its image');
+        if (!mid) await (await transcript(ctx)).fill('#composer-input', '');
+      }
+      // Sent again as it is, it goes, and the note with it.
+      await (await transcript(ctx)).press('#composer-input', 'Enter');
+      await waitEvent(ctx.s, ctx.id, 'turn-start', (e) => e.text === lost, 30_000);
+      await waitFor('the note to go', async () => !(await composerNote(ctx)) && (await composerText(ctx)) === '', 5_000);
     },
   },
   {
