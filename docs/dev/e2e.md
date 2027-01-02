@@ -256,10 +256,11 @@ first. Otherwise it passes in an area run, where an earlier scenario activated S
 ## Between scenarios
 
 All scenarios share one VS Code window, so before each one the runner calls `resetWorkbench` (in `harness.mjs`): it
-presses Escape to close any picker or menu left open, then closes every editor and editor group and unlocks the group
-that is left, and waits until the editor area is one empty, unlocked group. One key does both: Ctrl+Alt+Shift+F12, bound
-in the sandbox's `keybindings.json` to `runCommands` with `workbench.action.closeAllGroups` and then
-`workbench.action.unlockEditorGroup`. The sandbox sets `terminal.integrated.confirmOnKill` to `never` so closing the
+presses Escape to close any picker or menu left open, then closes every editor and editor group, unlocks the group
+that is left and closes the panel with its terminals, and waits until the editor area is one empty, unlocked group and
+no panel shows. One key does it all: Ctrl+Alt+Shift+F12, bound in the sandbox's `keybindings.json` to `runCommands` with
+`workbench.action.closeAllGroups`, `workbench.action.unlockEditorGroup`, `workbench.action.terminal.killAll` and
+`workbench.action.closePanel`. The sandbox sets `terminal.integrated.confirmOnKill` to `never` so closing the
 terminals asks nothing, and lists `runCommands` in `terminal.integrated.commandsToSkipShell` so the key works while a
 terminal has focus.
 
@@ -269,6 +270,24 @@ Groups keeps that locked group, so before the unlock, every editor a scenario op
 group to the right of an empty locked one, and each scenario started in a different layout from the one it got when run
 alone (SA-272). The sandbox leaves `autoLockGroups` at its default, so within a scenario an editor opened after a Resume
 still goes beside the terminal, as it does for users.
+
+The panel is there because `terminal-round-trip` moves its terminal into it. When that scenario failed, the terminal
+stayed there, over the lower part of the editor area, and the scenarios after it failed too (SA-854).
+
+The secondary side bar is not part of the reset: it starts open and empty, and a scenario that closes it opens it again.
+`other-tools-vscode-chat-other-folder` turns VS Code's own chat on and off, and the bar closed with the chat. Every later
+scenario in a full run then had a wider editor area than when run alone: Session details started docked, Done was on
+screen without scrolling, and a window narrowed to fit a panel was too narrow for the View menu. Four scenarios failed in
+full runs only (SA-854). `withVsCodeChat` in `scenarios/other-tools.mjs` now puts the bar back.
+
+Three more races came from keys and clicks faster than a person's, each measured in that item:
+
+- **Ctrl+A in a page's text box.** The page selects all at once, and VS Code has it select all again a moment later. Text
+  typed in between ends up selected (44 of 60 tries). Empty a box with `fill('')`, or Backspace for one character.
+- **A click right after the side bar is shown with Ctrl+B.** The side bar takes the keyboard a moment later, away from what
+  was clicked (7 of 20, none after 700 ms).
+- **A right-click right after a menu or question closes.** VS Code then gives the keyboard back to the page, which closes
+  the new menu (3 of 150). `pickInMenu` in `harness.mjs` opens it again when nothing in it was clicked.
 
 Before the key, the reset blurs whatever has focus, so the key is pressed in the workbench rather than in a webview. A
 key pressed in a transcript closes the transcript's own webview while the key is still down. That left the window
