@@ -618,6 +618,11 @@ goes on into Add Agents with the project and folder answered (`AgentStart`).
 - **The files' keys are read again after Add,** since the boxes can stay open for long.
 - The confirmation compares each file that stays with the choice just made (`workByRole`): the way of working and live systems, not
   the base branch or the test command.
+- **Only a question moves a project's workers from a folder that is there** (SA-878, `workerOffer`). The entry is read again at the
+  click and after the question, so what is replaced is always what the question named. A run that adds nothing makes the same
+  offer, which is the way back. Where the three files don't agree on how work is done, `"worktree": false` stays for the same
+  folder and isn't taken to another.
+- An Add that started from Add a Project saves with no question, since its confirmation has said so.
 
 **Rules that ask before a merge, release or publish**, and before the commands the user names (SA-866), are offered next
 (SA-600, `src/vaultAgentRules.ts`), and also when the agents were all there already. They go in the repo's `.claude/settings.json` (user, in chat, 2026-12-24).

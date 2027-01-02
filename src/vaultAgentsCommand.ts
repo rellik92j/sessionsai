@@ -5,7 +5,7 @@ import * as vscode from 'vscode';
 import { listAgents } from './agents';
 import { lacksServer, parseCopilotAgent } from './copilotAgents';
 import { normalizePath } from './format';
-import { baseProblem, Blanks, checkRepo, HowWork, howWorkIn, keysNamed, list, Live, namedIn, Place, RepoDefaults, repoDefaults, RepoState, repoState, Role, ROLES, roleFiles, roleTexts, RoleWork, Way, waysFor, workByRole, writeRoles } from './vaultAgents';
+import { baseProblem, Blanks, checkRepo, HowWork, howWorkIn, keysNamed, list, Live, namedIn, Place, RepoDefaults, repoDefaults, repoOf, RepoState, repoState, Role, ROLES, roleFiles, roleTexts, RoleWork, sameFolder, Way, waysFor, workByRole, writeRoles } from './vaultAgents';
 import { addRules, commandsProblem, InGit, namedRules, Refusal, RuleOffer, ruleOffer, rulesJson, typedCommands, Unsaved } from './vaultAgentRules';
 import { HookOffer, hookOffer, writeHook } from './vaultCopilotHook';
 import { aboutFolder, agentsFor, fileNames as roleFileNames, FolderRow, FolderUses, VaultProject } from './vaultFolderUse';
@@ -31,6 +31,7 @@ const ADD_RULES = 'Add Rules';
 const COPY_RULES = 'Copy Rules';
 const ADD_BOTH = 'Add for Both';
 const ONLY_CLAUDE = 'Only Claude Code';
+const MOVE = 'Move Here';
 const ADD_HOOK = 'Add Hook';
 const COPY_HOOK = 'Copy Hook';
 /** In place of VS Code's own Cancel, which could read as undoing the agents. */
@@ -83,9 +84,12 @@ export function worksOn({ key, tests }: Blanks, inFolder: boolean): string {
   return `They work on the vault's project ${key}, and ${tests ? `${inFolder ? 'check' : 'test'} with ${tests}` : inFolder ? 'say in the item what they ran or compared' : "look for the tests in the repo's own instructions"}.`;
 }
 
+/** A project's entry in the setting. */
+type Entry = ReturnType<typeof projectEntry>;
+
 /** What saving the new agent in `repo` takes the place of, for after its name: '' when a project's `entry` has no other agent or folder. */
-function inPlaceOf({ folder, agent }: ReturnType<typeof projectEntry>, repo: string): string {
-  const elsewhere = !!folder && normalizePath(folder) !== normalizePath(repo);
+function inPlaceOf({ folder, agent }: Entry, repo: string): string {
+  const elsewhere = !!folder && !sameFolder(folder, repo);
   return agent && (elsewhere || agent !== WORKER) ? ` in place of ${agent}${elsewhere ? ` in ${folder}` : ''}` : elsewhere ? ` in place of ${folder}` : '';
 }
 
@@ -137,7 +141,7 @@ export function confirmation(o: {
   protocol: boolean;
   giveToSessions: boolean;
   /** What the setting has for the project now, if Add saves the worker for it as well (SA-875). */
-  savesWorkerOver?: ReturnType<typeof projectEntry>;
+  savesWorkerOver?: Entry;
   /** How each file that stays says to work. */
   kept: RoleWork[];
   /** Whether the user named commands, whose rules are offered next. */
@@ -191,6 +195,21 @@ export function confirmation(o: {
     wayMeans(how, place, blanks.base, o.gh),
     ...notes.flatMap((n) => ['', n]),
   ].join('\n');
+}
+
+/** Everything the user should know before a project's workers move to `to`, in words (SA-878). `before` is its entry now, and `after` the one that is saved. */
+export function moveConfirmation(project: string, before: Entry, after: Entry, to: string): string {
+  const other = before.agent && before.agent !== after.agent ? `, in place of ${before.agent}` : '';
+  const worktree =
+    after.worktree === before.worktree
+      ? ''
+      : after.worktree === false
+        ? ' It also gets "worktree": false, so they start in the folder itself.'
+        : ' "worktree": false, which has them start in the folder itself now, is taken out.';
+  return [
+    `The ${project} entry in the claudeSessions.${WORKER_PROJECTS_SETTING} setting gets the folder ${to} and the agent ${after.agent}${other}.${worktree} Start a Worker goes by it from then on.`,
+    `Agents in ${before.folder} stay there as they are. To move the workers back, run ${TITLE}… for that folder, which then offers it.`,
+  ].join('\n\n');
 }
 
 /** What Git does with a file of the offer: `what` is in it, and `kept` is said of a file that stays on this computer. */
@@ -420,7 +439,7 @@ export class AgentAdder {
       const rules = await this.offerRules(place, root, { way, named }, 'Nothing was added: the agents are there already.', true);
       const whose = (await namedIn(dir)).every((f) => f.keys.includes(project)) ? ` They work on the vault's project ${project}.` : '';
       const there = `${dir} already has ${list(ROLES.map((r) => `${r}.md`))}, so nothing was added.${whose}${await claudeOnly(dir)} For a fresh copy of one, rename or delete it and run ${TITLE}… again.${rules}`;
-      await this.offer(place, `${there}${start ? await this.nextStep(repo, project) : ''}`);
+      await this.offer(place, `${there}${start ? await this.nextStep(repo, project) : ''}`, await this.workerOffer(project, place, way, setting));
       return true;
     }
     const how = await askHow(TITLE, place);
@@ -803,11 +822,11 @@ export class AgentAdder {
           tailor = !this.deps.tailor(repo);
           text = tailor ? `Tailor Agents with Claude is still open from an earlier start. Finish or close that first, then click again for the agents in ${dir}.` : '';
         } else if (use && picked === use.button) {
-          const problem = await use.save();
-          if (problem) {
-            void (problem.stale ? vscode.window.showWarningMessage(problem.text) : vscode.window.showErrorMessage(problem.text));
+          const ended = await use.click();
+          if (ended && !('left' in ended)) {
+            void (ended.stale ? vscode.window.showWarningMessage(ended.text) : vscode.window.showErrorMessage(ended.text));
           }
-          text = problem ? `The agents are in ${dir}.` : use.saved;
+          text = !ended ? use.saved : 'left' in ended ? ended.left : `The agents are in ${dir}.`;
           use = undefined;
         } else {
           return;
@@ -819,48 +838,89 @@ export class AgentAdder {
     })().catch((err) => this.deps.log(`Add agents: ${message(err)}`));
   }
 
-  /** The offer to start the project's workers as the new agent; undefined when they are already, or no such agent is there. Only the click saves it. */
-  private async workerOffer(project: string, { repo, git }: Place, way: Way, setting: string): Promise<WorkerOffer | undefined> {
-    // Work in the folder gets no worktree, whatever the setting for every project says.
-    const entry = { folder: repo, agent: WORKER, ...(way === 'in-the-folder' ? { worktree: false as const } : {}) };
-    const now = projectEntry(config().get<unknown>(WORKER_PROJECTS_SETTING), project);
+  /** `folder`, when it is there and is another repo or folder than `repo`: to take a project's workers from it is asked about first (SA-878). */
+  private async otherFolder(folder: string | undefined, repo: string): Promise<string | undefined> {
+    return folder && this.deps.probe.isDirectory(folder) && !sameFolder(folder, repo) && !sameFolder(await repoOf(folder), repo) ? folder : undefined;
+  }
+
+  /**
+   * The offer to start the project's workers as the new agent; undefined when they are already, or no such agent is there.
+   * Only the click saves it, and only after a question when that takes them from another folder. `way` is undefined when
+   * the files there don't agree on how work is done.
+   */
+  private async workerOffer(project: string, { repo, git }: Place, way: Way | undefined, setting: string): Promise<WorkerOffer | undefined> {
+    const entryNow = () => projectEntry(config().get<unknown>(WORKER_PROJECTS_SETTING), project);
+    // Work in the folder gets no worktree, whatever the setting for every project says. What is saved for another folder says nothing of this one.
+    const entryOver = (now: Entry) => {
+      const inFolder = way ? way === 'in-the-folder' : now.worktree === false && !!now.folder && sameFolder(now.folder, repo);
+      return { folder: repo, agent: WORKER, ...(inFolder ? { worktree: false as const } : {}) };
+    };
+    const now = entryNow();
+    const { worktree } = entryOver(now);
     const before = inPlaceOf(now, repo);
-    const saved = now.agent === WORKER && !!now.folder && !before && now.worktree === entry.worktree;
+    const here = now.agent === WORKER && !!now.folder && !before;
     // A worker.md that was there may hold an agent of another name.
     const there = (await listAgents(repo, this.deps.userAgents())).some((a) => a.scope === 'project' && a.name === WORKER);
-    if (saved || !there) {
+    if ((here && now.worktree === worktree) || !there) {
       return undefined;
     }
-    const here = `in this ${git === 'none' ? 'folder' : 'repo'} as ${WORKER} from now on`;
+    const where = `in this ${git === 'none' ? 'folder' : 'repo'} as ${WORKER} from now on`;
+    const only = !here ? '' : worktree === false ? ' This saves "worktree": false, so they make no worktree.' : ' This takes out "worktree": false, which is saved for them now.';
+    // The message can stay up for a long time, and another vault may have a project with this key.
+    const stale = () => (vaultSetting() === setting ? undefined : { stale: true as const, text: 'Nothing was saved: the agent vault folder setting has changed since.' });
+    const save = async () => {
+      const other = stale();
+      if (other) {
+        return other;
+      }
+      try {
+        await config().update(WORKER_PROJECTS_SETTING, withProjectEntry(config().get<unknown>(WORKER_PROJECTS_SETTING), project, entryOver(entryNow())), vscode.ConfigurationTarget.Global);
+        return undefined;
+      } catch (err) {
+        this.deps.log(`Add agents: ${message(err)}`);
+        return { text: `The claudeSessions.${WORKER_PROJECTS_SETTING} setting could not be changed: ${message(err)}` };
+      }
+    };
     return {
-      button: `Use for ${project}'s Workers`,
-      question: `Start ${project}'s workers ${here}${before}?`,
-      saved: `${project}'s workers start ${here}.`,
-      save: async () => {
-        if (vaultSetting() !== setting) {
-          // The message can stay up for a long time, and another vault may have a project with this key.
-          return { stale: true, text: 'Nothing was saved: the agent vault folder setting has changed since.' };
-        }
-        try {
-          await config().update(WORKER_PROJECTS_SETTING, withProjectEntry(config().get<unknown>(WORKER_PROJECTS_SETTING), project, entry), vscode.ConfigurationTarget.Global);
-          return undefined;
-        } catch (err) {
-          this.deps.log(`Add agents: ${message(err)}`);
-          return { text: `The claudeSessions.${WORKER_PROJECTS_SETTING} setting could not be changed: ${message(err)}` };
+      button: (await this.otherFolder(now.folder, repo)) ? `Move ${project}'s Workers Here…` : `Use for ${project}'s Workers`,
+      question: `Start ${project}'s workers ${where}${before}?${only}`,
+      saved: `${project}'s workers start ${where}.`,
+      save,
+      click: async () => {
+        // The entry as it is now, and again after the box: what is replaced is always what the box named.
+        for (let agreed: string | undefined; ; ) {
+          const entry = entryNow();
+          const from = await this.otherFolder(entry.folder, repo);
+          if (!from || JSON.stringify(entry) === agreed || stale()) {
+            return save();
+          }
+          const detail = moveConfirmation(project, entry, entryOver(entry), repo);
+          if ((await vscode.window.showInformationMessage(`Move ${project}'s workers from ${from} to ${repo}?`, { modal: true, detail }, MOVE)) !== MOVE) {
+            return { left: `Nothing was changed: ${project}'s workers go on starting in ${from}.` };
+          }
+          agreed = JSON.stringify(entry);
         }
       },
     };
   }
 }
 
-/** Use for … Workers in the command's last message. */
+/** Why the worker was not saved. `stale`: the vault is another one by now. */
+interface Unsaveable {
+  text: string;
+  stale?: true;
+}
+
+/** Use for … Workers, or Move …'s Workers Here…, in the command's last message. */
 interface WorkerOffer {
   button: string;
   question: string;
   /** What the message says once it is saved. */
   saved: string;
-  /** Why it was not saved, or undefined when it was. `stale`: the vault is another one by now. */
-  save(): Promise<{ text: string; stale?: true } | undefined>;
+  /** Saves it with no question, for an Add that has said so. Why it was not saved, or undefined when it was. */
+  save(): Promise<Unsaveable | undefined>;
+  /** The button: the same, after a question when the project's folder is another one that is there. `left` says that it was left at that. */
+  click(): Promise<Unsaveable | { left: string } | undefined>;
 }
 
 /** Whether a folder checked again is still the `place` it was: the same one, and with Git only if it had it. */
